@@ -1375,6 +1375,39 @@ esac
             self.assertEqual(self.cli("path", "--cloned", "hub:team/demo").stdout, f"{second}\n")
             self.assertIn("Multiple checkouts", self.cli("clone", "hub:Team/Demo", code=1).stderr)
 
+    def test_create_and_recovery_clone_check_layout_before_contacting_the_forge(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"lab": {"type": "gitlab", "dir": "lab", "host": "git.example"}},
+        }))
+        self.tool("glab", """
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    *"namespaces/team%2Fcheckout"*) echo '{"id":7,"full_path":"team/checkout"}';;
+    *"namespaces/team%2Falias"*) echo '{"id":8,"full_path":"team/alias"}';;
+    *"--method POST"*) echo '{"id":42}';;
+    *) exit 99;;
+esac
+""")
+        checkout = self.repo("lab/team/checkout")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (checkout.parent / "alias").symlink_to(outside, target_is_directory=True)
+        calls = self.home / "calls"
+        for namespace, hint in [("checkout", "inside existing checkout"), ("alias", "symbolic link")]:
+            slug = f"lab:team/{namespace}/demo"
+            for command in ["create", "clone"]:
+                with self.subTest(namespace=namespace, command=command):
+                    calls.write_text("")
+                    self.assertIn(hint, self.cli(command, slug, code=1).stderr)
+                    self.assertEqual(calls.read_text(), "")
+                    self.assertEqual(list(checkout.iterdir()), [checkout / ".git"])
+                    self.assertEqual(list(outside.iterdir()), [])
+
+        self.cli("create", "lab:team/checkout/demo", "--no-clone")
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertIn("--method POST", calls.read_text())
+        self.assertEqual(list(checkout.iterdir()), [checkout / ".git"])
+
     def test_create_checks_target_and_reports_recovery_after_clone_failure(self):
         (self.root / "forgemap.config.json").write_text("{}")
         self.tool("gh", """

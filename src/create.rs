@@ -240,13 +240,17 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e).context("Cannot check local clone target"),
     }
+    let clone = !flag(a, "no-clone");
+    if clone {
+        layout::check_clone_destination(ctx, &repo)?;
+    }
     match forge.kind.as_str() {
         "github" => github(forge, &repo.slug(), a)?,
         "gitlab" => gitlab(forge, &repo, a)?,
         _ => bail!("Create is unsupported for forge type {}", forge.kind),
     }
     eprintln!("Created {}", repo.qualified());
-    if !flag(a, "no-clone") {
+    if clone {
         let cloned = git::clone_one(ctx, input, a, git::CloneMode::Single).with_context(|| {
             format!(
                 "Repository created. To finish cloning, run forgemap clone {}",
