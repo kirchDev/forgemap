@@ -33,6 +33,14 @@ On a terminal the npm-family prompt offers a standalone install in `~/.local/bin
 
 `--print` is offline. With a cached target it prints the pinned manager command. With no cached target it prints `forgemap self-update --yes`, which resolves and pins the version when run. Use `--force` to allow a downgrade. A standalone update stages the checked binary beside its destination and renames it into place. A custom `install.sh --dir` includes a hidden hard link identifying the install to the updater.
 
+### Differences from v0.14.0
+
+- `forgemap help [command]` and `--help` both work. Runtime failures exit 1, argument errors exit 2, and successful commands exit 0.
+- `ls` is the `list` alias. Use the documented kebab-case flags, such as `--dry-run` and `--no-remote-check`. The shell wrapper implements `cd`.
+- The native CLI loads JSON and YAML. Editing a YAML config keeps its comments and quoting.
+- The native scan cache has its own filename and version, so a TypeScript cache may coexist.
+- A clean, pushed external worktree is described as an external worktree. A blocker appears once, and a prunable registration names `git worktree prune`. Deletion still requires the remote and local checks.
+
 ## Maintainer prerequisites and outstanding evidence
 
 During the Rust port, `dev` keeps its release-owned npm version and manifest at `0.12.0`. The new crate and its lockfile start at `0.14.0`, the last TypeScript release. The root package keeps `"private": true` after `"type": "module"`, so the normal promotion merges cleanly and retains `main`'s `0.14.0` in both `package.json` and the release manifest. Release-please then advances them for the first native minor. Staging requires the tag and all three versions to agree before preparing any artifacts. The shim and its four platform packages use that exact version.
@@ -40,7 +48,7 @@ During the Rust port, `dev` keeps its release-owned npm version and manifest at 
 1. Generate a dedicated unattended minisign keypair for **forgemap**. Store the complete private key file in the `KIRCHDEV_FORGEMAP_MINISIGN_KEY` item in the `kirchDev-ci` project in EU Bitwarden Secrets Manager. Restrict key access to the release workflow. The [release workflow][workflow] pins the public item ID used by preflight and the signing job. The public key belongs in `minisign.pub`, `install.sh` and Cargo's binstall metadata. Record its independently verified fingerprint. The placeholder and mismatched copies fail preflight.
 2. Arrange protected `npm` and `crates-io` environments with infrastructure. Configure the npm trusted publisher for **each** of `forgemap`, `@kirchdev/forgemap-linux-x64`, `@kirchdev/forgemap-linux-arm64`, `@kirchdev/forgemap-darwin-x64`, and `@kirchdev/forgemap-darwin-arm64`. Bind each to GitHub owner `kirchDev`, repository `forgemap`, workflow `release.yml`, and environment `npm`. Bind the crate `forgemap` to the same owner, repository and workflow and the `crates-io` environment. Confirm name ownership and arrange the registries' first-package bootstrap where required. Keep long-lived registry tokens out of CI.
 3. Before promotion, carry out the maintainer-owned S2 rehearsal using a prerelease or isolated rehearsal destinations. Collect the source SHA, tag, public key fingerprint, four target builds and version outputs, signed manifest, attestation verification, schema digest, crate checksum, npm integrity and provenance for all five packages. Exercise the standalone installer, signed binstall, Cargo source install and npm install on supported platforms, plus an interrupted publication and retry. Attach evidence under #146/#150. Set `FORGEMAP_S2_REHEARSAL` to the evidence URL only after sign-off. The URL is the maintainer's approval marker. Hosted runners, registry authorization, production signing and that rehearsal require external evidence.
-4. Keep the port on `feat/rust` until the S3 upgrade path and the S4 sign-off are complete. The separate real-tree parity report belongs to the maintainer. Preserve the breaking-change commit when promoting. Release-please uses the Rust strategy and bumps the npm manifest with Cargo. Its draft release keeps the previous public latest available while artifacts are prepared.
+4. Preserve the breaking-change commit when promoting. Release-please uses the Rust strategy and bumps the npm manifest with Cargo. Its draft release keeps the previous public latest available while artifacts are prepared.
 5. For a failed publication, rerun **failed jobs of the same workflow run** within the signed artifact's 30-day retention. All three destinations consume that same artifact. Existing files or registry versions must compare byte-for-byte, and a mismatch stops the job. The npm launcher goes last. A lost signed artifact or conflicting immutable version requires maintainer investigation before continuing.
 
 ## Distribution review evidence
@@ -71,7 +79,7 @@ The maintainer designated the public remediation commits in gitignore-sync PR #5
 | 20  | Install or build selects an unpinned version or third-party binary ([`bd06e53c`][bd06e53c], [`d17a80d8`][d17a80d8])                 | The [toolchain][toolchain] pins Rust 1.100.1, [builds][builds] use Cargo.lock, and [binstall metadata][crate] specifies the release URL and key. The install command requires signed binaries.      |
 | 21  | A noninteractive signer hangs or signs with the wrong key ([`af9cc144`][af9cc144])                                                  | The [signer][stage] rejects encrypted keys, signs with closed stdin and verifies every signature against the committed public key.                                                                  |
 
-Run `python3 -m unittest discover -s scripts/distribution -v` with Python 3.11+, minisign, Node and npm. The suite uses temporary keys, a local installer transport and offline package fixtures. CI runs the Rust gate, synthetic parity against the v0.14.0 tag and an upgrade from the published v0.14.0 npm tarball through a loopback registry.
+Run `python3 -m unittest discover -s scripts/distribution -v` with Python 3.11+, minisign, Node and npm. The suite uses temporary keys, a local installer transport and offline package fixtures. CI runs the Rust gate and an upgrade from the published v0.14.0 npm tarball through a loopback registry.
 
 [installer]: ../install.sh
 [workflow]: ../.github/workflows/release.yml
