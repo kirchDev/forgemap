@@ -1,0 +1,46 @@
+//! Serialization shared by the public CLI reports.
+use anyhow::Result;
+use clap::ArgMatches;
+use serde_json::{Value, json};
+use std::io::{self, Write};
+use std::path::Path;
+
+pub fn structured(args: &ArgMatches) -> bool {
+    matches!(crate::config::strarg(args, "format"), Some("json" | "yaml"))
+}
+
+pub fn report(args: &ArgMatches, value: Value) -> Result<()> {
+    if crate::config::strarg(args, "format") == Some("yaml") {
+        io::stdout()
+            .lock()
+            .write_all(serde_saphyr::to_string(&value)?.as_bytes())?;
+        Ok(())
+    } else {
+        crate::config::print_json(value)
+    }
+}
+
+pub fn path(args: &ArgMatches, path: &Path) -> Result<()> {
+    if structured(args) {
+        report(args, json!({"path": path.to_str()}))
+    } else {
+        crate::layout::write_path(path)
+    }
+}
+
+/// Commands which normally only emit diagnostics can opt in to a result document.
+pub fn result(args: &ArgMatches, value: Value) -> Result<()> {
+    if structured(args) {
+        report(args, value)?;
+    }
+    Ok(())
+}
+
+/// Keep the human-readable plan visible before asking for confirmation.
+pub fn progress(args: &ArgMatches) -> Box<dyn Write> {
+    if structured(args) {
+        Box::new(io::stderr())
+    } else {
+        Box::new(io::stdout())
+    }
+}

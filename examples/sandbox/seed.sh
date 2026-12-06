@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Seed the sandbox with real (but local-only) git repos so every
-# forgemap subcommand — status, sync, cd, search — has substantive
+# forgemap subcommand — status, sync, cd, list — has substantive
 # data to report on. Each fake repo gets:
 #
 #   - `git init` with default branch 'main'
@@ -48,7 +48,7 @@ echo "Seeded ${#REPOS[@]} git repos in examples/sandbox/."
 echo "Now try:"
 echo "  cd examples/sandbox"
 echo "  forgemap validate"
-echo "  forgemap search forgemap"
+echo "  forgemap list forgemap"
 echo "  forgemap status"
 echo "  forgemap sync"
 echo "  forgemap path vanilla:team-platform/api"

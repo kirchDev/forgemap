@@ -92,4 +92,8 @@ $RECYCLE.BIN/
 
 # endregion
 
-bench/results.json
+examples/sandbox/comGithub/
+examples/sandbox/comGitlabExample/
+
+/target/
+__pycache__/

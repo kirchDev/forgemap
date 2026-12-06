@@ -1,0 +1,12 @@
+root: .
+defaultForge: github
+forges:
+  github:
+    type: github
+    host: github.com
+    dir: comGithub
+  vanilla:
+    type: git
+    host: gitlab.example.com
+    dir: comGitlabExample
+    protocol: ssh

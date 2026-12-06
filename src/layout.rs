@@ -1,0 +1,702 @@
+use crate::config::{Forge, Loaded, home, strarg};
+use anyhow::{Context, Result, bail, ensure};
+use clap::ArgMatches;
+use indexmap::IndexMap;
+use nucleo_matcher::{
+    Config as MatcherConfig, Matcher, Utf32Str,
+    pattern::{CaseMatching, Normalization, Pattern},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    env, fs,
+    io::{ErrorKind, IsTerminal, Write},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+pub const MAX_DEPTH: usize = 10;
+pub fn check_depth(forge: &Forge, owner: &str) -> Result<()> {
+    let limit = if matches!(forge.kind.as_str(), "gitlab" | "git") {
+        MAX_DEPTH - 1
+    } else {
+        1
+    };
+    ensure!(
+        owner.split('/').count() <= limit,
+        "Namespace {owner} exceeds the {} namespace limit of {limit}",
+        forge.kind
+    );
+    Ok(())
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Repo {
+    pub forge: String,
+    pub owner: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+impl Repo {
+    pub fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+    pub fn report(&self, path: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "forge": self.forge,
+            "owner": self.owner,
+            "repo": self.name,
+            "localPath": path.to_str()
+        })
+    }
+    pub fn identity(&self, ctx: &Loaded) -> (String, String) {
+        (self.forge.clone(), self.identity_slug(ctx, self.slug()))
+    }
+    fn identity_slug(&self, ctx: &Loaded, mut slug: String) -> String {
+        if ctx.cfg.forges[&self.forge].case_insensitive_slugs() {
+            slug.make_ascii_lowercase();
+        }
+        slug
+    }
+    fn find_in(&self, ctx: &Loaded, repos: &[Repo]) -> Result<Option<Self>> {
+        if let Some(exact) = repos
+            .iter()
+            .find(|r| r.forge == self.forge && r.path == self.path)
+        {
+            return Ok(Some(exact.clone()));
+        }
+        let key = self.identity(ctx);
+        let mut candidates = repos
+            .iter()
+            .filter(|r| r.forge == self.forge && r.identity(ctx) == key);
+        let found = candidates.next();
+        ensure!(
+            candidates.next().is_none(),
+            "Multiple checkouts match {}",
+            self.qualified()
+        );
+        Ok(found.cloned())
+    }
+    pub fn with_local_spelling(self, ctx: &Loaded) -> Result<Self> {
+        let forge = &ctx.cfg.forges[&self.forge];
+        if !forge.case_insensitive_slugs() {
+            return Ok(self);
+        }
+        let mut layout = Layout::default();
+        let base = ctx.root()?.join(&forge.dir);
+        walk(
+            &mut layout,
+            &self.forge,
+            &base,
+            Some(self.path.strip_prefix(&base)?),
+        );
+        Ok(self.find_in(ctx, &layout.repos)?.unwrap_or(self))
+    }
+    pub fn qualified(&self) -> String {
+        format!("{}:{}", self.forge, self.slug())
+    }
+}
+#[derive(Default)]
+pub struct Layout {
+    pub repos: Vec<Repo>,
+    pub hints: Vec<(PathBuf, String)>,
+}
+fn inspect(
+    out: &mut Layout,
+    alias: &str,
+    base: &Path,
+    rel: &Path,
+    target: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let depth = rel.components().count();
+    let path = base.join(rel);
+    if depth > MAX_DEPTH {
+        out.hints
+            .push((path, format!("is deeper than {MAX_DEPTH} levels")));
+        return None;
+    }
+    if path.join(".git").symlink_metadata().is_ok() {
+        if depth < 2 {
+            out.hints
+                .push((path, "is a repo with no namespace above it".into()));
+        } else {
+            out.repos.push(Repo {
+                forge: alias.into(),
+                owner: rel
+                    .parent()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+                name: rel.file_name().unwrap().to_string_lossy().into(),
+                path,
+            });
+        }
+        return None;
+    }
+    let mut dirs = fs::read_dir(&path)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name())
+        .collect::<Vec<_>>();
+    // A targeted lookup follows only possible spellings of the requested slug.
+    if let Some(target) = target {
+        let next = target.iter().nth(depth);
+        dirs.retain(|name| next.is_some_and(|part| part.eq_ignore_ascii_case(name)));
+    }
+    // JavaScript's Array.sort compares UTF-16 code units, including case and punctuation.
+    dirs.sort_by(|a, b| {
+        a.to_string_lossy()
+            .encode_utf16()
+            .cmp(b.to_string_lossy().encode_utf16())
+    });
+    if dirs.is_empty() && depth > 0 {
+        out.hints.push((path, "holds no git repo".into()));
+    }
+    Some(dirs.into_iter().map(|name| rel.join(name)).collect())
+}
+
+// S0 walks up to 32 siblings concurrently in each directory. With one filesystem
+// worker, reads complete in submission order. A namespace awaits its stat before
+// submitting child reads, and frees its parent's slot only after its subtree finishes.
+const SIBLING_LIMIT: usize = 32;
+
+struct Branch {
+    parent: Option<usize>,
+    remaining: std::vec::IntoIter<PathBuf>,
+    active: usize,
+}
+
+enum Visit {
+    Read(PathBuf, Option<usize>),
+    Open(usize),
+}
+
+fn walk(out: &mut Layout, alias: &str, base: &Path, target: Option<&Path>) {
+    let mut branches = Vec::<Branch>::new();
+    let mut queue = VecDeque::from([Visit::Read(PathBuf::new(), None)]);
+    while let Some(visit) = queue.pop_front() {
+        let mut parent = match visit {
+            Visit::Open(id) => {
+                let branch = &mut branches[id];
+                for child in branch.remaining.by_ref().take(SIBLING_LIMIT) {
+                    queue.push_back(Visit::Read(child, Some(id)));
+                    branch.active += 1;
+                }
+                if branch.active > 0 {
+                    continue;
+                }
+                branch.parent
+            }
+            Visit::Read(rel, parent) => {
+                if let Some(children) = inspect(out, alias, base, &rel, target) {
+                    queue.push_back(Visit::Open(branches.len()));
+                    branches.push(Branch {
+                        parent,
+                        remaining: children.into_iter(),
+                        active: 0,
+                    });
+                    continue;
+                }
+                parent
+            }
+        };
+        // One subtree finished. Refill that sibling slot or retire the parent.
+        while let Some(id) = parent {
+            let branch = &mut branches[id];
+            if let Some(next) = branch.remaining.next() {
+                queue.push_back(Visit::Read(next, Some(id)));
+                break;
+            }
+            branch.active -= 1;
+            if branch.active > 0 {
+                break;
+            }
+            parent = branch.parent;
+        }
+    }
+}
+
+/// The scanner starts at the configured forge directory, skips symlink entries,
+/// and stops descending when it reaches a checkout.
+pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
+    let base = ctx.root()?.join(&ctx.cfg.forges[&repo.forge].dir);
+    for path in repo.path.ancestors().take_while(|p| p.starts_with(&base)) {
+        if path != base && path.is_symlink() {
+            bail!(
+                "Cannot clone {}: the layout scanner skips symbolic link {}",
+                repo.path.display(),
+                path.display()
+            );
+        }
+        if path == repo.path {
+            continue;
+        }
+        match path.join(".git").symlink_metadata() {
+            Ok(_) => bail!(
+                "Cannot clone {} inside existing checkout {}",
+                repo.path.display(),
+                path.display()
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot inspect {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn scan(ctx: &Loaded) -> Result<Layout> {
+    let mut out = Layout::default();
+    for (alias, f) in &ctx.cfg.forges {
+        let first_hint = out.hints.len();
+        walk(&mut out, alias, &ctx.root()?.join(&f.dir), None);
+        // Validate previews the first few diagnostics in directory order.
+        out.hints[first_hint..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    Ok(out)
+}
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    version: u32,
+    root: PathBuf,
+    forges: String,
+    written: u64,
+    repos: Vec<Repo>,
+}
+pub fn cached(ctx: &Loaded, enabled: bool) -> Result<Vec<Repo>> {
+    if !enabled {
+        return Ok(scan(ctx)?.repos);
+    }
+    let ttl = env::var("FORGEMAP_CACHE_TTL_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60000);
+    cached_in(ctx, &cache_home()?, ttl)
+}
+
+fn cache_home() -> Result<PathBuf> {
+    Ok(env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(home()?.join(".cache")))
+}
+
+pub fn cached_in(ctx: &Loaded, base: &Path, ttl_ms: u64) -> Result<Vec<Repo>> {
+    let root = ctx.root()?;
+    let forges = serde_json::to_string(&ctx.cfg.forges)?;
+    let dir = base.join("forgemap");
+    let file = dir.join("scan-native-v1.json");
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_millis() as u64;
+    if let Some(c) = fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
+        && c.version == 2
+        && c.root == root
+        && c.forges == forges
+        && now.checked_sub(c.written).is_some_and(|age| age < ttl_ms)
+    {
+        return Ok(c.repos);
+    }
+    let c = Cache {
+        version: 2,
+        root,
+        forges,
+        written: now,
+        repos: scan(ctx)?.repos,
+    };
+    // A JSON cache cannot round-trip native paths that are not UTF-8.
+    if c.root.to_str().is_none() || c.repos.iter().any(|repo| repo.path.to_str().is_none()) {
+        return Ok(c.repos);
+    }
+    fs::create_dir_all(&dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(&mut tmp, &c)?;
+    tmp.persist(file)?;
+    Ok(c.repos)
+}
+pub fn invalidate() -> Result<()> {
+    let base = cache_home()?;
+    match fs::remove_file(base.join("forgemap/scan-native-v1.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn matches(mut repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Vec<Repo> {
+    let filters = a
+        .try_get_many::<String>("filter")
+        .ok()
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.trim().is_empty())
+        .collect::<Vec<_>>();
+    repos.retain(|r| {
+        strarg(a, "forge").is_none_or(|f| r.forge == f)
+            && (filters.is_empty()
+                || filters.iter().any(|f| {
+                    r.owner.eq_ignore_ascii_case(f.trim()) || r.forge.eq_ignore_ascii_case(f.trim())
+                }))
+    });
+    if let Some(q) = query.filter(|s| !s.is_empty()) {
+        rank(repos, q)
+    } else {
+        repos
+    }
+}
+pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
+    let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
+    let pat = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<_> = repos
+        .into_iter()
+        .filter_map(|r| {
+            let slug = r.slug();
+            let exact = q == slug || q == r.qualified();
+            let score = if exact {
+                u32::MAX
+            } else {
+                pat.score(Utf32Str::new(&slug, &mut buf), &mut matcher)?
+            };
+            Some((score, r))
+        })
+        .collect();
+    scored.sort_by_key(|r| std::cmp::Reverse(r.0));
+    scored.into_iter().map(|(_, r)| r).collect()
+}
+pub fn pick(repos: &[Repo]) -> Result<Repo> {
+    match repos {
+        [] => bail!("No matching repos"),
+        [one] => Ok(one.clone()),
+        many if std::io::stderr().is_terminal() && std::io::stdin().is_terminal() => {
+            let names: Vec<_> = many.iter().map(Repo::qualified).collect();
+            let i = dialoguer::Select::new()
+                .with_prompt("Select a repository")
+                .items(&names)
+                .interact()?;
+            Ok(many[i].clone())
+        }
+        _ => bail!("Multiple matching repos. Pass a qualified slug."),
+    }
+}
+pub fn tree(items: &[(Repo, String)]) {
+    let mut groups = IndexMap::<&str, IndexMap<&str, Vec<&str>>>::new();
+    for (r, label) in items {
+        groups
+            .entry(&r.forge)
+            .or_default()
+            .entry(&r.owner)
+            .or_default()
+            .push(label);
+    }
+    fn arms(last: bool) -> (&'static str, &'static str) {
+        if last {
+            ("└─", "  ")
+        } else {
+            ("├─", "│  ")
+        }
+    }
+    for (i, (f, owners)) in groups.iter().enumerate() {
+        let (a, p) = arms(i + 1 == groups.len());
+        println!("  {a}{f}");
+        for (j, (owner, rows)) in owners.iter().enumerate() {
+            let (b, q) = arms(j + 1 == owners.len());
+            println!("  {p}{b}{owner}");
+            for (k, line) in rows.iter().enumerate() {
+                println!("  {p}{q}{}{line}", arms(k + 1 == rows.len()).0)
+            }
+        }
+    }
+    println!();
+}
+pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let mut rows = matches(scan(ctx)?.repos, a, strarg(a, "query"));
+    if let Some(n) = strarg(a, "limit") {
+        rows.truncate(n.parse()?);
+    }
+    match strarg(a, "format").unwrap_or("auto") {
+        "json" | "yaml" => {
+            let entries: Vec<_> = rows.iter().map(|repo| repo.report(&repo.path)).collect();
+            crate::output::report(a, serde_json::json!(entries))?;
+        }
+        "slug" => {
+            for r in rows {
+                println!("{}", r.slug());
+            }
+        }
+        "path" => {
+            for r in rows {
+                write_path(&r.path)?;
+            }
+        }
+        "auto" if !std::io::stdout().is_terminal() => {
+            for r in rows {
+                write_path(&r.path)?;
+            }
+        }
+        "pretty" | "auto" => {
+            if !rows.is_empty() {
+                tree(
+                    &rows
+                        .into_iter()
+                        .map(|r| {
+                            let line = format!("{}  {}", r.name, r.path.display());
+                            (r, line)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+        }
+        v => bail!("Invalid format {v}"),
+    }
+    Ok(())
+}
+pub fn write_path(p: &Path) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(p.as_os_str().as_encoded_bytes())?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+pub struct Slug {
+    pub alias: Option<String>,
+    pub host: Option<String>,
+    scheme: Option<String>,
+    literal_web_path: Option<String>,
+    pub owner: String,
+    pub name: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressKind {
+    UserInput,
+    GitRemote,
+}
+
+pub fn parse(input: &str) -> Result<Slug> {
+    parse_address(input, AddressKind::UserInput)
+}
+
+pub fn parse_remote(input: &str) -> Result<Slug> {
+    parse_address(input, AddressKind::GitRemote)
+}
+
+fn parse_address(input: &str, kind: AddressKind) -> Result<Slug> {
+    let s = input.trim();
+    let mut alias = None;
+    let mut host = None;
+    let mut scheme = None;
+    let is_url = s.starts_with("https://") || s.starts_with("http://") || s.starts_with("ssh://");
+    let path = if is_url {
+        let url = url::Url::parse(s).context("Invalid URL")?;
+        scheme = Some(url.scheme().into());
+        let h = url.host_str().context("Missing hostname")?;
+        host = Some(
+            if let Some(p) = url.port().filter(|_| url.scheme() != "ssh") {
+                format!("{h}:{p}")
+            } else {
+                h.into()
+            },
+        );
+        url.path().to_owned()
+    } else if let Some((key, p)) = s.split_once(':') {
+        if let Some((user, h)) = key.rsplit_once('@') {
+            ensure!(
+                !user.is_empty()
+                    && !user.starts_with('-')
+                    && !user.contains('/')
+                    && !user.chars().any(char::is_control)
+                    && !h.is_empty(),
+                "Invalid SSH authority"
+            );
+            host = Some(h.into());
+            scheme = Some("ssh".into())
+        } else if kind == AddressKind::GitRemote {
+            // A bare SCP prefix is a hostname in an origin and may be a forge key in user input.
+            host = Some(key.into());
+            scheme = Some("ssh".into());
+        } else {
+            alias = Some(key.into())
+        }
+        p.into()
+    } else {
+        s.to_owned()
+    };
+    if kind == AddressKind::GitRemote {
+        ensure!(host.is_some(), "Origin does not identify a forge host");
+    }
+    let path = if is_url {
+        path.trim_matches('/')
+    } else {
+        &path
+    };
+    // Only a GitLab web link can identify the project before a page suffix.
+    // Keep the full path until the host has been matched to a configured forge.
+    let web_project =
+        if kind == AddressKind::UserInput && matches!(scheme.as_deref(), Some("http" | "https")) {
+            path.split_once("/-/")
+                .and_then(|(project, _)| repository_parts(project).ok())
+        } else {
+            None
+        };
+    let (owner, name) = match web_project {
+        Some(parts) => parts,
+        None => repository_parts(path)?,
+    };
+    Ok(Slug {
+        alias,
+        host,
+        scheme,
+        literal_web_path: web_project.map(|_| path.to_owned()),
+        owner: owner.into(),
+        name: name.into(),
+    })
+}
+
+fn repository_parts(path: &str) -> Result<(&str, &str)> {
+    let (owner, last) = path
+        .rsplit_once('/')
+        .context("Expected a namespace and repository")?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    let valid = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+    };
+    ensure!(
+        valid(name) && owner.split('/').all(valid),
+        "Invalid repository path"
+    );
+    Ok((owner, name))
+}
+impl Slug {
+    pub fn matches_host(&self, forge: &Forge) -> bool {
+        if self.ssh_alias(forge).is_some() {
+            return true;
+        }
+        let Some(h) = &self.host else { return false };
+        let scheme = self.scheme.as_deref().unwrap_or("https");
+        url::Url::parse(&format!("{scheme}://{}", forge.host))
+            .ok()
+            .is_some_and(|u| {
+                let name = u.host_str().unwrap_or("");
+                let value = if let Some(p) = u.port().filter(|_| scheme != "ssh") {
+                    format!("{name}:{p}")
+                } else {
+                    name.into()
+                };
+                value.eq_ignore_ascii_case(h)
+            })
+    }
+    pub fn ssh_alias<'a>(&'a self, forge: &Forge) -> Option<&'a str> {
+        let host = match self.scheme.as_deref() {
+            Some("ssh") => self.host.as_deref(),
+            None => self.alias.as_deref(), // SCP host without a username
+            _ => None,
+        };
+        host.filter(|h| forge.aliases.iter().any(|a| a.eq_ignore_ascii_case(h)))
+    }
+    pub fn resolve(&self, ctx: &Loaded) -> Result<Repo> {
+        if let Some(alias) = &self.alias
+            && ctx.cfg.forges.contains_key(alias)
+        {
+            return self.in_forge(ctx, alias);
+        }
+        if self.host.is_some() || self.alias.is_some() {
+            return self.resolve_host(ctx, None);
+        }
+        self.in_forge(ctx, &ctx.cfg.default_forge)
+    }
+
+    fn resolve_host(&self, ctx: &Loaded, preferred: Option<&str>) -> Result<Repo> {
+        let mut matches = ctx.cfg.forges.iter().filter(|(_, f)| self.matches_host(f));
+        let first = matches.next().context(if self.alias.is_some() {
+            "Forge is not configured"
+        } else {
+            "No forge configured for this host"
+        })?;
+        let mut eligible = Vec::new();
+        for (alias, forge) in std::iter::once(first).chain(matches) {
+            if self.parts_for(forge).is_ok() {
+                if Some(alias.as_str()) == preferred {
+                    return self.in_forge(ctx, alias);
+                }
+                eligible.push(alias.as_str());
+            }
+        }
+        match eligible.as_slice() {
+            // Let the forge report its namespace limit when every match rejected the depth.
+            [] => self.in_forge(ctx, first.0),
+            [only] => self.in_forge(ctx, only),
+            _ => bail!(
+                "Multiple forges match this remote: {}. Choose a qualified slug or configure a distinct SSH host alias.",
+                eligible.join(", ")
+            ),
+        }
+    }
+
+    fn parts_for(&self, forge: &Forge) -> Result<(&str, &str)> {
+        let parts = match &self.literal_web_path {
+            Some(path) if forge.kind != "gitlab" => repository_parts(path)?,
+            _ => (self.owner.as_str(), self.name.as_str()),
+        };
+        check_depth(forge, parts.0)?;
+        Ok(parts)
+    }
+
+    fn in_forge(&self, ctx: &Loaded, alias: &str) -> Result<Repo> {
+        let f = ctx
+            .cfg
+            .forges
+            .get(alias)
+            .context("Forge is not configured")?;
+        let (owner, name) = self.parts_for(f)?;
+        Ok(Repo {
+            forge: alias.to_owned(),
+            owner: owner.into(),
+            name: name.into(),
+            path: ctx.root()?.join(&f.dir).join(owner).join(name),
+        })
+    }
+}
+/// Resolve an actual Git remote, preferring the checkout's existing forge when eligible.
+pub fn resolve_remote(ctx: &Loaded, origin: &str, preferred_forge: Option<&str>) -> Result<Repo> {
+    parse_remote(origin)?.resolve_host(ctx, preferred_forge)
+}
+
+pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
+    if q.contains('/') || q.trim().is_empty() {
+        let slug = parse(q)?;
+        let result = slug.resolve(ctx);
+        if !cloned {
+            return result?.with_local_spelling(ctx);
+        }
+        let repos = scan(ctx)?.repos;
+        if let Ok(expected) = &result
+            && let Some(repo) = expected.find_in(ctx, &repos)?
+        {
+            return Ok(repo);
+        }
+        let (alias, owner, name) = if slug.alias.is_some() || slug.host.is_some() {
+            let repo = result?;
+            (Some(repo.forge), repo.owner, repo.name)
+        } else {
+            (None, slug.owner, slug.name)
+        };
+        let requested = format!("{owner}/{name}");
+        return pick(
+            &repos
+                .into_iter()
+                .filter(|r| {
+                    alias.as_ref().is_none_or(|a| *a == r.forge)
+                        && r.identity_slug(ctx, r.slug()) == r.identity_slug(ctx, requested.clone())
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    pick(&rank(scan(ctx)?.repos, q))
+}

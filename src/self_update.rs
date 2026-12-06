@@ -1,0 +1,311 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::ArgMatches;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::{
+    VERSION,
+    install::{Install, Kind, private_dir, standalone_dir},
+    release, update_check,
+    update_files::open_plain,
+    version::is_outdated,
+};
+
+pub fn run(args: &ArgMatches) -> Result<i32> {
+    let install = Install::current()?;
+    let blocker = install.blocker();
+    let source = install.source();
+    if args.get_flag("print") {
+        let cached = update_check::read(source);
+        let cmd = install
+            .command(
+                cached
+                    .as_ref()
+                    .filter(|c| args.get_flag("force") || !is_outdated(&c.latest, VERSION))
+                    .map(|c| c.latest.as_str()),
+            )
+            .with_context(|| blocker.clone().unwrap_or_default())?;
+        if crate::output::structured(args) {
+            crate::output::report(args, json!({"command":cmd}))?;
+        } else {
+            println!("{cmd}");
+        }
+        return Ok(0);
+    }
+    let dev = install.kind == Kind::Linked;
+    // Capture the running install before network access or prompting. A concurrent
+    // updater may move a new version into the same path while this process waits.
+    let report = args.get_flag("json") || crate::output::structured(args);
+    let applying = !report && !args.get_flag("check");
+    let before = if applying && install.kind == Kind::Curl && blocker.is_none() {
+        Some(identity(&install.binary)?)
+    } else {
+        None
+    };
+    let lookup = if dev {
+        Ok(None)
+    } else {
+        release::latest_version(source).map(Some)
+    };
+    let latest = lookup.as_ref().ok().and_then(|v| v.as_deref());
+    let outdated = (!dev).then(|| latest.is_some_and(|v| is_outdated(VERSION, v)));
+    if let Some(v) = latest
+        && blocker.is_none()
+    {
+        update_check::record(source, v);
+    }
+    let command = install.command(latest);
+    if report {
+        crate::output::report(
+            args,
+            json!({
+                "current": VERSION,
+                "latest": latest,
+                "outdated": outdated,
+                "install": {
+                    "kind": install.kind,
+                    "packageRoot": install.wrapper.as_deref().and_then(Path::to_str),
+                    "reason": install.reason(),
+                    "writable": install.writable
+                },
+                "blocked": blocker,
+                "command": command,
+                "error": lookup.as_ref().err().map(ToString::to_string)
+            }),
+        )?;
+        return Ok(i32::from(dev || lookup.is_err() || outdated == Some(true)));
+    }
+    if dev {
+        bail!("{}", install.reason());
+    }
+    let latest = lookup?.context("No release version was advertised")?;
+    if outdated != Some(true)
+        && (args.get_flag("check") || !args.get_flag("force") || latest == VERSION)
+    {
+        println!("forgemap v{VERSION} is up to date (latest: v{latest}).");
+        return Ok(0);
+    }
+    println!("forgemap v{VERSION} → v{latest}");
+    if let Some(cmd) = command {
+        println!("  command   {cmd}");
+    }
+    if args.get_flag("check") {
+        return Ok(1);
+    }
+    if let Some(reason) = blocker {
+        bail!("{reason}");
+    }
+    let yes = args.get_flag("yes");
+    if !yes {
+        ensure!(
+            std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            "Refusing to update without --yes: nobody to confirm."
+        );
+        if source == "npm" {
+            let options = [
+                "Switch to the standalone binary".into(),
+                format!("Update with {}", install.manager().unwrap()),
+                "Cancel".into(),
+            ];
+            match dialoguer::Select::new()
+                .with_prompt("How do you want to update?")
+                .items(&options)
+                .default(2)
+                .interact_opt()?
+            {
+                Some(0) => {
+                    switch(&install, &latest)?;
+                    return Ok(0);
+                }
+                Some(1) => {}
+                _ => return Ok(0),
+            }
+        } else if !dialoguer::Confirm::new()
+            .with_prompt("Install the update?")
+            .default(false)
+            .interact()?
+        {
+            return Ok(0);
+        }
+    }
+    if let Some(before) = before {
+        ensure!(before.is_some(), "The running binary has disappeared");
+        replace(&install.binary, &latest, before, false)?;
+    } else {
+        return update_managed(&install, &latest);
+    }
+    println!("Updated forgemap to v{latest}.");
+    Ok(0)
+}
+
+fn reported_version(path: &Path) -> Result<String> {
+    let out = Command::new(path)
+        .arg("--version")
+        .env("FORGEMAP_NO_UPDATE_CHECK", "1")
+        .output()?;
+    ensure!(out.status.success(), "{} --version failed", path.display());
+    let text = std::str::from_utf8(&out.stdout)?.trim();
+    Ok(text.strip_prefix("forgemap ").unwrap_or(text).to_owned())
+}
+
+fn path_entries() -> impl Iterator<Item = PathBuf> {
+    let entries = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&entries)
+        .map(|d| d.join("forgemap"))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn update_managed(install: &Install, latest: &str) -> Result<i32> {
+    install.check_manager()?;
+    // A generation-based manager may replace the whole image. Re-run the
+    // stable launcher which belonged to this install before the command.
+    let launcher = path_entries()
+        .find(|p| install.owns_entry(p))
+        .or_else(|| install.shim.clone())
+        .unwrap_or_else(|| install.binary.clone());
+    let status = Command::new(install.manager().context("missing manager")?)
+        .args(install.args(latest))
+        .status()?;
+    if !status.success() {
+        return Ok(status.code().unwrap_or(1));
+    }
+    let found = reported_version(&launcher).unwrap_or_else(|e| format!("unavailable ({e})"));
+    ensure!(
+        found == latest,
+        "Expected forgemap {latest}, but {} reports {found}. A release-age gate such as minimumReleaseAge may have kept an older version.",
+        launcher.display()
+    );
+    println!("Updated forgemap to v{latest}.");
+    Ok(0)
+}
+
+// Compare the target without running it. Links and non-regular files are never replaced.
+fn identity(path: &Path) -> Result<Option<[u8; 32]>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(_) => {
+            let mut f =
+                open_plain(path, false).context("The install target is not a plain file")?;
+            let mut h = Sha256::new();
+            let mut buffer = [0; 65536];
+            loop {
+                let read = f.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                h.update(&buffer[..read]);
+            }
+            Ok(Some(h.finalize().into()))
+        }
+    }
+}
+
+fn replace(path: &Path, latest: &str, before: Option<[u8; 32]>, switching: bool) -> Result<()> {
+    let dir = private_dir(path.parent().context("missing install directory")?)?;
+    let target = dir.join("forgemap");
+    let bytes = release::binary(latest)?;
+    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+    let lock = fs::File::open(&dir)?;
+    lock.lock()?;
+    let found = identity(&target)?;
+    if found == Some(hash) {
+        ensure!(
+            reported_version(&target)? == latest,
+            "Installed binary reports a different version"
+        );
+        return Ok(());
+    }
+    ensure!(
+        found == before && (!switching || found.is_none()),
+        "{} already contains a different binary. Nothing was replaced.",
+        target.display()
+    );
+    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+    staged.write_all(&bytes)?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    staged.as_file().sync_all()?;
+    let staged = staged.into_temp_path(); // close the writable fd before exec
+    ensure!(
+        reported_version(&staged)? == latest,
+        "The signed binary did not report {latest}. Nothing was replaced."
+    );
+    if crate::install::has_receipt(&target) {
+        let receipt = tempfile::tempdir_in(&dir)?;
+        let link = receipt.path().join("receipt");
+        fs::hard_link(&staged, &link)?;
+        fs::rename(link, dir.join(crate::install::RECEIPT))?;
+    }
+    staged.persist(&target)?;
+    Ok(())
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn switch(install: &Install, latest: &str) -> Result<()> {
+    install.check_manager()?;
+    let dir = standalone_dir().context("No absolute HOME for standalone installation")?;
+    fs::create_dir_all(&dir)?;
+    let dir = private_dir(&dir)?;
+    let target = dir.join("forgemap");
+    let mut on_path = false;
+    for entry in path_entries() {
+        if entry.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&dir) {
+            on_path = true;
+            break;
+        }
+        if executable(&entry) && !install.owns_entry(&entry) {
+            bail!("{} would shadow the standalone binary", entry.display());
+        }
+    }
+    ensure!(
+        on_path,
+        "{} must be on PATH before switching",
+        dir.display()
+    );
+    ensure!(
+        !install.owns_entry(&target),
+        "The manager owns the standalone destination"
+    );
+    let before = identity(&target)?;
+    replace(&target, latest, before, true)?;
+    let manager = install.manager().context("No owning manager")?;
+    install.check_manager().with_context(||format!(
+        "Standalone forgemap {latest} is installed at {}. The {manager} install changed before removal", target.display()
+    ))?;
+    let result = Command::new(manager).args(install.removal()).status();
+    ensure!(
+        result.is_ok_and(|s| s.success()),
+        "Standalone forgemap {latest} is installed at {}. Removal failed; the {manager} install may remain.",
+        target.display()
+    );
+    // A pnpm store can retain the package bytes after unlinking a global install.
+    // Check the user-facing launchers, including a stale shim later on PATH.
+    let mut launchers = path_entries().filter(|p| executable(p));
+    ensure!(
+        launchers
+            .next()
+            .and_then(|p| p.canonicalize().ok())
+            .as_ref()
+            == Some(&target)
+            && !launchers.any(|p| install.owns_entry(&p)),
+        "Standalone forgemap {latest} is installed at {}. Check PATH: another launcher remains after {manager} removal.",
+        target.display()
+    );
+    println!(
+        "Installed standalone forgemap {latest} at {}.",
+        target.display()
+    );
+    Ok(())
+}

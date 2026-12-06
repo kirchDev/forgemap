@@ -5,6 +5,8 @@
 name: CI
 
 on:
+  push:
+    branches: [dev]
   pull_request:
     branches:
       - main
@@ -22,9 +24,104 @@ permissions:
 
 jobs:
   check:
-    name: CI
+    name: Repository checks
     uses: kirchDev/workflows/.github/workflows/_ci-check.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    with:
+      gate: false
+
+  gate:
+    name: CI / Gate
+    needs: [check, rust, distribution, coverage, coverage-report]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require each applicable suite
+        env:
+          CHECK: ${{ needs.check.result }}
+          RUST: ${{ needs.rust.result }}
+          DISTRIBUTION: ${{ needs.distribution.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          REPORT: ${{ needs.coverage-report.result }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -eu
+          test "$DISTRIBUTION" = success && test "$COVERAGE" = success || exit 1
+          test "$REPORT" = success || test "$REPORT" = skipped
+          test "$RUST" = success
+          test "$CHECK" = success || { test "$DRAFT" = true && test "$CHECK" = skipped; }
+
+  rust:
+    name: Rust
+    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    with:
+      locked: true
+      cargo-deny: false
 
   node:
     name: Node
     uses: kirchDev/workflows/.github/workflows/_ci-node.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    with:
+      coverage-artifact: ''
+
+  coverage:
+    name: Rust coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install coverage and upgrade-fixture tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          rustup component add llvm-tools-preview
+          cargo install --locked --version '=0.9.3' cargo-llvm-cov
+      - run: pnpm test:coverage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage
+          path: coverage/lcov.info
+          retention-days: 7
+
+  coverage-report:
+    name: Coverage report
+    needs: [coverage]
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    with:
+      # A single uploaded file lands at the artifact root.
+      reports: lcov.info
+
+  distribution:
+    name: Distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      # Outside a Git checkout build.rs stamps the plain crate version, as a release does.
+      - name: Build a release-stamped binary
+        run: |
+          mkdir "$RUNNER_TEMP/native"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/native"
+          cd "$RUNNER_TEMP/native" && cargo build --locked --release
+      - name: Check distribution with disposable keys and local packages
+        env:
+          FORGEMAP_FIXTURE_BINARY: ${{ runner.temp }}/native/target/release/forgemap
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          python3 -m unittest discover -s scripts/distribution -v
+          cargo bench --locked --bench scan -- --test

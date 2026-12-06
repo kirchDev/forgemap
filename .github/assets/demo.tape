@@ -1,7 +1,6 @@
 # forgemap README demo — rendered with VHS (https://github.com/charmbracelet/vhs)
 #
 # Regenerate (no local install needed, Docker only):
-#   pnpm build
 #   docker build -f .github/assets/vhs.Dockerfile -t forgemap-vhs .
 #   docker run --rm -v "$PWD:/vhs" forgemap-vhs .github/assets/demo.tape
 #
@@ -24,16 +23,11 @@ Set TypingSpeed 60ms
 # --- setup (hidden): seed a throwaway repo layout under ~/projects, install the
 #     BUILT forgemap on PATH, and source the real shell integration so
 #     `forgemap cd` actually changes directory. Fully reproducible, no host state.
-#     The shim is base64 so the tape needs no nested quoting. ---
 Hide
 # Dynamic prompt: \w shows the cwd, so every `cd` visibly moves us.
 Type `export PS1='\w $ '`
 Enter
-# Real `forgemap` on PATH — the shell wrapper calls `command forgemap` for its
-# search/pick subcalls, which skips shell functions, so a PATH binary is needed.
-Type "echo IyEvYmluL3NoCmV4ZWMgbm9kZSAvdmhzL2Rpc3QvYmluL2ZvcmdlbWFwLm1qcyAiJEAiCg== | base64 -d > /usr/local/bin/forgemap && chmod +x /usr/local/bin/forgemap"
-Enter
-Type "mkdir -p ~/projects && cp /vhs/examples/sandbox/forgemap.config.ts /vhs/examples/sandbox/seed.sh ~/projects/"
+Type "mkdir -p ~/projects && cp /vhs/examples/sandbox/forgemap.config.yaml /vhs/examples/sandbox/seed.sh ~/projects/"
 Enter
 Type "cd ~/projects && bash seed.sh >/dev/null 2>&1"
 Enter

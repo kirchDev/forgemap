@@ -5,26 +5,25 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 ## Reporting issues
 
 - **Questions, ideas, possible bugs**: the [Discord forum](https://discord.kirch.dev/).
-- **Confirmed bugs**: a [Bug report](https://github.com/TitusKirch/forgemap/issues/new?template=bug_report.yml), with a minimal reproduction.
-- **Features**: a [Feature request](https://github.com/TitusKirch/forgemap/issues/new?template=feature_request.yml).
+- **Confirmed bugs**: a [Bug report](https://github.com/kirchDev/forgemap/issues/new?template=bug_report.yml), with a minimal reproduction.
+- **Features**: a [Feature request](https://github.com/kirchDev/forgemap/issues/new?template=feature_request.yml).
 - **Security vulnerabilities**: **never** a public issue — follow [SECURITY.md](SECURITY.md).
 
 ## Development setup
 
-Requires Node **24+**, pnpm **12** and `git`; `gh` / `glab` for the forges that wrap them. After cloning, `pnpm install` wires the husky hooks.
+Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and Node 24 with pnpm 12. Run `pnpm install --frozen-lockfile` to install the contributor tools and Husky hooks. Configured GitHub and GitLab forges use `gh` and `glab`.
 
-The gate CI runs is `pnpm check && pnpm typecheck && pnpm test && pnpm build` — keep it green before you push; `pnpm check:fix` fixes lint and format.
+The transition gate is `pnpm check && pnpm typecheck && pnpm test && pnpm build`. It checks formatting, Clippy, Rust types and CLI behavior, then builds the optimized binary. Run `pnpm check:fix` to apply formatting.
+
+For coverage install minisign, npm, the pinned Rust toolchain's `llvm-tools-preview` component and `cargo-llvm-cov` 0.9.3. From a checkout with the v0.14.0 tag, `pnpm test:coverage` builds the historical reference, downloads the digest-checked published S0 package and runs the Rust tests plus the upgrade fixture (`scripts/upgrade/update.py`) against local registries. It writes `coverage/lcov.info` and fails below 90 % line coverage. With existing inputs use `pnpm test:coverage /path/to/built-S0 /path/to/forgemap-0.14.0.tgz`.
 
 ### Trying the CLI locally
 
 ```bash
-pnpm setup && source ~/.zshrc   # once: global bin on PATH (--force on an existing block)
-pnpm build
-pnpm link --global .            # the `.` is required
+cargo build --locked
+export PATH="$PWD/target/debug:$PATH"
 eval "$(forgemap shell-init)"   # fish: forgemap shell-init fish | source
 ```
-
-`pnpm link` reinstalls `node_modules` from the lockfile — expected. After a code change, `pnpm build` is enough. Unlink with `pnpm uninstall -g forgemap`.
 
 ## Branching & PRs
 
