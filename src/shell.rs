@@ -7,8 +7,8 @@ pub const COMPLETE_ENV: &str = "FORGEMAP_COMPLETE";
 
 fn completion(shell: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
     let script = match shell {
-        "bash" => Some(include_str!("../shell/completion.bash")),
-        "powershell" => Some(include_str!("../shell/completion.ps1")),
+        "bash" => Some(include_str!("shell/completion.bash")),
+        "powershell" => Some(include_str!("shell/completion.ps1")),
         _ => None,
     };
     if let Some(script) = script {
@@ -67,11 +67,11 @@ pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
         let mut script = Vec::new();
         if action == "shell-init" {
             let wrapper = if shell == "fish" {
-                include_str!("../shell/wrapper.fish")
+                include_str!("shell/wrapper.fish")
             } else if shell == "powershell" {
-                include_str!("../shell/wrapper.ps1")
+                include_str!("shell/wrapper.ps1")
             } else {
-                include_str!("../shell/wrapper.bash")
+                include_str!("shell/wrapper.bash")
             };
             write!(script, "{}", wrapper.replace("FORGEMAP_WRAPPER", name))?;
         }

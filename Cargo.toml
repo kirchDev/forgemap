@@ -6,7 +6,7 @@ description = "Manage local repositories grouped by forge and namespace"
 repository = "https://github.com/kirchDev/forgemap"
 include = [
   "/src/*.rs",
-  "/shell/*",
+  "/src/shell/*",
   "/benches/*.rs",
   "/build.rs",
   "/Cargo.lock",

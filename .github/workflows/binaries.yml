@@ -6,7 +6,7 @@ on:
       - '**/*.rs'
       - 'Cargo.*'
       - rust-toolchain.toml
-      - shell/**
+      - src/shell/**
       - .github/workflows/binaries.yml
   workflow_call:
     inputs:
