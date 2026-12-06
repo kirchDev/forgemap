@@ -98,7 +98,8 @@ jobs:
       checks: write
     uses: kirchDev/workflows/.github/workflows/_coverage.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
     with:
-      reports: coverage/lcov.info
+      # A single uploaded file lands at the artifact root.
+      reports: lcov.info
 
   distribution:
     name: Distribution
