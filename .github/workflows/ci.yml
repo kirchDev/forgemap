@@ -31,7 +31,7 @@ jobs:
 
   gate:
     name: CI / Gate
-    needs: [check, rust, distribution, coverage, coverage-report]
+    needs: [check, rust, bench, coverage, coverage-report]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -39,13 +39,13 @@ jobs:
         env:
           CHECK: ${{ needs.check.result }}
           RUST: ${{ needs.rust.result }}
-          DISTRIBUTION: ${{ needs.distribution.result }}
+          BENCH: ${{ needs.bench.result }}
           COVERAGE: ${{ needs.coverage.result }}
           REPORT: ${{ needs.coverage-report.result }}
           DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -eu
-          test "$DISTRIBUTION" = success && test "$COVERAGE" = success || exit 1
+          test "$BENCH" = success && test "$COVERAGE" = success || exit 1
           test "$REPORT" = success || test "$REPORT" = skipped
           test "$RUST" = success
           test "$CHECK" = success || { test "$DRAFT" = true && test "$CHECK" = skipped; }
@@ -99,27 +99,13 @@ jobs:
       # A single uploaded file lands at the artifact root.
       reports: lcov.info
 
-  distribution:
-    name: Distribution
+  bench:
+    name: Benchmarks
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      # Outside a Git checkout build.rs stamps the plain crate version, as a release does.
-      - name: Build a release-stamped binary
-        run: |
-          mkdir "$RUNNER_TEMP/native"
-          git archive HEAD | tar -x -C "$RUNNER_TEMP/native"
-          cd "$RUNNER_TEMP/native" && cargo build --locked --release
-      - name: Check distribution with disposable keys and local packages
-        env:
-          FORGEMAP_FIXTURE_BINARY: ${{ runner.temp }}/native/target/release/forgemap
-        run: |
-          sudo apt-get update && sudo apt-get install -y minisign
-          python3 -m unittest discover -s scripts/distribution -v
-          cargo bench --locked --bench scan -- --test
+      - name: Run each benchmark once
+        run: cargo bench --locked --bench scan -- --test

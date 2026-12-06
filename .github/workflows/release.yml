@@ -11,8 +11,22 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+# THE ORDER IS THE POINT. release-please cuts a DRAFT release; nobody sees it
+# and `releases/latest` still names the previous one. Then, each job waiting
+# for the one before:
+#
+#   1. preflight  key, versions and the maintainer's rehearsal sign-off
+#   2. binaries   the four archives, built from the tag
+#   3. assets     sign, checksum, attest, attach to the draft, publish it
+#   4. crate, npm publish to crates.io and npm
+#
+# A run that stops leaves only a draft. Re-running failed jobs of the same run
+# skips what a registry already holds.
+
 env:
-  # Public item ID for KIRCHDEV_FORGEMAP_MINISIGN_KEY in kirchDev-ci.
+  # Public item ID for KIRCHDEV_FORGEMAP_MINISIGN_KEY in kirchDev-ci: the
+  # minisign secret key matching minisign.pub, without a password
+  # (`minisign -G -W`). The zero id stops every release before signing.
   MINISIGN_SECRET_KEY_BWS_ID: 5bccd3e9-7f53-4e59-b300-b517002add3d
 
 jobs:
@@ -29,6 +43,7 @@ jobs:
       BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
 
   preflight:
+    name: Preflight
     needs: release-please
     if: needs.release-please.outputs.release-created == 'true'
     runs-on: ubuntu-24.04
@@ -42,16 +57,27 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
-      - name: Require the reviewed key and maintainer rehearsal evidence
+      - name: Require the signing key, matching versions and the rehearsal sign-off
+        shell: bash
         run: |
-          set -eu
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3 scripts/distribution/stage.py preflight "$TAG" .
-          [[ "$MINISIGN_SECRET_KEY_BWS_ID" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]
-          test "$MINISIGN_SECRET_KEY_BWS_ID" != 00000000-0000-0000-0000-000000000000
-          [[ "$REHEARSAL" =~ ^https://[^[:space:]]+$ ]]
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || fail "The tag does not point at this commit."
+          [[ "$MINISIGN_SECRET_KEY_BWS_ID" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || fail "MINISIGN_SECRET_KEY_BWS_ID is not an id."
+          test "$MINISIGN_SECRET_KEY_BWS_ID" != 00000000-0000-0000-0000-000000000000 || fail "MINISIGN_SECRET_KEY_BWS_ID is the placeholder."
+          [[ "$REHEARSAL" =~ ^https://[^[:space:]]+$ ]] || fail "Set FORGEMAP_S2_REHEARSAL to the rehearsal evidence URL first."
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "forgemap") | .version')
+          test "$TAG" = "v$version" || fail "$TAG does not match the crate version $version."
+          test "$(jq -r .version package.json)" = "$version" || fail "package.json differs from the crate version."
+          test "$(jq -r '."."' .release-please-manifest.json)" = "$version" || fail "The release-please manifest differs from the crate version."
+          key=$(sed -n 2p minisign.pub)
+          case "$key" in *PLACEHOLDER*) fail "minisign.pub still holds the placeholder key." ;; esac
+          test "$(printf '%s' "$key" | base64 -d | wc -c)" -eq 42 || fail "minisign.pub is not a minisign public key."
+          grep -qxF "pubkey = \"$key\"" Cargo.toml || fail "cargo-binstall metadata names a different key."
+          grep -qxF "PUBKEY='$key'" install.sh || fail "install.sh names a different key."
 
   binaries:
+    name: Build binaries
     needs: [release-please, preflight]
     permissions:
       contents: read
@@ -59,33 +85,33 @@ jobs:
     with:
       tag: ${{ needs.release-please.outputs.tag-name }}
 
-  sign:
+  assets:
+    name: Sign, attach and publish the release
     needs: [release-please, binaries]
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
-      attestations: write
+      contents: write
       id-token: write
+      attestations: write
     env:
       TAG: ${{ needs.release-please.outputs.tag-name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.TAG }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: binary-*
           merge-multiple: true
-          path: ${{ runner.temp }}/signed
-      - name: Prepare crate and npm payloads before reading the signing key
-        run: |
-          set -eu
-          sudo apt-get update && sudo apt-get install -y minisign
-          cargo package --locked
-          cp "target/package/forgemap-${TAG#v}.crate" "$RUNNER_TEMP/signed/"
-          python3 scripts/distribution/stage.py prepare "$TAG" "$RUNNER_TEMP/signed"
-      - name: Read the dedicated forgemap key
+          path: dist/release
+      # Installed before the key is read, so no package manager step sees it.
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      # `set_env: false`: the key is a step output for the signing step alone.
+      - name: Read the signing key
         id: key
         uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
         with:
@@ -93,53 +119,80 @@ jobs:
           cloud_region: eu
           set_env: false
           secrets: |
-            ${{ env.MINISIGN_SECRET_KEY_BWS_ID }} > FORGEMAP_KEY
-      - name: Sign and verify each payload and the checksum manifest
+            ${{ env.MINISIGN_SECRET_KEY_BWS_ID }} > MINISIGN_SECRET_KEY
+      # Each file gets a `.sig` beside it (cargo-binstall looks for
+      # `<url>.sig`). The trusted comment binds the bytes to this tag, file
+      # name and digest; install.sh and src/release.rs check it verbatim.
+      - name: Sign and checksum
+        working-directory: dist/release
         env:
-          KEY: ${{ steps.key.outputs.FORGEMAP_KEY }}
+          MINISIGN_SECRET_KEY: ${{ steps.key.outputs.MINISIGN_SECRET_KEY }}
         run: |
-          set -eu
-          umask 077
-          keyfile=$(mktemp)
-          trap 'rm -f "$keyfile"' EXIT
-          printf '%s\n' "$KEY" > "$keyfile"
-          unset KEY
-          python3 scripts/distribution/stage.py sign "$TAG" "$RUNNER_TEMP/signed" "$keyfile"
+          set -euo pipefail
+          cp ../../install.sh ../../forgemap.schema.json .
+          KEY="$RUNNER_TEMP/minisign.key"
+          ( umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY" )
+          unset MINISIGN_SECRET_KEY
+          trap 'rm -f "$KEY"' EXIT
+          # Bytes 3-4 of the key name its KDF: zero for an unattended key.
+          kdf="$(sed -n 2p "$KEY" | base64 -d 2>/dev/null | head -c 4 | tail -c 2 | od -An -tx1 | tr -d ' \n')"
+          if [ "$kdf" != 0000 ]; then
+            echo '::error::Use a dedicated unattended minisign key (minisign -G -W). Nothing was signed.'
+            exit 1
+          fi
+          files="forgemap-*.tar.gz install.sh forgemap.schema.json"
+          # shellcheck disable=SC2086
+          sha256sum $files > SHA256SUMS
+          # shellcheck disable=SC2086
+          for f in $files SHA256SUMS; do
+            digest="$(sha256sum "$f" | cut -d ' ' -f 1)"
+            minisign -S -s "$KEY" -m "$f" -x "$f.sig" -t "forgemap tag=${TAG} file=${f} sha256=${digest}" < /dev/null
+            minisign -V -q -p ../../minisign.pub -m "$f" -x "$f.sig"
+          done
+          ls -l
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-path: ${{ runner.temp }}/signed/*
+          subject-path: |
+            dist/release/forgemap-*.tar.gz
+            dist/release/install.sh
+            dist/release/forgemap.schema.json
+      # The npm job packs these very bytes, not whatever the release page
+      # holds by then.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-release
-          path: ${{ runner.temp }}/signed/
+          path: dist/release
           if-no-files-found: error
           retention-days: 30
-
-  github-release:
-    needs: [release-please, sign]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      attestations: read
-    env:
-      TAG: ${{ needs.release-please.outputs.tag-name }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: signed-release
-          path: ${{ runner.temp }}/signed
-      - run: sudo apt-get update && sudo apt-get install -y minisign
-      - run: python3 scripts/distribution/publish.py github "$TAG" "$RUNNER_TEMP/signed"
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # Each archive's attestation must name this workflow, this commit, a
+      # GitHub-hosted runner and the archive's own name and digest.
+      - name: Verify the attestations
+        working-directory: dist/release
+        run: |
+          set -euo pipefail
+          for f in forgemap-*.tar.gz; do
+            digest="$(sha256sum "$f" | cut -d ' ' -f 1)"
+            gh attestation verify "$f" --repo "$GH_REPO" \
+              --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA" --deny-self-hosted-runners --format json \
+              | jq -e --arg f "$f" --arg d "$digest" \
+                  'any(.[].verificationResult.statement.subject[]; .name == $f and .digest.sha256 == $d)' > /dev/null
+          done
+      - name: Attach to the draft and publish it
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true || {
+            echo "::error::$TAG is already public; inspect it before re-running."
+            exit 1
+          }
+          gh release upload "$TAG" dist/release/* --clobber
+          gh release edit "$TAG" --draft=false --latest
 
   crate:
-    needs: [release-please, github-release]
+    name: Publish to crates.io
+    needs: [release-please, assets]
     runs-on: ubuntu-24.04
+    # The Trusted Publisher is bound to this environment.
     environment: crates-io
     permissions:
       contents: read
@@ -149,22 +202,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.TAG }}
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: signed-release
-          path: ${{ runner.temp }}/signed
-      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Skip a version crates.io already holds
+        id: exists
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A 'forgemap-release (github.com/kirchDev/forgemap)' \
+            "https://crates.io/api/v1/crates/forgemap/${TAG#v}")
+          echo "published=$([ "$code" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: steps.exists.outputs.published != 'true'
         id: auth
-      - run: python3 scripts/distribution/publish.py crate "$TAG" "$RUNNER_TEMP/signed"
+      - name: Publish
+        if: steps.exists.outputs.published != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
 
   npm:
-    needs: [release-please, github-release]
+    name: Publish to npm
+    needs: [release-please, assets]
     runs-on: ubuntu-24.04
+    # The Trusted Publishers are bound to this environment.
     environment: npm
     permissions:
       contents: read
@@ -174,15 +233,74 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.TAG }}
           persist-credentials: false
+      # No `registry-url`: Trusted Publishing needs no token placeholder.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: signed-release
-          path: ${{ runner.temp }}/signed
-      - run: sudo apt-get update && sudo apt-get install -y minisign
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24.23.0
-          package-manager-cache: false
-      - run: python3 scripts/distribution/publish.py npm "$TAG" "$RUNNER_TEMP/signed"
+          path: dist/release
+      # Checked again before packing: each archive listed once in the signed
+      # SHA256SUMS, its digest matching, signed for this tag, file and digest.
+      - name: Verify the signed archives
+        working-directory: dist/release
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y minisign
+          minisign -V -q -p ../../minisign.pub -m SHA256SUMS -x SHA256SUMS.sig
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+            f="forgemap-${target}.tar.gz"
+            test "$(awk -v f="$f" '$2 == f' SHA256SUMS | wc -l)" -eq 1
+            have="$(sha256sum "$f" | cut -d ' ' -f 1)"
+            test "$(awk -v f="$f" '$2 == f { print $1 }' SHA256SUMS)" = "$have"
+            minisign -V -q -p ../../minisign.pub -m "$f" -x "$f.sig"
+            test "$(sed -n 's/^trusted comment: //p' "$f.sig")" = "forgemap tag=${TAG} file=${f} sha256=${have}"
+          done
+      # One package per platform holding that archive's binary, and the
+      # launcher pinning each of them to this exact version.
+      - name: Build the packages
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          common=$(jq '{version, license, repository, homepage, description}' package.json)
+          deps='{}'
+          for pair in linux-x64:x86_64-unknown-linux-musl linux-arm64:aarch64-unknown-linux-musl \
+                      darwin-x64:x86_64-apple-darwin darwin-arm64:aarch64-apple-darwin; do
+            platform="${pair%%:*}" target="${pair#*:}"
+            name="@kirchdev/forgemap-${platform}"
+            dir="dist/npm/forgemap-${platform}"
+            mkdir -p "$dir/bin"
+            tar -xzf "dist/release/forgemap-${target}.tar.gz" -C "$dir/bin" forgemap
+            test "$(ls "$dir/bin")" = forgemap
+            chmod 755 "$dir/bin/forgemap"
+            cp LICENSE "$dir/"
+            jq -n --argjson c "$common" --arg n "$name" --arg os "${platform%-*}" --arg cpu "${platform#*-}" \
+              '$c + {name: $n, os: [$os], cpu: [$cpu], preferUnplugged: true, files: ["bin"]}' > "$dir/package.json"
+            deps=$(jq --arg n "$name" --arg v "$version" '. + {($n): $v}' <<< "$deps")
+          done
+          dir=dist/npm/forgemap
+          mkdir -p "$dir/bin"
+          cp npm/forgemap.mjs "$dir/bin/" && cp LICENSE "$dir/"
+          jq -n --argjson c "$common" --argjson d "$deps" \
+            '$c + {name: "forgemap", bin: {forgemap: "bin/forgemap.mjs"}, files: ["bin"], optionalDependencies: $d}' > "$dir/package.json"
+      # Platform packages first: the launcher's optional dependencies must
+      # exist by the time anyone can install it. A version already on the
+      # registry (a re-run) is skipped.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          publish() {
+            name="$(jq -r .name "$1/package.json")"
+            version="$(jq -r .version "$1/package.json")"
+            if npm view "${name}@${version}" version > /dev/null 2>&1; then
+              echo "${name}@${version} is already published."
+              return
+            fi
+            npm publish --provenance --access public --ignore-scripts "./$1"
+          }
+          for dir in dist/npm/forgemap-*/; do publish "${dir%/}"; done
+          publish dist/npm/forgemap
