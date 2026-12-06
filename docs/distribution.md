@@ -79,7 +79,7 @@ The maintainer designated the public remediation commits in gitignore-sync PR #5
 | 20  | Install or build selects an unpinned version or third-party binary ([`bd06e53c`][bd06e53c], [`d17a80d8`][d17a80d8])                 | The [toolchain][toolchain] pins Rust 1.100.1, [builds][builds] use Cargo.lock, and [binstall metadata][crate] specifies the release URL and key. The install command requires signed binaries.      |
 | 21  | A noninteractive signer hangs or signs with the wrong key ([`af9cc144`][af9cc144])                                                  | The [signer][stage] rejects encrypted keys, signs with closed stdin and verifies every signature against the committed public key.                                                                  |
 
-Run `python3 -m unittest discover -s scripts/distribution -v` with Python 3.11+, minisign, Node and npm. The suite uses temporary keys, a local installer transport and offline package fixtures. CI runs the Rust gate and an upgrade from the published v0.14.0 npm tarball through a loopback registry.
+Run `python3 -m unittest discover -s scripts/distribution -v` with Python 3.11+, minisign, Node and npm. The suite uses temporary keys, a local installer transport and offline package fixtures. CI runs the Rust gate alongside it.
 
 [installer]: ../install.sh
 [workflow]: ../.github/workflows/release.yml

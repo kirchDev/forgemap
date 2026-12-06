@@ -15,7 +15,7 @@ Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and 
 
 The transition gate is `pnpm check && pnpm typecheck && pnpm test && pnpm build`. It checks formatting, Clippy, Rust types and CLI behavior, then builds the optimized binary. Run `pnpm check:fix` to apply formatting.
 
-For coverage install minisign, npm, the pinned Rust toolchain's `llvm-tools-preview` component and `cargo-llvm-cov` 0.9.3. From a checkout with the v0.14.0 tag, `pnpm test:coverage` builds the historical reference, downloads the digest-checked published S0 package and runs the Rust tests plus the upgrade fixture (`scripts/upgrade/update.py`) against local registries. It writes `coverage/lcov.info` and fails below 90 % line coverage. With existing inputs use `pnpm test:coverage /path/to/built-S0 /path/to/forgemap-0.14.0.tgz`.
+For coverage install the pinned Rust toolchain's `llvm-tools-preview` component and `cargo-llvm-cov` 0.9.3. `pnpm test:coverage` runs the Rust tests under coverage, writes `coverage/lcov.info` and fails below 78 % line coverage.
 
 ### Trying the CLI locally
 

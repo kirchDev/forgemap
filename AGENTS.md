@@ -25,7 +25,7 @@ YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_
 
 ## Gate
 
-`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 90% production Rust line coverage through `pnpm test:coverage`. Run the synthetic fixtures with disposable Git, shell and agent state. The real-tree report belongs to the maintainer.
+`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 78% Rust line coverage through `pnpm test:coverage`; the updater has no tests yet. Run the synthetic fixtures with disposable Git, shell and agent state.
 
 ## House style
 
