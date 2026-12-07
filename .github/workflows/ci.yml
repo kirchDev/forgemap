@@ -31,7 +31,7 @@ jobs:
 
   gate:
     name: CI / Gate
-    needs: [check, rust, bench, coverage, coverage-report]
+    needs: [check, rust, windows, bench, coverage, coverage-report]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
@@ -39,6 +39,7 @@ jobs:
         env:
           CHECK: ${{ needs.check.result }}
           RUST: ${{ needs.rust.result }}
+          WINDOWS: ${{ needs.windows.result }}
           BENCH: ${{ needs.bench.result }}
           COVERAGE: ${{ needs.coverage.result }}
           REPORT: ${{ needs.coverage-report.result }}
@@ -47,7 +48,7 @@ jobs:
           set -eu
           test "$BENCH" = success && test "$COVERAGE" = success || exit 1
           test "$REPORT" = success || test "$REPORT" = skipped
-          test "$RUST" = success
+          test "$RUST" = success && test "$WINDOWS" = success || exit 1
           test "$CHECK" = success || { test "$DRAFT" = true && test "$CHECK" = skipped; }
 
   rust:
@@ -56,6 +57,34 @@ jobs:
     with:
       locked: true
       cargo-deny: false
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+      - name: Start the program through the npm launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d)"
+          root="$(cygpath -u "$GITHUB_WORKSPACE")"
+          package=node_modules/@kirchdev/forgemap-win32-x64
+          mkdir -p node_modules/forgemap/bin "$package/bin"
+          echo '{"name":"forgemap","version":"1.0.0","type":"module"}' > node_modules/forgemap/package.json
+          echo '{"name":"@kirchdev/forgemap-win32-x64","version":"1.0.0"}' > "$package/package.json"
+          cp "$root/npm/forgemap.mjs" node_modules/forgemap/bin/
+          (cd "$root" && cargo build --locked)
+          cp "$root/target/debug/forgemap.exe" "$package/bin/"
+          node node_modules/forgemap/bin/forgemap.mjs --version | grep '^forgemap '
+          code=0
+          node node_modules/forgemap/bin/forgemap.mjs no-such-command || code=$?
+          test "$code" = 2
 
   node:
     name: Node
