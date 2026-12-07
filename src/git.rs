@@ -1,5 +1,6 @@
 use crate::{
     config::{Forge, Loaded, flag, strarg},
+    hooks::Hooks,
     layout::{self, Repo},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -366,6 +367,13 @@ pub enum CloneMode {
     Restore,
 }
 
+/// The result of a clone command for one repository.
+pub struct Checkout {
+    pub repo: Repo,
+    /// False if the checkout was already there.
+    pub created: bool,
+}
+
 /// How a clone shares the terminal with the rest of its batch.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CloneIo<'a> {
@@ -540,7 +548,7 @@ pub fn clone_one(
     a: &ArgMatches,
     mode: CloneMode,
     io: CloneIo,
-) -> Result<Repo> {
+) -> Result<Checkout> {
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
     let branch = strarg(a, "branch");
     let submodules = flag(a, "submodules");
@@ -585,7 +593,10 @@ pub fn clone_one(
         if let Some((name, _)) = size {
             eprintln!("The existing clone was not made {name}");
         }
-        return Ok(r);
+        return Ok(Checkout {
+            repo: r,
+            created: false,
+        });
     }
     let protocol = protocol
         .or(f.protocol.as_deref())
@@ -646,7 +657,10 @@ pub fn clone_one(
     if submodules {
         fetch_submodules(&r, io)?;
     }
-    Ok(r)
+    Ok(Checkout {
+        repo: r,
+        created: true,
+    })
 }
 
 /// Group the clones that may run at the same time. Equal and nested destinations
@@ -725,6 +739,7 @@ pub fn clone_batch(
     mode: CloneMode,
     workers: usize,
 ) -> Result<()> {
+    let hooks = Hooks::load(ctx, a)?;
     let mut failed = 0;
     let mut results = Vec::new();
     let ssh;
@@ -747,7 +762,10 @@ pub fn clone_batch(
         group
             .iter()
             .map(|&i| {
-                let result = clone_one(ctx, &slugs[i], a, mode, io);
+                let result = clone_one(ctx, &slugs[i], a, mode, io).and_then(|checkout| {
+                    hooks.run(ctx, &checkout)?;
+                    Ok(checkout.repo)
+                });
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
                     match &targets[i] {

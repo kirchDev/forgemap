@@ -124,6 +124,7 @@ forgemap clone owner/a --branch next   # check out another branch, one repo only
 forgemap clone owner/a --submodules     # also fetch submodules, recursively
 forgemap clone owner/a --shallow        # only the latest commit, to read the current files
 forgemap clone owner/a --partial        # full history, file contents on demand, to work in a large repo
+forgemap clone owner/a --no-hooks       # skip the hooks of your user-level config
 
 forgemap cd kirchDev/laravel-pbac        # exact slug → direct cd
 forgemap cd laravel                      # fuzzy single match → direct cd
@@ -401,6 +402,7 @@ The config is discovered by walking **up** from your current directory (so `forg
 | `forges.<name>.root` | Optional. Base directory for this forge, for example on a second disk. Overrides the top-level `root`. See [several roots](docs/2.guides/1.configure-a-forge.md#keep-a-forge-in-another-root). |
 | `forges.<name>.dir`  | Subdirectory under the root where this forge's clones live. The directories of two forges should not be the same or nested. This is an error as soon as a forge sets its own `root`, and a warning of `validate` otherwise. |
 | `forges.<name>.protocol` | Optional. `'ssh'` or `'https'` for this forge (`git`, `azure-devops`, `github`, `gitlab`), overriding the top-level `protocol`. Whatever form the slug takes — `owner/repo`, HTTPS or SSH URL — the clone uses it. Override per call with `--ssh` / `--https`; precedence is flag → forge → top-level. |
+| `hooks`              | Optional. Programs to run in new checkouts, by host and namespace. Only read from your user-level config. See [the guide](docs/2.guides/1.configure-a-forge.md#run-hooks-after-cloning). |
 
 </details>
 

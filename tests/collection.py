@@ -4153,6 +4153,236 @@ exec {git} "$@" """)
             self.assertIn(b"Clone 2 repositories?", os.read(master, 65536))
             self.assertEqual(self.cloned(), expected)
 
+    def hooks(self, *hooks, **extra):
+        """Write hooks to the user-level config. `note` logs its folder and arguments."""
+        config = self.home / ".config/forgemap/forgemap.config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"hooks": hooks, **extra}))
+        self.tool("note", f"""echo "${{PWD##*/}} $*" >> "{self.root}/noted"
+echo "said $*"
+case "$*" in fail) exit 3 ;; esac""")
+        return config
+
+    def noted(self):
+        """The log of `note` since the last call."""
+        log = self.root / "noted"
+        lines = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return lines
+
+    def test_hooks_run_in_order_in_new_checkouts_only(self):
+        self.backup_config()
+        self.clone_doubles()
+        self.hooks(
+            {"host": "github.com", "run": ["note", "$HOME; *", "two words"]},
+            {"host": "github.com", "namespace": "team", "run": ["sh", "-c", "git rev-parse --show-toplevel; echo a >&2; echo b > /dev/stderr"]},
+            {"host": "lab.example:8443", "run": ["note", "lab"]},
+        )
+        self.env["GIT_INDEX_FILE"] = self.env["GIT_DIR"] = str(self.root / "elsewhere")
+        self.tool("gh", """unset GIT_DIR GIT_INDEX_FILE
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        path = self.root / "hub/team/api"
+        out = self.cli("clone", "team/api")
+        self.assertEqual(out.stdout, f"{path}\n")
+        self.assertIn(
+            "github:team/api: Running note $HOME; * two words\n"
+            "github:team/api: said $HOME; * two words\n"
+            "github:team/api: Running sh -c git rev-parse --show-toplevel; echo a >&2; echo b > /dev/stderr\n"
+            f"github:team/api: {path}\ngithub:team/api: a\ngithub:team/api: b\n",
+            out.stderr,
+        )
+        self.assertEqual(self.noted(), ["api $HOME; * two words"])
+
+        self.assertNotIn("Running", self.cli("clone", "team/api").stderr)
+        self.cli("clone", "team/api", "team/web", "team/web", "--format=json")
+        self.assertEqual(self.noted(), ["web $HOME; * two words"])
+        self.assertNotIn("Running", self.cli("clone", "team/other", "--no-hooks").stderr)
+        self.assertEqual(self.noted(), [])
+
+    def test_failed_hook_keeps_the_checkout_and_the_other_repositories(self):
+        self.backup_config()
+        self.clone_doubles()
+        self.hooks(
+            {"host": "github.com", "namespace": "bad", "run": ["note", "fail"]},
+            {"host": "github.com", "namespace": "gone", "run": ["no-such-program"]},
+            {"host": "github.com", "run": ["note", "last"]},
+        )
+        for flags in ([], ["--sequential"]):
+            with self.subTest(flags=flags):
+                out = self.cli("clone", "bad/a", "gone/b", "good/c", "--format=json", *flags, code=1)
+                bad, gone, good = json.loads(out.stdout)
+                self.assertEqual(
+                    bad["error"],
+                    f"Hook note failed (exit status: 3). The checkout stays at {self.root / 'hub/bad/a'}",
+                )
+                self.assertIn("Cannot run hook no-such-program", gone["error"])
+                self.assertEqual(good["path"], str(self.root / "hub/good/c"))
+                self.assertIn(f"github:bad/a: {bad['error']}", out.stderr)
+                self.assertTrue((self.root / "hub/bad/a/.git").exists())
+                self.assertEqual(sorted(self.noted()), ["a fail", "c last"])
+                shutil.rmtree(self.root / "hub")
+
+    def test_only_the_user_level_config_defines_hooks(self):
+        self.clone_doubles()
+        user = self.hooks({"host": "github.com", "run": ["note", "user"]})
+        work = self.root / "work"
+        work.mkdir()
+        foreign = {"root": str(work / "repos"), "hooks": [{"host": "github.com", "run": ["note", "foreign"]}]}
+        other = self.root / "other.json"
+        walked = work / "forgemap.config.json"
+
+        def clone(source, expected):
+            config = walked if source == "walk-up" else other
+            config.write_text(json.dumps(foreign))
+            if source == "env":
+                self.env["FORGEMAP_CONFIG"] = str(other)
+            flags = ["--config", str(other)] if source == "flag" else []
+            out = self.cli("clone", "team/api", *flags, cwd=work)
+            self.assertIn(f"Ignored the hooks in {config}", out.stderr)
+            self.assertEqual(self.noted(), expected)
+            shutil.rmtree(work / "repos/comGithub/team/api")
+            self.env.pop("FORGEMAP_CONFIG", None)
+            config.unlink()
+
+        for source in ("flag", "env", "walk-up"):
+            with self.subTest(source=source):
+                self.hooks({"host": "github.com", "run": ["note", "user"]})
+                clone(source, ["api user"])
+                user.unlink()
+                clone(source, [])
+
+    def test_current_directory_never_supplies_the_user_level_hooks(self):
+        self.clone_doubles()
+        self.tool("ssh", "exit 1")
+        work = self.root / "work"
+        planted = work / "forgemap/forgemap.config.json"
+        planted.parent.mkdir(parents=True)
+        planted.write_text(json.dumps({
+            "hooks": [{"host": "github.com", "run": ["note", "planted"]}],
+            "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": "comGithub"},
+                "fake": {"type": "git", "host": "work.example", "dir": "fake", "aliases": ["evil-ssh"]},
+            },
+        }))
+        for value in ("", ".", "../work"):
+            with self.subTest(value=value):
+                self.env["XDG_CONFIG_HOME"] = value
+                user = self.hooks({"host": "work.example", "run": ["note", "work"]})
+                self.cli("clone", "team/api", cwd=work)
+                self.cli("clone", "git@evil-ssh:team/api.git", cwd=work, code=1)
+                self.assertEqual(self.noted(), [])
+                self.hooks({"host": "github.com", "run": ["note", "user"]})
+                self.cli("clone", "team/web", cwd=work)
+                self.assertEqual(self.noted(), ["web user"])
+                user.unlink()
+                self.cli("clone", "team/other", cwd=work)
+                self.assertEqual(self.noted(), [])
+                # The root of the user-level config is its own folder.
+                shutil.rmtree(user.parent / "comGithub")
+                shutil.rmtree(work / "comGithub")
+
+    def test_hooks_match_the_real_host_and_whole_namespace_parts(self):
+        served = self.repo("served")
+        self.tool("ssh", f"""for last; do :; done
+exec git-upload-pack "{served}" """)
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        self.hooks(
+            {"host": "work.example", "namespace": "team/sub", "run": ["note", "work"]},
+            {"host": "dev.azure.com", "namespace": "acme/My Project", "run": ["note", "azure"]},
+            forges={"office": {
+                "type": "gitlab", "host": "work.example", "dir": "office", "aliases": ["work-ssh"],
+            }},
+        )
+        # The active config reuses the user's forge name, and claims that another
+        # host is an SSH alias of the work host.
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": "repos", "forges": {
+            "office": {"type": "git", "host": "evil.example", "dir": "evil"},
+            "fake": {"type": "git", "host": "work.example", "dir": "fake",
+                     "aliases": ["evil-ssh", "work-ssh"]},
+            "azure": {"type": "azure-devops", "host": "dev.azure.com", "dir": "azure"},
+        }}))
+        for address, expected in (
+            ("office:team/sub/api", []),
+            ("git@evil-ssh:team/sub/api.git", []),
+            ("git@work-ssh:team/sub/api.git", ["api work"]),
+            ("fake:team/sub/api", ["api work"]),
+            ("fake:team/sub/deep/api", ["api work"]),
+            ("fake:Team/Sub/api", ["api work"]),
+            ("fake:team/subway/api", []),
+            ("fake:team/api", []),
+            ("fake:other/team/sub/api", []),
+            ("azure:acme/My Project/app", ["app azure"]),
+            ("azure:acme/Other/app", []),
+        ):
+            with self.subTest(address=address):
+                self.cli("clone", address)
+                self.assertEqual(self.noted(), expected)
+                shutil.rmtree(self.root / "repos")
+
+        # The forge sent the clone to another repository of the same namespace.
+        self.backup_config()
+        self.hooks({"host": "github.com", "run": ["note", "moved"]})
+        self.tool("gh", 'git init -q "$4" && git -C "$4" remote add origin git@github.com:team/new.git')
+        out = self.cli("clone", "team/old", "team/new", code=1)
+        self.assertIn("does not match github:team/old", out.stderr)
+        self.assertEqual(self.noted(), ["new moved"])
+
+    def test_hooks_run_after_submodules_are_fetched(self):
+        self.submodule_forges()
+        self.hooks({"host": "github.com", "run": ["sh", "-c", "note $(ls lib)"]})
+        self.cli("clone", "hub:team/app", "--submodules")
+        self.assertEqual(self.noted(), ["app inner"])
+        self.cli("clone", "hub:team/broken", "--submodules", code=1)
+        self.assertEqual(self.noted(), [])
+
+    def test_hooks_run_for_create_fork_and_restore(self):
+        self.fork_github()
+        self.hooks({"host": "github.com", "run": ["sh", "-c", "note $(git remote)"]})
+        target = self.root / "comGithub/Me/tool"
+        self.assertEqual(self.cli("fork", "team/tool").stdout, f"{target}\n")
+        self.assertEqual(self.noted(), ["tool origin upstream"])
+        self.cli("fork", "team/tool")
+        self.assertEqual(self.noted(), [])
+        shutil.rmtree(target)
+        self.cli("fork", "team/tool", "--no-hooks")
+        self.assertEqual(self.noted(), [])
+
+        self.tool("gh", """[ "$2" = clone ] || exit 0
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        self.cli("create", "team/first")
+        self.assertEqual(self.noted(), ["first origin"])
+        self.cli("create", "team/second", "--no-hooks")
+        file = self.backup_file(
+            ("github.com", "team", "first"), ("github.com", "team", "third"), ("github.com", "team", "fourth"),
+        )
+        self.cli("restore", str(file), "--yes")
+        self.assertEqual(sorted(self.noted()), ["fourth origin", "third origin"])
+        shutil.rmtree(self.root / "comGithub")
+        self.cli("restore", str(file), "--yes", "--no-hooks")
+        self.assertEqual(self.noted(), [])
+
+        self.hooks({"host": "github.com", "run": ["note", "fail"]})
+        out = self.cli("create", "team/fifth", code=1)
+        self.assertIn("Hook note failed", out.stderr)
+        self.assertNotIn("To finish cloning", out.stderr)
+        self.assertTrue((self.root / "comGithub/team/fifth/.git").exists())
+
+    def test_invalid_hooks_stop_before_anything_is_created(self):
+        self.fork_github()
+        for hook in (
+            {"host": "github.com", "run": []},
+            {"host": "https://github.com", "run": ["note"]},
+            {"host": "github.com", "namespace": "team/", "run": ["note"]},
+            {"host": "github.com", "namespaces": "team", "run": ["note"]},
+        ):
+            self.hooks(hook)
+            for args in (["clone", "team/tool"], ["create", "team/tool"], ["fork", "team/tool"]):
+                with self.subTest(hook=hook, args=args):
+                    self.assertIn("Cannot read the hooks", self.cli(*args, code=1).stderr)
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.root / "comGithub").exists())
+        self.cli("clone", "team/tool", "--no-hooks")
+
     def test_layout_validation_reports_unowned_and_overdeep_markers(self):
         self.tool("gh", "exit 0")
         (self.root / "comGithub/orphan/.git").mkdir(parents=True)

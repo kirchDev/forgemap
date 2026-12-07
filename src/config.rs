@@ -18,6 +18,17 @@ pub struct Worktrees {
     pub dir: PathBuf,
 }
 
+/// A program to run in every new checkout from this host. A misspelled `namespace`
+/// must not widen the hook to the whole host, so unknown keys are errors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub run: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Namespace {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,6 +109,8 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub allow_unsafe_keys: Profile,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<Hook>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<Worktrees>,
     pub root: PathBuf,
@@ -112,6 +125,7 @@ impl Default for Config {
             worktrees: None,
             profiles: BTreeMap::new(),
             allow_unsafe_keys: Profile::new(),
+            hooks: Vec::new(),
             root: ".".into(),
             default_forge: "github".into(),
             protocol: None,

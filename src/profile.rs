@@ -13,7 +13,7 @@ use std::{
     process::Command,
 };
 
-fn user_dir() -> Result<PathBuf> {
+pub fn user_dir() -> Result<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -42,16 +42,21 @@ fn quote(s: &str) -> Result<String> {
     ))
 }
 
-fn trusted_values() -> Result<Profile> {
+/// The config only the user controls, whichever config is active.
+pub fn user_config() -> Result<Option<serde_json::Value>> {
     let Some(path) = config::discover(&user_dir()?)? else {
-        return Ok(Profile::new());
+        return Ok(None);
     };
     let Some(file) = crate::update_files::open_plain(&path, false) else {
-        return Ok(Profile::new());
+        return Ok(None);
     };
-    let value = config::read(&path, &std::io::read_to_string(file)?)?;
-    Ok(value
-        .get("allowUnsafeKeys")
+    config::read(&path, &std::io::read_to_string(file)?).map(Some)
+}
+
+fn trusted_values() -> Result<Profile> {
+    Ok(user_config()?
+        .as_ref()
+        .and_then(|value| value.get("allowUnsafeKeys"))
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?
         .unwrap_or_default())

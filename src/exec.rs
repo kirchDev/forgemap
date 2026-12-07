@@ -9,9 +9,10 @@ use clap::ArgMatches;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    path::Path,
     process::{Command, Output, Stdio},
     sync::Mutex,
 };
@@ -68,15 +69,10 @@ pub fn run(
     progress.into_inner().unwrap().2
 }
 
-fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, &str)]) -> Result<Option<Output>> {
-    if git::is_linked(&repo.path)? {
-        return Ok(None);
-    }
+/// A program with its arguments, to run in a checkout without a shell.
+pub fn program(checkout: &Path, command: &[impl AsRef<OsStr>]) -> Command {
     let mut program = Command::new(&command[0]);
-    program
-        .args(&command[1..])
-        .current_dir(&repo.path)
-        .envs(env.iter().copied());
+    program.args(&command[1..]).current_dir(checkout);
     // Set inside a Git hook, these would point every checkout at the hook's repository.
     for key in [
         "GIT_DIR",
@@ -87,7 +83,14 @@ fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, &str)]) -> Result<Op
     ] {
         program.env_remove(key);
     }
-    collect(&mut program)
+    program
+}
+
+fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, &str)]) -> Result<Option<Output>> {
+    if git::is_linked(&repo.path)? {
+        return Ok(None);
+    }
+    collect(program(&repo.path, command).envs(env.iter().copied()))
         .with_context(|| format!("Cannot run {}", command[0].display()))
         .map(Some)
 }
@@ -104,7 +107,7 @@ fn read_available(pipe: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) -> io::R
 /// Collect everything a program writes until it exits. A background process can
 /// hold the pipes open and keep writing, so the end of the streams is not awaited.
 /// Files would not do: a program that opens /dev/stdout truncates them.
-fn collect(command: &mut Command) -> io::Result<Output> {
+pub fn collect(command: &mut Command) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -165,20 +168,28 @@ fn print_stdout(run: &Run) -> io::Result<()> {
     stdout.flush()
 }
 
+/// Put a label in front of every line and end the last one.
+pub fn labelled(label: &str, text: &[u8]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for line in text.split_inclusive(|byte| *byte == b'\n') {
+        lines.extend_from_slice(label.as_bytes());
+        lines.extend_from_slice(b": ");
+        lines.extend_from_slice(line);
+    }
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        lines.push(b'\n');
+    }
+    lines
+}
+
 /// Name the repository on every line, because the heading is missing when only
 /// stdout is redirected.
 fn print_stderr(run: &Run) -> io::Result<()> {
     let slug = run.repo.qualified();
-    let mut lines = Vec::new();
-    if let Ok(out) = &run.outcome {
-        for line in out.stderr.split_inclusive(|byte| *byte == b'\n') {
-            write!(lines, "{slug}: ")?;
-            lines.extend_from_slice(line);
-        }
-        if !out.stderr.is_empty() && !out.stderr.ends_with(b"\n") {
-            lines.push(b'\n');
-        }
-    }
+    let mut lines = match &run.outcome {
+        Ok(out) => labelled(&slug, &out.stderr),
+        Err(_) => Vec::new(),
+    };
     if let Some(error) = run.error() {
         writeln!(lines, "{slug}: {error}")?;
     } else if let Some(code) = run.exit_code().filter(|code| *code != 0) {

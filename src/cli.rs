@@ -14,6 +14,12 @@ fn tag_filter() -> Arg {
     .action(ArgAction::Append)
     .value_parser(crate::tags::parse)
 }
+fn no_hooks() -> Arg {
+    flag(
+        "no-hooks",
+        "Skip the hooks of your user-level config for new clones",
+    )
+}
 pub fn command() -> Command {
     Command::new("forgemap")
         .about("Manage a local repository layout")
@@ -94,6 +100,7 @@ fn restore() -> Command {
             "sequential",
             "Clone one repo at a time and allow prompts (overrides --concurrency)",
         ))
+        .arg(no_hooks())
         .arg(
             option(
                 "config",
@@ -618,6 +625,7 @@ fn create() -> Command {
         ))
         .arg(flag("readme", "Initialize with a README").conflicts_with("template"))
         .arg(flag("no-clone", "Create only the remote repository"))
+        .arg(no_hooks())
         .arg(option("config", "Path to the forgemap config").value_parser(value_parser!(PathBuf)))
 }
 
@@ -631,13 +639,14 @@ fn fork() -> Command {
                 .help("Repository to fork (same forms as clone)")
                 .required(true),
         )
+        .arg(no_hooks())
         .arg(option("config", "Path to the forgemap config").value_parser(value_parser!(PathBuf)))
 }
 
 fn clone() -> Command {
     Command::new("clone").about("Clone one or more repos into the local layout, or discover uncloned repos")
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL — several, space-separated, are cloned in parallel").num_args(1..).conflicts_with_all(["all","forge","namespace","owned","filter","archived","no-forks"]))
-.arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules","shallow","partial"]))
+.arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules","shallow","partial","no-hooks"]))
 .arg(flag("all","Clone all filtered repositories without the picker"))
 .arg(flag("yes","Skip confirmation for --all").requires("all"))
 .arg(option("forge","Discover repositories on this forge only"))
@@ -650,6 +659,7 @@ fn clone() -> Command {
 .arg(flag("submodules","Also fetch the submodules of every new clone, recursively"))
 .arg(flag("shallow","Fetch only the latest commit of one branch, to read the current files"))
 .arg(flag("partial","Fetch the full commit history and load file contents on demand, to work in a large repo").conflicts_with("shallow"))
+.arg(no_hooks())
 .arg(option("concurrency","Number of parallel clones (default: 4)"))
 .arg(flag("sequential","Clone one repo at a time and allow prompts (overrides --concurrency)"))
 .arg(flag("ssh","Clone every repo over SSH, overriding the configured protocol"))

@@ -10,6 +10,7 @@ mod exec;
 mod fork;
 mod git;
 mod grep;
+mod hooks;
 mod import;
 mod inspect;
 mod install;

@@ -2,6 +2,7 @@ use crate::{
     config::{Forge, Loaded, strarg},
     create::{api, body, decode, encoded, response},
     git,
+    hooks::Hooks,
     layout::{self, Repo},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -234,6 +235,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let input = strarg(a, "slug").unwrap();
     let parsed = layout::parse(input)?;
     let requested = parsed.resolve(ctx)?;
+    let hooks = Hooks::load(ctx, a)?;
     let alias = &requested.forge;
     let forge = &ctx.cfg.forges[alias];
     let (login, fork_path) = match forge.kind.as_str() {
@@ -311,7 +313,6 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         );
     }
     wait_until_available(forge, slug, deadline).with_context(retry)?;
-    let new_clone = !fork.path.try_exists()?;
     let cloned = git::clone_one(
         ctx,
         &address(&fork),
@@ -320,8 +321,9 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         git::CloneIo::Terminal,
     )
     .with_context(retry)?;
-    set_upstream(ctx, &cloned, &original, new_clone).with_context(retry)?;
-    crate::output::path(a, &cloned.path)
+    set_upstream(ctx, &cloned.repo, &original, cloned.created).with_context(retry)?;
+    hooks.run(ctx, &cloned)?;
+    crate::output::path(a, &cloned.repo.path)
 }
 
 #[cfg(test)]

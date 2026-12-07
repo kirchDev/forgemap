@@ -1,6 +1,8 @@
 use crate::{
     config::{Forge, Loaded, flag, strarg},
-    git, layout,
+    git,
+    hooks::Hooks,
+    layout,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -252,13 +254,14 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if clone {
         layout::check_clone_destination(ctx, &repo)?;
     }
+    let hooks = clone.then(|| Hooks::load(ctx, a)).transpose()?;
     match forge.kind.as_str() {
         "github" => github(forge, &repo.slug(), a)?,
         "gitlab" => gitlab(forge, &repo, a)?,
         _ => bail!("Create is unsupported for forge type {}", forge.kind),
     }
     eprintln!("Created {}", repo.qualified());
-    if clone {
+    if let Some(hooks) = hooks {
         let cloned = git::clone_one(
             ctx,
             input,
@@ -272,7 +275,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 repo.qualified()
             )
         })?;
-        return crate::output::path(a, &cloned.path);
+        hooks.run(ctx, &cloned)?;
+        return crate::output::path(a, &cloned.repo.path);
     }
     crate::output::result(a, serde_json::json!({"slug":repo.qualified()}))
 }
