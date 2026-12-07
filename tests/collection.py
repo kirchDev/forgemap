@@ -2531,6 +2531,31 @@ exec git-upload-pack '{self.root}/served'""")
                 for line in lines:
                     self.assertTrue(line.startswith(expected), line)
 
+    def test_parallel_clone_keeps_its_ssh_program_private_under_any_umask(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "plain",
+            "forges": {"plain": {"type": "git", "host": "git.example", "dir": "plain"}},
+        }))
+        # Write access to the directory is enough to replace the program in it.
+        self.tool("ssh", """for path in "${GIT_SSH%/*}" "$GIT_SSH"; do
+  ls -ld "$path" | cut -c1-10 >> modes
+done
+exit 255""")
+        for umask in (0o002, 0o000):
+            with self.subTest(umask=oct(umask)):
+                out = subprocess.run(
+                    [os.environ["FORGEMAP_FIXTURE_BINARY"], "clone", "team/a", "team/b",
+                     "--concurrency", "1"],
+                    env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=30, umask=umask,
+                )
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertEqual(
+                    (self.root / "modes").read_text().splitlines(),
+                    ["drwx------", "-rwx------"] * 2,
+                )
+                (self.root / "modes").unlink()
+
     def test_batch_clone_locates_unresolved_arguments_without_printing_them(self):
         (self.root / "forgemap.config.json").write_text("{}")
         self.tool("gh", 'git init -q "$4"')

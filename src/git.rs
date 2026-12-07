@@ -362,7 +362,11 @@ fn batch_ssh() -> Option<(tempfile::TempDir, PathBuf)> {
     if std::env::var_os("GIT_SSH").is_some() {
         return None;
     }
-    let dir = tempfile::tempdir().ok()?;
+    // Created private: with a permissive umask, others could replace the program.
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .ok()?;
     let program = dir.path().join("ssh");
     let script = format!("#!/bin/sh\n[ $# -gt 0 ] || exit 0\nexec {BATCH_SSH} \"$@\"\n");
     fs::write(&program, script).ok()?;
