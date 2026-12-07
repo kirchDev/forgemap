@@ -151,12 +151,13 @@ Install the repository's `skills/forgemap` directory in your agent's skill direc
 
 Every command accepts `--format json` and `--format yaml`. For example, `forgemap list --worktrees --format json` reports registered checkouts, and `forgemap clone --list --forge github --format yaml` lists uncloned repositories. Existing scripts can keep using `forgemap path --cloned <slug>` for plain path output. Use stderr for diagnostics and check the exit code even when stdout contains a structured report.
 
-### Open a repository folder or web page
+### Open a repository folder, web page or editor
 
 ```bash
 forgemap open kirchDev/laravel-pbac      # exact slug
 forgemap open laravel                    # fuzzy single match → same folder
 forgemap open                            # current checkout, including a linked worktree
+forgemap open --editor laravel           # open the checkout in $VISUAL or $EDITOR
 forgemap open --web                      # open the current repository’s forge page
 forgemap open --print gitlab:org/app      # print the URL, even before cloning
 ```
@@ -164,6 +165,7 @@ forgemap open --print gitlab:org/app      # print the URL, even before cloning
 - **WSL** → launches `explorer.exe` against `\\wsl$\<distro>\…`, Explorer opens the folder
 - **macOS** → `open <path>` (Finder)
 - **Linux** → `xdg-open <path>`
+- **`--editor`** → runs `$VISUAL`, then `$EDITOR`, with the checkout path and waits for it
 
 ### Mass operations across every clone
 

@@ -320,8 +320,9 @@ fn path() -> Command {
 }
 
 fn open() -> Command {
-    Command::new("open").about("Open a repository folder or its forge web page")
+    Command::new("open").about("Open a repository folder, its forge web page or your editor")
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, full URL, or a fuzzy query matched against cloned repos (default: current checkout)"))
+.arg(flag("editor", "Open the repository in $VISUAL or $EDITOR and wait for it").conflicts_with_all(["web","print"]))
 .arg(flag("web", "Open the repository web page in the browser"))
 .arg(flag("print", "Print the repository web URL"))
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))

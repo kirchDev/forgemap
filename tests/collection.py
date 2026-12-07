@@ -985,6 +985,72 @@ Get-Content -LiteralPath $PROFILE
         self.git(checkout, "remote", "set-url", "origin", "https://unknown.example/team/demo.git")
         self.assertIn("No forge configured", self.cli("open", "--print", cwd=linked, code=1).stderr)
 
+    def test_open_editor_prefers_visual_and_splits_arguments(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        repo = self.repo("comGithub/team/project", "git@github.com:team/project.git")
+        linked = self.root / "outside" / "worktree"
+        self.git(repo, "worktree", "add", "-qb", "feature", str(linked))
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
+        self.env["WSL_DISTRO_NAME"] = "Example"
+        self.tool("my editor", 'sleep 0.2; printf "%s\\n" "$@" > "$HOME/edited"; echo from-editor')
+        self.tool("other", 'echo "other $1" > "$HOME/edited"')
+        edited = self.home / "edited"
+
+        self.env["VISUAL"] = r"""'my editor' --title "a \"b\"" c\ d '$HOME;' """
+        self.env["EDITOR"] = "other"
+        for args, cwd, target in [(("team/project",), None, repo), (("proj",), None, repo), ((), linked, linked)]:
+            with self.subTest(args=args):
+                edited.unlink(missing_ok=True)
+                self.assertEqual(self.cli("open", "--editor", *args, cwd=cwd).stdout, "from-editor\n")
+                self.assertEqual(edited.read_text().splitlines(),
+                                 ["--title", 'a "b"', "c d", "$HOME;", str(target)])
+        report = self.cli("open", "--editor", "team/project", "--format=json")
+        self.assertEqual(json.loads(report.stdout), {"opened": str(repo)})
+        self.assertIn("from-editor", report.stderr)
+
+        for visual in ("", "  "):
+            self.env["VISUAL"] = visual
+            self.cli("open", "--editor", "team/project")
+            self.assertEqual(edited.read_text(), f"other {repo}\n")
+
+    def test_open_editor_failures(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        self.repo("comGithub/team/project")
+        self.tool("broken", "exit 7")
+        self.tool("works", 'touch "$HOME/edited"')
+        def fails(message, code=1, args=("team/project",)):
+            out = self.cli("open", "--editor", *args, code=code)
+            self.assertEqual(out.stdout, "")
+            self.assertIn(message, out.stderr)
+
+        fails("No editor is set")
+        self.env["VISUAL"] = self.env["EDITOR"] = ""
+        fails("No editor is set")
+        self.env["EDITOR"] = "works"
+        for value, message in [("broken", "exit status: 7"), ("missing-editor -w", "Cannot start the editor missing-editor"),
+                               ("works 'open", "Cannot read $VISUAL"), ("# works", "$VISUAL names no program"),
+                               (os.fsdecode(b"works-\xff"), "$VISUAL is not valid UTF-8")]:
+            with self.subTest(value=value):
+                self.env["VISUAL"] = value
+                fails(message)
+        self.env["VISUAL"] = "works"
+        fails("No matching", args=("team/absent",))
+        for other in ("--web", "--print"):
+            fails("cannot be used with", code=2, args=(other, "team/project"))
+        self.assertFalse((self.home / "edited").exists())
+
+    def test_open_editor_owns_terminal_signals(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        self.repo("comGithub/team/project")
+        self.tool("editor", 'sleep 0.5; kill -INT $PPID; kill -QUIT $PPID; sleep 0.2; touch "$HOME/edited"')
+        self.env["EDITOR"] = "editor"
+        self.cli("open", "--editor", "team/project")
+        self.assertTrue((self.home / "edited").exists())
+
     def test_navigation_and_cache_invalidation(self):
         path = self.repo("comGithub/team/tool")
         self.assertEqual(self.cli("pick", "tool").stdout.strip(), str(path))
