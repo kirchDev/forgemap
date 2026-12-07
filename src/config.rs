@@ -328,26 +328,72 @@ pub fn global_dir() -> Result<PathBuf> {
 fn folded(path: &Path) -> PathBuf {
     PathBuf::from(physical(path).to_string_lossy().to_lowercase())
 }
-/// Whether `path` is in a hidden folder of the home directory or in the directory for
-/// user-level configs, but not below `from`.
+/// Every place that Git would pass on the way to `path`, including each symbolic link.
+/// The folder around each place has its real name.
+fn steps(path: &Path) -> Vec<PathBuf> {
+    let parts = |path: &Path| {
+        let parts = path.components().rev();
+        parts.map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>()
+    };
+    let mut pending = parts(path);
+    let mut real = PathBuf::new();
+    let mut seen = Vec::new();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            real.pop();
+        } else if part != "." {
+            real.push(part);
+            seen.push(real.clone());
+            match fs::read_link(&real) {
+                // Systems give up after at most 40 links.
+                Ok(target) if links < 40 => {
+                    links += 1;
+                    real.pop();
+                    pending.extend(parts(&target));
+                }
+                _ => real = real.canonicalize().unwrap_or(real),
+            }
+        }
+    }
+    seen
+}
+/// Whether the way to `path` enters a hidden folder of the home directory or the
+/// directory for user-level configs. Places below `from` and on the way to it are fine.
 pub fn enters_settings(path: &Path, from: &Path) -> bool {
-    let inside =
-        |path: &Path, dir: &Option<PathBuf>| dir.as_ref().is_some_and(|dir| path.starts_with(dir));
-    let (new, source) = (folded(path), folded(from));
     let home = home().ok().map(|home| folded(&home));
     let configs = config_home()
         .ok()
         .map(|dir| folded(&dir))
         // A home directory inside it holds more than settings.
         .filter(|dir| home.as_ref().is_none_or(|home| !home.starts_with(dir)));
-    let hidden = home
-        .as_ref()
-        .and_then(|home| new.strip_prefix(home).ok()?.components().next())
-        .is_some_and(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."));
-    // This needs a `from` in one of the two, not above them.
-    let own_part = (inside(&source, &home) || inside(&source, &configs))
-        && physical(path).starts_with(physical(from));
-    (hidden || inside(&new, &configs)) && !own_part
+    let settings = |place: &Path| {
+        let place = PathBuf::from(place.to_string_lossy().to_lowercase());
+        let hidden = home
+            .as_ref()
+            .and_then(|home| place.strip_prefix(home).ok()?.components().next())
+            .is_some_and(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."));
+        hidden || configs.as_ref().is_some_and(|dir| place.starts_with(dir))
+    };
+    // A `from` above one of the two directories does not cover it. The home directory
+    // and the folders in it cover what is below them.
+    let source = folded(from);
+    let covers = [&home, &configs]
+        .into_iter()
+        .flatten()
+        .any(|dir| source.starts_with(dir))
+        || ![&home, &configs]
+            .into_iter()
+            .flatten()
+            .any(|dir| dir.starts_with(&source));
+    let base = physical(from);
+    if covers && physical(path).starts_with(&base) {
+        return false;
+    }
+    let way = steps(from);
+    steps(path).iter().any(|place| {
+        settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
+    })
 }
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
@@ -490,9 +536,14 @@ impl Loaded {
         check_placement(path)?;
         ensure!(
             self.is_own() || !enters_settings(path, &self.dir),
-            "Cannot put a checkout at {}: only your user-level config, --config or FORGEMAP_CONFIG \
-             can place checkouts in hidden folders of your home directory or in your config directory",
-            path.display()
+            "Cannot put a checkout at {}: {} cannot use hidden folders of your home directory \
+             or your config directory. Use your user-level config, or name a config with \
+             --config or FORGEMAP_CONFIG",
+            path.display(),
+            self.file.as_ref().map_or_else(
+                || "the default config".into(),
+                |file| format!("the config {}", file.display())
+            )
         );
         Ok(())
     }

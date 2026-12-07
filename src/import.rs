@@ -128,7 +128,8 @@ impl Fix<'_> {
                 // The imported directory decides the place, not a config.
                 ensure!(
                     !config::enters_settings(to, root),
-                    "Cannot put a checkout at {}: it is outside {}, in a hidden folder of your home directory or in your config directory",
+                    "Cannot put a checkout at {}: the path leaves {} for a hidden folder of your home directory \
+                     or your config directory. Move the repository yourself, or import without --fix",
                     to.display(),
                     root.display()
                 );

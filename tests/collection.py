@@ -4764,7 +4764,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.cli("worktree", "add", "topic", cwd=repo)
         self.assertTrue((config / "forgemap/trees/topic/.git").exists())
 
-    HIDDEN = "in hidden folders of your home directory"
+    HIDDEN = "cannot use hidden folders of your home directory"
 
     def project(self, path, root=".", dir="hub", **extra):
         """Write a config that is found by walking up. Return its directory."""
@@ -4798,13 +4798,15 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.assertFalse((project / "new").exists())
         # The same rule holds for a config above the home directory.
         self.placement("home/.tool", "hub")
-        self.assertIn(self.HIDDEN, self.cli("clone", "team/api", code=1).stderr)
+        file = self.root / "forgemap.config.json"
+        self.assertIn(f"the config {file} {self.HIDDEN}", self.cli("clone", "team/api", code=1).stderr)
         # Without a config, a link in the current directory can lead there.
         (self.root / "forgemap.config.json").unlink()
         plain = self.home / "plain"
         plain.mkdir()
         (plain / "comGithub").symlink_to(self.home / ".present", target_is_directory=True)
-        self.assertIn(self.HIDDEN, self.cli("clone", "team/api", cwd=plain, code=1).stderr)
+        out = self.cli("clone", "team/api", cwd=plain, code=1)
+        self.assertIn(f"the default config {self.HIDDEN}", out.stderr)
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
         self.project("work", "~", ".")
         self.assertIn(self.HIDDEN, self.cli("clone", "settings/tool", cwd=project, code=1).stderr)
@@ -4843,6 +4845,108 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.cli("worktree", "add", "settings", cwd=repo)
         self.assertTrue((repo / ".worktrees/settings/.git").exists())
 
+    def linked_homes(self):
+        """Give the home directory hidden links, and yield each with its target."""
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
+        (self.home / "settings").mkdir()
+        (self.home / ".chain").symlink_to(".inside")
+        for link, target in ((".inside", self.home / "dotfiles/a"), (".outside", self.root / "elsewhere"),
+                             (".config", self.home / "dotfiles/b"), ("settings/tool", self.home / "dotfiles/c")):
+            target.mkdir(parents=True)
+            (self.home / link).symlink_to(target, target_is_directory=True)
+            yield link, target
+        yield ".chain", self.home / "dotfiles/a"
+        # The home directory itself can be a link.
+        alias = self.root / "alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        self.env["HOME"] = str(alias)
+        yield ".inside", self.home / "dotfiles/a"
+
+    def test_hidden_links_in_the_home_directory_count_as_hidden_folders(self):
+        self.fork_github()
+        project = self.project("work")
+        (project / "step").symlink_to(self.home, target_is_directory=True)
+        file = self.backup_file(("github.com", "team", "api"))
+        mine = self.repo("home/work/hub/team/mine", "git@github.com:team/mine.git")
+        moved = self.repo("outside", "git@github.com:team/moved.git")
+        for link, target in self.linked_homes():
+            for root in (f"~/{link}", f"../{link}", f"step/{link}", f"new/../step/{link}", str(self.home / link)):
+                with self.subTest(link=link, root=root, home=self.env["HOME"]):
+                    self.project("work", root)
+                    for args in (["clone", "team/api"], ["create", "team/api"], ["fork", "team/tool"],
+                                 ["restore", str(file), "--yes"], ["move", str(moved), "--no-remote-check"]):
+                        self.assertIn(self.HIDDEN, self.cli(*args, cwd=project, code=1).stderr)
+            with self.subTest(link=link, home=self.env["HOME"]):
+                self.project("work", worktrees={"dir": f"~/{link}"})
+                self.assertIn(self.HIDDEN, self.cli("worktree", "add", "topic", cwd=mine, code=1).stderr)
+                self.assertEqual(list(target.iterdir()), [])
+                # A repository that is already there is not moved by a repair either.
+                self.project("work", f"~/{link}")
+                old = self.repo(target / "hub/team/old", "git@github.com:team/new.git")
+                for args in (["move", "--all", "--yes", "--no-remote-check"], ["validate", "--fix", "--yes"]):
+                    out = self.cli(*args, cwd=project)
+                    self.assertIn(self.HIDDEN, out.stdout + out.stderr)
+                self.assertTrue((old / ".git").exists())
+                shutil.rmtree(target / "hub")
+        self.assertFalse((self.home / "fork.json").exists())
+        self.assertTrue((moved / ".git").exists())
+
+    def test_import_does_not_follow_hidden_links_in_the_home_directory(self):
+        path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
+        work = self.home / "work"
+        args = ("import", "--fix", "--no-remote-check", "--no-write-config")
+        for link, target in self.linked_homes():
+            with self.subTest(link=link, home=self.env["HOME"]):
+                namespace = work / "hub/other"
+                namespace.symlink_to(self.home / link, target_is_directory=True)
+                out = self.cli(*args, str(work), code=1)
+                self.assertIn("import without --fix", out.stderr)
+                self.assertTrue((path / ".git").exists())
+                self.assertEqual(list(target.iterdir()), [])
+                namespace.unlink()
+        # A link that is named for the import stays usable.
+        for link, target in ((".inside", "dotfiles/a"), (".chain", "dotfiles/a"), (".outside", "../elsewhere")):
+            with self.subTest(link=link):
+                base = (self.home / target).resolve()
+                self.repo(base / "hub/team/api", "git@github.com:other/tool.git")
+                self.cli(*args, str(self.home / link))
+                self.assertTrue((base / "hub/other/tool/.git").exists())
+                shutil.rmtree(base / "hub")
+
+    def test_links_to_projects_and_link_targets_stay_usable(self):
+        self.clone_doubles()
+        for name, place in (("inside", self.home / ".store/inside"), ("outside", self.root / "outside")):
+            place.mkdir(parents=True)
+            link = self.home / f".{name}"
+            link.symlink_to(place, target_is_directory=True)
+            (self.home / name).symlink_to(link, target_is_directory=True)
+            for i, root in enumerate(("./repos", str(place), f"~/.{name}/more")):
+                with self.subTest(name=name, root=root):
+                    self.project(place, root)
+                    self.cli("clone", f"team/api{i}", cwd=self.home / name)
+            self.assertTrue((place / "repos/hub/team/api0/.git").exists())
+            self.assertTrue((place / "hub/team/api1/.git").exists())
+            self.assertTrue((place / "more/hub/team/api2/.git").exists())
+        (self.home / "dotfiles/vim").mkdir(parents=True)
+        (self.home / ".vim").symlink_to("dotfiles/vim")
+        alias = self.root / "alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        for i, home in enumerate((self.home, alias)):
+            self.env["HOME"] = str(home)
+            project = self.project("work", "~/dotfiles/vim")
+            self.cli("clone", f"team/api{i}", cwd=project)
+            self.assertTrue((self.home / "dotfiles/vim/hub/team" / f"api{i}/.git").exists())
+            self.project("work", "./repos")
+            self.cli("clone", f"team/api{i}", cwd=home / "work")
+            self.assertTrue((project / "repos/hub/team" / f"api{i}/.git").exists())
+            # The configs of the user may use a hidden link.
+            self.project("work", "~/.vim")
+            self.cli("clone", f"team/own{i}", "--config", str(project / "forgemap.config.json"))
+            # So may a config directly in the home directory.
+            self.project(".", "~/.vim")
+            self.cli("clone", f"team/home{i}", cwd=self.home)
+            (self.home / "forgemap.config.json").unlink()
+
     def test_import_keeps_moves_out_of_hidden_home_folders(self):
         present = self.home / ".present"
         present.mkdir()
@@ -4852,7 +4956,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         args = ("import", "--fix", "--no-remote-check", "--no-write-config")
         self.hooks()
         out = self.cli(*args, str(self.home / "work"), code=1)
-        self.assertIn("in a hidden folder of your home directory", out.stderr)
+        self.assertIn("for a hidden folder of your home directory", out.stderr)
         self.assertTrue((path / ".git").exists())
         self.assertEqual(list(present.iterdir()), [])
         link.unlink()
@@ -4871,6 +4975,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             ("work", "~/code", "code"),
             (".present/work", "./repos", ".present/work/repos"),
             (".present/work", ".", ".present/work"),
+            (".present/work", "../../other", "other"),
             (".config/work", "./repos", ".config/work/repos"),
             # Only the user can put a config directly into the home directory.
             (".", "~/.src", ".src"),
