@@ -946,6 +946,20 @@ pub struct Activation {
 impl Activation {
     /// Do everything that can fail before the active files change.
     pub fn prepare(stage: tempfile::TempDir, current: &Path) -> io::Result<Self> {
+        let parent = current.parent().unwrap();
+        // Git ignores an include that it cannot open, so try a junction in the same place.
+        let test = tempfile::tempdir_in(parent)?;
+        let link = test.path().join("current");
+        fs::create_dir(&link)?;
+        set_junction(&link, stage.path())
+            .and_then(|()| File::open(link.join("rules.inc")))
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "Cannot open files through a junction in {} ({e}). Keep your user-level \
+                     config on a local drive. The active profiles did not change",
+                    parent.display()
+                ))
+            })?;
         let first = match current.symlink_metadata() {
             Ok(meta) if meta.is_symlink() => None,
             Ok(_) => {
@@ -954,13 +968,7 @@ impl Activation {
                     current.display()
                 )));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let dir = tempfile::tempdir_in(current.parent().unwrap())?;
-                let link = dir.path().join("current");
-                fs::create_dir(&link)?;
-                set_junction(&link, stage.path())?;
-                Some(dir)
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(test),
             Err(e) => return Err(e),
         };
         Ok(Self {

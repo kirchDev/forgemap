@@ -713,6 +713,70 @@ fn profiles_are_not_written_where_others_can_change_them() {
     assert_eq!(name(), "Two\n");
 }
 
+/// The path of a folder through the share of its drive.
+fn through_share(path: &Path) -> String {
+    let path = native(path.to_owned());
+    let path = path.to_str().unwrap();
+    let share = format!(r"\\localhost\{}$\{}", &path[..1], &path[3..]);
+    assert!(Path::new(&share).is_dir(), "{share}");
+    share
+}
+
+/// A junction cannot lead to a network path, and Git ignores an include that is missing.
+#[test]
+fn profiles_stay_as_they_are_if_a_junction_does_not_work() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    let config = |name: &str| {
+        f.config(&format!(
+            r#"{{"root":"~/code","profiles":{{"work":{{"user.name":"{name}"}}}},"forges":{{"github":{{"type":"github","host":"github.com","dir":"comGithub","profile":"work"}}}}}}"#
+        ));
+    };
+    let remote = || {
+        let mut apply = f.forgemap();
+        apply.env("XDG_CONFIG_HOME", through_share(&f.home.join(".config")));
+        let (_, error) = text(apply.args(["profile", "apply", "--yes"]), 1);
+        assert!(
+            error.contains("The active profiles did not change"),
+            "{error}"
+        );
+    };
+    let git = f.config_file().with_file_name("git");
+    config("One");
+    remote();
+    assert!(git.join("current").symlink_metadata().is_err());
+    assert!(!f.home.join(".gitconfig").exists());
+
+    f.cli(&["profile", "apply", "--yes"]);
+    let active = fs::read_link(git.join("current")).unwrap();
+    let include = fs::read(f.home.join(".gitconfig")).unwrap();
+    config("Two");
+    remote();
+    assert_eq!(fs::read_link(git.join("current")).unwrap(), active);
+    assert_eq!(fs::read(f.home.join(".gitconfig")).unwrap(), include);
+    let mut name = f.command("git");
+    name.current_dir(&repo).args(["config", "user.name"]);
+    assert_eq!(text(&mut name, 0).0, "One\n");
+}
+
+#[test]
+fn parallel_clones_warn_once_if_the_temporary_folder_is_not_private() {
+    let f = Fixture::new();
+    let temp = f.dir.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    for shared in [false, true] {
+        if shared {
+            share(&temp, true);
+        }
+        let mut clone = f.forgemap();
+        clone.env("TEMP", &temp).env("TMP", &temp);
+        let slugs = ["a", "b"].map(|name| format!("team/{name}{shared}"));
+        let (_, error) = text(clone.arg("clone").args(slugs), 0);
+        let warnings = error.matches("have no connect timeout").count();
+        assert_eq!(warnings, usize::from(shared), "{error}");
+    }
+}
+
 #[test]
 fn profiles_that_would_share_a_file_are_refused() {
     let f = Fixture::new();
@@ -837,9 +901,7 @@ fn project_configs_keep_checkouts_out_of_settings_folders() {
     };
     let home = native(f.home.clone());
     let home = home.to_str().unwrap();
-    // The same folder through the share of its drive.
-    let share = format!(r"\\localhost\{}$\{}", &home[..1], &home[3..]);
-    assert!(Path::new(&share).is_dir(), "{share}");
+    let share = through_share(&f.home);
     for root in [
         "~/AppData/Local/tool",
         r"~\appdata\Roaming",
