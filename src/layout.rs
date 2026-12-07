@@ -1,4 +1,6 @@
-use crate::config::{Forge, Loaded, check_placement, flag, global_dir, home, strarg};
+use crate::config::{
+    BITBUCKET_SSH_HOST, Forge, Loaded, check_placement, flag, global_dir, home, strarg,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -874,7 +876,7 @@ fn repository_parts(path: &str) -> Result<(&str, &str)> {
 }
 impl Slug {
     pub fn matches_host(&self, forge: &Forge) -> bool {
-        if self.ssh_alias(forge).is_some() {
+        if self.ssh_alias(forge).is_some() || self.on_bitbucket_ssh(forge) {
             return true;
         }
         let Some(h) = &self.host else { return false };
@@ -895,6 +897,15 @@ impl Slug {
                 };
                 value.eq_ignore_ascii_case(h)
             })
+    }
+    /// Whether this is an address on the separate SSH host of a Bitbucket Cloud forge.
+    pub fn on_bitbucket_ssh(&self, forge: &Forge) -> bool {
+        self.scheme.as_deref() == Some("ssh")
+            && forge.ssh_host() == BITBUCKET_SSH_HOST
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(BITBUCKET_SSH_HOST))
     }
     pub fn ssh_alias<'a>(&'a self, forge: &Forge) -> Option<&'a str> {
         let host = match self.scheme.as_deref() {
@@ -931,6 +942,14 @@ impl Slug {
                 }
                 eligible.push(alias.as_str());
             }
+        }
+        // A forge that names the SSH host of Bitbucket Cloud comes before one that implies it.
+        let named = |alias: &&str| {
+            let forge = &ctx.cfg.forges[*alias];
+            !self.on_bitbucket_ssh(forge) || forge.names_bitbucket_ssh()
+        };
+        if eligible.iter().any(named) {
+            eligible.retain(named);
         }
         match eligible.as_slice() {
             // Let the forge report its namespace limit when every match rejected the depth.
