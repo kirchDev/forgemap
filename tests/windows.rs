@@ -834,7 +834,8 @@ fn project_configs_keep_checkouts_out_of_settings_folders() {
         write(&temp, root);
         let path = clone(&temp, 0).0;
         assert!(Path::new(path.trim_end()).join(".git").is_dir(), "{path}");
-        assert!(path.starts_with(temp.to_str().unwrap()), "{path}");
+        let path = forgemap::platform::canonicalize(Path::new(path.trim_end())).unwrap();
+        assert!(path.starts_with(&temp), "{path:?}");
     }
     write(&temp, "../beside");
     clone(&temp, 1);

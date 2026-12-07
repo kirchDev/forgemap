@@ -245,7 +245,8 @@ impl Fixture {
     /// Record everything in the working tree as a pushed commit.
     fn publish(&self, repo: &Path) {
         self.git(repo, &["add", "."]);
-        self.git(repo, &["commit", "-qm", "Update"]);
+        // Git records a junction as a folder, so adding one can change nothing.
+        self.git(repo, &["commit", "--allow-empty", "-qm", "Update"]);
         self.git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
 
