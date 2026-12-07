@@ -174,17 +174,25 @@ pub fn incomplete() -> bool {
     !REPORTED.lock().unwrap().is_empty()
 }
 
+/// Whether a path is missing because it leads through a symbolic link without a target.
+pub fn dangling(path: &Path) -> bool {
+    path.ancestors().any(|p| p.is_symlink() && !p.exists())
+}
+
 /// With several roots, one of them may be on a disk that is not mounted. A forge
 /// directory that does not exist yet is an empty forge. A config with only the
 /// global root creates that root on demand.
 pub fn check_root(ctx: &Loaded, key: &str) -> Result<()> {
-    if ctx.cfg.forges.values().all(|f| f.root.is_none()) {
+    if !ctx.cfg.has_forge_roots() {
         return Ok(());
     }
     let forge = &ctx.cfg.forges[key];
     let root = ctx.forge_root(forge)?;
-    let result = match fs::read_dir(ctx.forge_dir(forge)?) {
-        Err(e) if e.kind() == ErrorKind::NotFound => fs::metadata(&root).map(drop),
+    let dir = ctx.forge_dir(forge)?;
+    let result = match fs::read_dir(&dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound && !dangling(&dir) => {
+            fs::metadata(&root).map(drop)
+        }
         other => other.map(drop),
     };
     result.with_context(|| format!("Cannot read forge {key} in root {}", root.display()))
@@ -966,6 +974,21 @@ pub fn locate_named(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
         return locate(ctx, q, cloned);
     }
     pick(ctx, &candidates(ctx, Some(q))?)
+}
+
+/// `locate` for commands that change the repository. A root that cannot be read
+/// may hold another match, so only a qualified slug or URL is safe then.
+pub fn locate_to_change(ctx: &Loaded, q: &str) -> Result<Repo> {
+    if !parse(q).is_ok_and(|slug| slug.alias.is_some() || slug.host.is_some()) {
+        for key in ctx.cfg.forges.keys() {
+            check_root(ctx, key).with_context(|| {
+                format!(
+                    "{q:?} may also match a repository that is out of reach. Pass a qualified slug"
+                )
+            })?;
+        }
+    }
+    locate(ctx, q, true)
 }
 
 pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {

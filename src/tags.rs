@@ -104,7 +104,7 @@ pub fn run(ctx: &Loaded, command: &str, a: &ArgMatches) -> Result<()> {
     let (action, a) = a.subcommand().unwrap_or((command, a));
     let path = match strarg(a, "slug") {
         Some(slug) if action == "show" => layout::locate_named(ctx, slug, true)?.path,
-        Some(slug) => layout::locate(ctx, slug, true)?.path,
+        Some(slug) => layout::locate_to_change(ctx, slug)?.path,
         None => git::current_checkout()?,
     };
     let tag = || strarg(a, "tag").unwrap();

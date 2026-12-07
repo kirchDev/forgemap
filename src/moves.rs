@@ -122,7 +122,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         (true, None) => repos,
         (false, Some(q)) if explicit_path(q) => vec![checkout_at(ctx, Path::new(q), &repos)?],
         (false, Some(q)) => {
-            let path = layout::locate(ctx, q, true)?.path;
+            let path = layout::locate_to_change(ctx, q)?.path;
             vec![
                 repos
                     .into_iter()

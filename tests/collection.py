@@ -1553,6 +1553,118 @@ exec /usr/bin/git "$@\"""")
             "forge", "add", "third", "--type", "github", "--dir", "src/more", code=1).stderr)
         self.assertEqual(config.read_bytes(), original)
 
+    def test_configs_with_an_old_overlap_load_and_can_be_repaired(self):
+        config = self.root / "forgemap.config.yaml"
+        # As written by `config init` and `import .` in v0.17.0.
+        old = """root: .
+defaultForge: github
+forges:
+  github:
+    type: github
+    host: github.com
+    dir: comGithub
+  comGithub:
+    type: github
+    host: github.com
+    dir: comGithub
+"""
+        repo = self.repo("comGithub/team/tool", "git@github.com:team/tool.git")
+        self.repo("lab/team/tool", "git@lab.example:team/tool.git")
+        self.tool("gh", "exit 0")
+        config.write_text(old)
+        self.assertEqual(self.cli("list").stdout.splitlines()[:2], [str(repo)] * 2)
+        self.assertEqual(self.cli("path", "--cloned", "team/tool").stdout.strip(), str(repo))
+        report = json.loads(self.cli("validate", "--json").stdout)
+        [hint] = [c for c in report["checks"] if c["name"] == "forge directories"]
+        self.assertEqual(hint["severity"], "warn")
+        self.assertIn("forges github and comGithub overlap", hint["message"])
+        for args in [("add", "more", "--type", "github", "--dir", "comGithub/team"),
+                     ("edit", "comGithub", "--dir", "comGithub/team")]:
+            self.assertIn("overlap", self.cli("forge", *args, code=1).stderr)
+            self.assertEqual(config.read_text(), old)
+        self.cli("forge", "edit", "github", "--host", "hub.example")
+        self.cli("import", ".", "--no-remote-check")
+        state = json.loads(self.cli("config", "show").stdout)["config"]
+        self.assertEqual(list(state["forges"]), ["github", "comGithub", "lab"])
+
+        # With a root on a forge the config does not load, but it can be repaired.
+        for text in (old, old + "    root: .\n"):
+            for repair in [("remove", "comGithub"), ("edit", "comGithub", "--dir", "other")]:
+                with self.subTest(repair=repair, text=text):
+                    config.write_text(text)
+                    self.cli("list", code=int(text != old))
+                    self.cli("forge", *repair)
+                    self.assertEqual(self.cli("list").stdout.splitlines(), [str(repo)])
+
+    def test_import_skips_a_directory_around_an_existing_forge(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"defaultForge": "deep", "forges": {
+            "deep": {"type": "git", "host": "git.example", "dir": "src/deep"}}}))
+        self.repo("src/deep/team/tool", "git@git.example:team/tool.git")
+        out = self.cli("import", ".", "--no-remote-check")
+        self.assertIn("overlaps forge deep", out.stderr)
+        self.assertEqual(list(json.loads(config.read_text())["forges"]), ["deep"])
+
+    def test_changes_need_a_qualified_slug_while_a_root_is_missing(self):
+        config = self.several_roots()
+        config["profiles"] = {"office": {"user.name": "Office"}}
+        config["defaultForge"] = "work"
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        repo = self.repo("main/src/wrong/tool", "git@git.example:team/tool.git")
+        self.cli("profile", "apply", "--yes")
+        (self.root / "disk").rmdir()
+        before = (repo / ".git/config").read_bytes()
+        for query in ("tool", "wrong/tool"):
+            for args in [("move", query, "--no-remote-check"), ("profile", "set", "office", query),
+                         ("profile", "unset", query), ("freeze", query),
+                         ("tag", "add", "office", query)]:
+                error = self.cli(*args, code=1).stderr
+                self.assertIn(f"Cannot read forge work in root {self.root / 'disk'}", error)
+                self.assertIn("qualified slug", error)
+                self.assertEqual((repo / ".git/config").read_bytes(), before)
+            self.assertEqual(
+                self.cli("path", "--cloned", query, code=1).stdout.strip(), str(repo))
+        self.cli("profile", "set", "office", "hub:wrong/tool")
+        self.assertNotEqual((repo / ".git/config").read_bytes(), before)
+        self.cli("move", "hub:wrong/tool", "--no-remote-check")
+        self.assertTrue((self.root / "main/src/team/tool/.git").is_dir())
+
+    def test_restore_leaves_out_what_a_missing_root_may_hold(self):
+        github = {"type": "github", "host": "github.com", "dir": "src"}
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "hub", "forges": {
+                "hub": github, "work": {**github, "root": "disk"},
+                "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"}}}))
+        self.clone_doubles()
+        self.repo("src/team/here", "git@github.com:team/here.git")
+        self.backup_file(("github.com", "team", "here"), ("github.com", "team", "away"),
+                         ("lab.example", "team", "new"))
+        out = self.cli("restore", "repos.json", "--yes", code=1)
+        self.assertIn("team/away: Several forges match this host", out.stderr)
+        self.assertIn(str(self.root / "disk"), out.stderr)
+        self.assertIn("1 of 3 repositories were not restored", out.stderr)
+        self.assertEqual(self.cloned(), ["team/new"])
+        self.assertFalse((self.root / "src/team/away").exists())
+        (self.root / "disk").mkdir()
+        self.cli("restore", "repos.json", "--yes")
+        self.assertEqual(self.cloned(), ["team/away", "team/new"])
+
+    def test_backup_counts_a_dangling_forge_directory_as_unreadable(self):
+        forges = {key: {"type": "git", "host": f"{key}.example", "dir": key}
+                  for key in ("hub", "lab")}
+        (self.root / "forgemap.config.json").write_text(
+            json.dumps({"defaultForge": "hub", "forges": forges}))
+        self.repo("hub/team/tool", "git@hub.example:team/tool.git")
+        self.repo("disk/team/away", "git@lab.example:team/away.git")
+        (self.root / "lab").symlink_to("disk")
+        backup = self.root / "repos.json"
+        self.cli("backup", backup)
+        original = backup.read_bytes()
+        self.assertEqual(len(json.loads(original)["repositories"]), 2)
+        (self.root / "disk").rename(self.root / "unmounted")
+        self.assertIn(f"Cannot read {self.root / 'lab'}", self.cli("backup", backup, code=1).stderr)
+        self.assertEqual(backup.read_bytes(), original)
+
     def test_scan_cache_distinguishes_relative_forge_roots(self):
         for name in ("one", "two"):
             self.repo(f"{name}/disk/src/team/{name}")

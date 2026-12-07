@@ -77,6 +77,9 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         };
         push(&format!("forge \"{name}\""), s, m);
     }
+    for overlap in ctx.overlaps()? {
+        push("forge directories", "warn", overlap);
+    }
     let def = &ctx.cfg.default_forge;
     if ctx.cfg.forges.contains_key(def) {
         push("defaultForge", "ok", format!("→ {def}"))

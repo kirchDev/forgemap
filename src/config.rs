@@ -144,7 +144,15 @@ fn physical(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 impl Config {
+    pub fn has_forge_roots(&self) -> bool {
+        self.forges.values().any(|forge| forge.root.is_some())
+    }
+
     /// Relative roots start at `base`, the directory of the config file.
     fn forge_root(&self, base: &Path, forge: &Forge) -> Result<PathBuf> {
         expand(base, forge.root.as_deref().unwrap_or(&self.root))
@@ -162,18 +170,35 @@ impl Config {
             .collect()
     }
 
-    fn validate_forges(&self, base: &Path) -> Result<()> {
+    /// One message for each pair of forges with identical or nested directories.
+    fn overlaps(&self, base: &Path) -> Result<Vec<String>> {
         let dirs = self.forge_dirs(base)?;
+        let mut found = Vec::new();
         for (i, (key, dir)) in dirs.iter().enumerate() {
             for (other, taken) in &dirs[..i] {
-                ensure!(
-                    !dir.starts_with(taken) && !taken.starts_with(dir),
-                    "Directories of forges {other} and {key} overlap: {} and {}",
-                    taken.display(),
-                    dir.display()
-                );
+                if overlap(dir, taken) {
+                    found.push(format!(
+                        "Directories of forges {other} and {key} overlap: {} and {}",
+                        taken.display(),
+                        dir.display()
+                    ));
+                }
             }
         }
+        Ok(found)
+    }
+
+    /// An edit may leave an overlap in place, but not add one.
+    fn validate_edit(&self, before: &Config, base: &Path) -> Result<()> {
+        self.validate_forges()?;
+        let known = before.overlaps(base)?;
+        match self.overlaps(base)?.iter().find(|o| !known.contains(o)) {
+            Some(new) => bail!("{new}"),
+            None => Ok(()),
+        }
+    }
+
+    fn validate_forges(&self) -> Result<()> {
         let mut aliases = BTreeMap::new();
         for (key, forge) in &self.forges {
             ensure!(
@@ -281,7 +306,7 @@ impl Loaded {
         )
     }
 
-    pub fn load_path_from(explicit: Option<&Path>, start: &Path) -> Result<Self> {
+    fn find(explicit: Option<&Path>, start: &Path) -> Result<(Option<PathBuf>, &'static str)> {
         let cwd = env::current_dir()?;
         let (file, source) = if let Some(p) = explicit {
             (Some(cwd.join(p)), "flag")
@@ -303,14 +328,20 @@ impl Loaded {
                 (p, s)
             }
         };
-        let dir = file
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(&cwd)
-            .to_owned();
+        if let Some(dir) = file.as_deref().and_then(Path::parent) {
+            discover(dir)?;
+        }
+        Ok((file, source))
+    }
+
+    pub fn load_path_from(explicit: Option<&Path>, start: &Path) -> Result<Self> {
+        let (file, source) = Self::find(explicit, start)?;
+        let dir = match file.as_deref().and_then(Path::parent) {
+            Some(dir) => dir.to_owned(),
+            None => env::current_dir()?,
+        };
         let mut cfg = Config::default();
         if let Some(p) = &file {
-            discover(&dir)?;
             cfg = serde_json::from_value(read(
                 p,
                 &fs::read_to_string(p).with_context(|| p.display().to_string())?,
@@ -319,7 +350,13 @@ impl Loaded {
                 cfg.forges = Config::default().forges;
             }
         }
-        cfg.validate_forges(&dir)?;
+        cfg.validate_forges()?;
+        // Configs with only the global root could always overlap. `validate` reports those.
+        if cfg.has_forge_roots()
+            && let Some(message) = cfg.overlaps(&dir)?.first()
+        {
+            bail!("{message}");
+        }
         Ok(Self {
             cfg,
             file,
@@ -337,6 +374,9 @@ impl Loaded {
     /// The directory that holds the namespaces of a forge.
     pub fn forge_dir(&self, forge: &Forge) -> Result<PathBuf> {
         Ok(self.forge_root(forge)?.join(&forge.dir))
+    }
+    pub fn overlaps(&self) -> Result<Vec<String>> {
+        self.cfg.overlaps(&self.dir)
     }
     /// The distinct roots in use, in forge order.
     pub fn roots(&self) -> Result<IndexSet<PathBuf>> {
@@ -445,7 +485,8 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
     let path = if action == "add" && explicit.as_ref().is_some_and(|p| !p.exists()) {
         explicit
     } else {
-        Loaded::load(a)?.file
+        // Not loaded, because an edit can repair a config that does not load.
+        Loaded::find(explicit.as_deref(), &env::current_dir()?)?.0
     };
     let p = match path {
         Some(p) => p,
@@ -563,7 +604,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         _ => unreachable!(),
     }
     let base = p.parent().context("missing parent")?;
-    serde_json::from_value::<Config>(after.clone())?.validate_forges(base)?;
+    Config::deserialize(&after)?.validate_edit(&Config::deserialize(&before)?, base)?;
     if tty
         && !flag(a, "yes")
         && !dialoguer::Confirm::new()
@@ -607,7 +648,15 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
             taken.retain(|(key, _)| before["forges"].get(key).is_some());
             for (k, f) in &cfg.forges {
                 let target = physical(&existing.forge_root(&base, f)?.join(&f.dir));
-                if after["forges"].get(k).is_none() && taken.iter().all(|(_, d)| *d != target) {
+                let other = taken.iter().find(|(_, dir)| overlap(dir, &target));
+                if let Some((key, dir)) = other.filter(|(key, dir)| key != k && *dir != target) {
+                    eprintln!(
+                        "Not added to the config: {} overlaps forge {key} in {}",
+                        target.display(),
+                        dir.display()
+                    );
+                }
+                if after["forges"].get(k).is_none() && other.is_none() {
                     after["forges"][k] = json!(f);
                     for name in f.profile_names() {
                         if after["profiles"].get(name).is_none() {
@@ -620,7 +669,7 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
                     }
                 }
             }
-            Config::deserialize(&after)?.validate_forges(&base)?;
+            Config::deserialize(&after)?.validate_edit(&existing, &base)?;
             return write_changes(&p, &text, &before, &after);
         }
         ensure!(
@@ -629,7 +678,7 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
             p.display()
         );
     }
-    cfg.validate_forges(&std::path::absolute(dir)?)?;
+    cfg.validate_forges()?;
     write_new(cfg, &target, force)
 }
 fn write_new(cfg: &Config, target: &Path, force: bool) -> Result<()> {

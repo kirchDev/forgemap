@@ -399,7 +399,7 @@ The config is discovered by walking **up** from your current directory (so `forg
 | `forges.<name>.type` | `'github'` (shells out to `gh`), `'gitlab'` (shells out to `glab`, namespaces may nest), `'git'` (plain `git clone`) or `'azure-devops'` (plain `git clone`, layout `organization/project/repository`). `gitea` / `codeberg` reserved. |
 | `forges.<name>.host` | Hostname, optionally with the web/HTTPS port (`git.example.test:8443`), used to map full URLs and build the clone URL. The port goes into HTTPS URLs and `GITLAB_HOST`, never into an SSH target — set a non-standard SSH port in `~/.ssh/config`. |
 | `forges.<name>.root` | Optional. Base directory for this forge, for example on a second disk. Overrides the top-level `root`. See [several roots](docs/2.guides/1.configure-a-forge.md#keep-a-forge-in-another-root). |
-| `forges.<name>.dir`  | Subdirectory under the root where this forge's clones live. The directories of two forges must not be the same or nested. |
+| `forges.<name>.dir`  | Subdirectory under the root where this forge's clones live. The directories of two forges should not be the same or nested. This is an error as soon as a forge sets its own `root`, and a warning of `validate` otherwise. |
 | `forges.<name>.protocol` | Optional. `'ssh'` or `'https'` for this forge (`git`, `azure-devops`, `github`, `gitlab`), overriding the top-level `protocol`. Whatever form the slug takes — `owner/repo`, HTTPS or SSH URL — the clone uses it. Override per call with `--ssh` / `--https`; precedence is flag → forge → top-level. |
 
 </details>

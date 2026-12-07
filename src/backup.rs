@@ -59,9 +59,8 @@ impl Entry {
         Ok(repo)
     }
 
-    /// Find the forge for this host. Where several share it, an existing checkout
-    /// decides, then the default forge.
-    fn resolve(&self, ctx: &Loaded, cloned: &HashSet<(String, String)>) -> Result<Repo> {
+    /// The repository in every forge for this host.
+    fn eligible(&self, ctx: &Loaded) -> Result<Vec<Repo>> {
         let mut eligible = Vec::new();
         let mut error = None;
         for (alias, forge) in &ctx.cfg.forges {
@@ -78,6 +77,25 @@ impl Entry {
                 anyhow::anyhow!("No forge configured for the host {:?}", self.host)
             }));
         }
+        Ok(eligible)
+    }
+
+    /// Where several forges share a host, a missing root may hold the checkout that decides.
+    fn check_roots(&self, ctx: &Loaded) -> Result<()> {
+        let eligible = self.eligible(ctx)?;
+        if eligible.len() > 1 {
+            for repo in eligible {
+                layout::check_root(ctx, &repo.forge)
+                    .context("Several forges match this host, and one may already have it")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Find the forge for this host. Where several share it, an existing checkout
+    /// decides, then the default forge.
+    fn resolve(&self, ctx: &Loaded, cloned: &HashSet<(String, String)>) -> Result<Repo> {
+        let mut eligible = self.eligible(ctx)?;
         let chosen = if eligible.len() == 1 {
             Some(0)
         } else {
@@ -112,7 +130,7 @@ fn scan(ctx: &Loaded) -> Result<Vec<Repo>> {
     dirs.extend(layout.hints.into_iter().map(|(path, _)| path));
     for dir in dirs {
         match fs::read_dir(&dir) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e) if e.kind() != ErrorKind::NotFound || layout::dangling(&dir) => {
                 return Err(e).with_context(|| format!("Cannot read {}", dir.display()));
             }
             _ => {}
@@ -216,8 +234,16 @@ pub fn restore(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut seen = HashSet::new();
     let mut repos = Vec::new();
     let mut invalid = 0;
+    let mut undecided = 0;
     for (i, entry) in entries.iter().enumerate() {
         match entry.resolve(ctx, &cloned) {
+            Ok(repo)
+                if !cloned.contains(&repo.identity(ctx))
+                    && let Err(e) = entry.check_roots(ctx) =>
+            {
+                eprintln!("{}/{}: {e:#}", entry.namespace, entry.name);
+                undecided += 1;
+            }
             Ok(repo) if seen.insert(repo.identity(ctx)) => repos.push(repo),
             Ok(_) => {}
             Err(e) => {
@@ -248,5 +274,11 @@ pub fn restore(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     } else {
         Vec::new()
     };
-    git::clone_batch(ctx, a, &slugs, git::CloneMode::Restore, workers)
+    git::clone_batch(ctx, a, &slugs, git::CloneMode::Restore, workers)?;
+    ensure!(
+        undecided == 0,
+        "{undecided} of {} repositories were not restored",
+        entries.len()
+    );
+    Ok(())
 }
