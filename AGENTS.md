@@ -41,6 +41,6 @@ Tooling mirrors the kirchDev scaffold (`../scaffold/`) — diff against it befor
 ## Releases and CI
 
 - **`dev` is the integration branch**; `promotion-pr.yml` keeps the `dev → main` PR open. Merge it with a **merge commit, never squash** — release-please needs the individual `feat:`/`fix:` commits.
-- release-please runs on `main` only and coordinates signed archives, npm and crates.io (`release.yml`, `release-please-config.json`). Keep `.release-please-manifest.json` and `package.json` `version` in sync on a manual bump.
+- release-please runs on `main` only and coordinates signed archives, npm, crates.io and the Homebrew formula in `kirchDev/homebrew-tap` (`release.yml`, `release-please-config.json`). Keep `.release-please-manifest.json` and `package.json` `version` in sync on a manual bump.
 - Workflows call pinned reusable workflows from `kirchDev/workflows` (`.github/workflows/`).
 - Dependabot targets **`dev`**, with a 3-day cooldown matching the release-age gate (`.github/dependabot.yml`).
