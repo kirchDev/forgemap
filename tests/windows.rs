@@ -971,6 +971,24 @@ fn project_configs_keep_checkouts_out_of_powershell_folders() {
     shim::link_dir(&dotfiles, &documents.join("PowerShell"));
     refused(&project, "~/Documents/PowerShell");
     refused(&project, "~/dotfiles");
+    // A hidden folder with its own config stays usable as the target.
+    shim::unlink_dir(&documents.join("PowerShell"));
+    let hidden = native(f.home.join(".src"));
+    let inner = hidden.join("shell");
+    fs::create_dir_all(&inner).unwrap();
+    for (target, place) in [(&hidden, "whole"), (&inner, "part")] {
+        shim::link_dir(target, &documents.join("PowerShell"));
+        project_config(&hidden, &format!("./{place}"));
+        clone(&hidden, 0);
+        assert!(hidden.join(place).join("hub/team/api/.git").is_dir());
+        refused(&project, "~/Documents/PowerShell");
+        shim::unlink_dir(&documents.join("PowerShell"));
+    }
+    // A link protects its target before that exists.
+    shim::link_dir(&dotfiles, &documents.join("PowerShell"));
+    fs::remove_dir(&dotfiles).unwrap();
+    refused(&project, "~/dotfiles");
+    assert!(!dotfiles.exists());
     shim::unlink_dir(&documents.join("PowerShell"));
     // So is the place of a missing Documents folder.
     fs::remove_dir(&documents).unwrap();

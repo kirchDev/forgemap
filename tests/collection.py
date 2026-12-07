@@ -5013,6 +5013,23 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.cli("worktree", "add", f"team/topic{i}", cwd=self.root / "linked/hub/team/api")
                 self.assertTrue((place / f"team/topic{i}/.git").exists())
 
+    def test_missing_targets_of_settings_links_are_protected(self):
+        self.clone_doubles()
+        target = self.home / "dotfiles"
+        target.mkdir()
+        link_dir(self.home / ".config", target)
+        target.rmdir()
+        project = self.project("work", "~", ".")
+        for slug in ("dotfiles/tool", "dotfiles/forgemap", "dotfiles/git"):
+            with self.subTest(slug=slug):
+                self.cli("clone", slug, cwd=project, code=1)
+        # The files of forgemap and Git are reserved for every config.
+        out = self.cli("clone", "dotfiles/git", "--config", str(project / "forgemap.config.json"), code=1)
+        self.assertIn("reserved for your user-level config", out.stderr)
+        self.assertFalse(target.exists())
+        self.assertEqual(self.cloned(), [])
+        self.cli("clone", "other/tool", cwd=project)
+
     def linked_homes(self):
         """Give the home directory hidden links, and yield each with its target."""
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")

@@ -162,24 +162,10 @@ impl Default for Config {
         }
     }
 }
-/// Resolve symbolic links in the part of a path that exists.
+/// Resolve symbolic links, also those that lead to a missing place.
 pub fn physical(path: &Path) -> PathBuf {
-    let path = &platform::without_parents(path);
-    for dir in path.ancestors() {
-        if let (Ok(mut real), Ok(rest)) = (platform::canonicalize(dir), path.strip_prefix(dir)) {
-            for part in rest.components() {
-                if part == Component::ParentDir {
-                    real.pop();
-                } else {
-                    real.push(part);
-                    // After `missing/..` the path can exist again and be a link.
-                    real = platform::canonicalize(&real).unwrap_or(real);
-                }
-            }
-            return real;
-        }
-    }
-    path.to_owned()
+    let plain = platform::without_parents(path);
+    platform::canonicalize(&plain).unwrap_or_else(|_| walk(path, &[], |_, _| ()))
 }
 
 /// Two forge keys with their directories.
@@ -413,14 +399,19 @@ pub fn enters_settings(path: &Path, from: &Path) -> bool {
     // and the folders in it cover what is below them.
     let source = folded(from);
     let mut known: Vec<_> = homes.iter().chain(&configs).cloned().collect();
-    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
-    let covers = system.iter().any(|dir| source.starts_with(dir))
-        || known.iter().any(|dir| source.starts_with(dir))
-            // A config in Documents does not cover the settings there.
-            && (homes.contains(&source) || !around(&source))
+    let covers = known.iter().any(|dir| source.starts_with(dir))
         || !known.iter().any(|dir| dir.starts_with(&source));
+    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
+    // A config in Documents does not cover the folders for settings there.
+    let limited = !homes.contains(&source) && !system.iter().any(|dir| source.starts_with(dir));
     let base = platform::folded(&physical(from));
-    if covers && platform::folded(&physical(path)).starts_with(&base) {
+    let covered = |place: &Path| {
+        covers
+            && place.starts_with(&base)
+            && !(limited && system.iter().any(|dir| place.starts_with(dir)))
+    };
+    let target = platform::folded(&physical(path));
+    if covered(&target) && !(limited && around(&target)) {
         return false;
     }
     // The folder for settings may not exist yet, but the one around it can be recognised.
@@ -433,9 +424,9 @@ pub fn enters_settings(path: &Path, from: &Path) -> bool {
     let places = steps(path, &known);
     // A checkout in place of a missing Documents folder would supply the settings in it.
     places.last().is_some_and(|place| around(&folded(place)))
-        || places.iter().any(|place| {
-            settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
-        })
+        || places
+            .iter()
+            .any(|place| settings(place) && !way.contains(place) && !covered(place))
 }
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
