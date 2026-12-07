@@ -78,6 +78,10 @@ pub fn response(mut cmd: Command) -> Result<Value> {
 }
 
 pub fn decode(out: Output) -> Result<Value> {
+    Ok(serde_json::from_slice(&body(out)?)?)
+}
+
+pub fn body(out: Output) -> Result<Vec<u8>> {
     if !out.status.success() {
         let detail = serde_json::from_slice::<Value>(&out.stdout)
             .ok()
@@ -86,7 +90,7 @@ pub fn decode(out: Output) -> Result<Value> {
             .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
         bail!("API request failed ({}) {detail}", out.status);
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
+    Ok(out.stdout)
 }
 
 fn gitlab_template(forge: &Forge, template: &str, owner: &str, create: &mut Command) -> Result<()> {

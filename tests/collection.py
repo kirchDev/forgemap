@@ -2184,14 +2184,23 @@ case "$*" in
     *"/commits?per_page=1"*)
         [ -e "$HOME/ready" ] || { touch "$HOME/ready"; missing "Git Repository is empty. (HTTP 409)"; }
         echo '[]';;
-    "api repos/Me/"*) cat "$HOME/fork.json" 2>/dev/null || missing "Not Found (HTTP 404)";;
+    "api graphql "*) cat "$HOME/forks.json";;
+    "api repos/Me/renamed "*) cat "$HOME/renamed.json";;
+    "api repos/Me/"*|"api repos/Other/tool "*) cat "$HOME/fork.json" 2>/dev/null || missing "Not Found (HTTP 404)";;
     "repo clone "*)
         [ ! -e "$HOME/offline" ] || exit 1
-        git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git";;
+        git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" &&
+        git -C "$4" remote add upstream https://github.com/Team/tool.git;;
     *) exit 99;;
 esac
 """)
         self.fork_json("new.json")
+        self.fork_list()
+
+    def fork_list(self, *names):
+        (self.home / "forks.json").write_text(json.dumps({"data": {"repository": {"forks": {
+            "nodes": [{"nameWithOwner": name} for name in names],
+        }}}}))
 
     def fork_json(self, file, parent=1, name="Me/tool"):
         (self.home / file).write_text(json.dumps(
@@ -2241,9 +2250,10 @@ esac
         self.assertNotIn("POST", calls.read_text())
         shutil.rmtree(target)
 
+        self.fork_json("renamed.json", parent=9, name="Me/renamed")
         # GitHub answers with the account's fork of another repository in the network.
         self.fork_json("new.json", parent=9, name="Me/renamed")
-        self.assertIn("another repository", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
         self.assertNotIn("repo clone", calls.read_text())
 
         for kind in ["git", "gitea", "codeberg"]:
@@ -2251,6 +2261,30 @@ esac
                 "forges": {"other": {"type": kind, "dir": "repos", "host": "git.example"}},
             }))
             self.assertIn(kind, self.cli("fork", "other:org/demo", code=1).stderr)
+
+    def test_fork_github_finds_a_renamed_fork_if_the_name_is_taken(self):
+        self.fork_github()
+        self.fork_json("fork.json", parent=None)
+        self.fork_json("renamed.json", name="Me/renamed")
+        self.fork_list("Other/tool")
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        self.fork_list("Other/tool", "Me/renamed")
+        self.assertEqual(self.cli("fork", "team/tool").stdout,
+                         f"{self.root / 'comGithub/Me/renamed'}\n")
+        self.assertNotIn("POST", (self.home / "calls").read_text())
+
+    def test_fork_github_ignores_a_fork_transferred_to_another_owner(self):
+        self.fork_github()
+        self.fork_json("fork.json", name="Other/tool")
+        self.assertEqual(self.cli("fork", "team/tool").stdout,
+                         f"{self.root / 'comGithub/Me/tool'}\n")
+        self.assertEqual((self.home / "calls").read_text().count("POST"), 1)
+        self.assertFalse((self.root / "comGithub/Other").exists())
+
+        self.fork_json("fork.json", name="Other/tool")
+        self.fork_json("new.json", name="Other/tool")
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertFalse((self.root / "comGithub/Other").exists())
 
     def test_fork_keeps_a_finished_fork_and_shows_how_to_retry(self):
         self.fork_github()
@@ -2294,7 +2328,7 @@ case "$*" in
     *"--method POST"*) echo '{"id":2,"path_with_namespace":"me/tool"}';;
     "api user "*) echo '{"username":"me"}';;
     "api projects/team%2Fsub%2Ftool "*) echo '{"id":1,"path_with_namespace":"team/sub/tool"}';;
-    "api projects/1/forks?owned=true"*) cat "$HOME/forks";;
+    "api projects/1/forks?owned=true"*"--paginate"*) cat "$HOME/forks";;
     "api projects/me%2F"*) cat "$HOME/status"; echo '{"import_status":"finished"}' > "$HOME/status";;
     "repo clone "*)
         git init -q "$4" && git -C "$4" remote add origin "https://git.example/$3.git" &&
@@ -2323,10 +2357,20 @@ esac
         self.assertEqual(calls.read_text().count("api projects/me%2Ftool "), 2)
         calls.unlink()
 
-        forks.write_text('[{"id":3,"path_with_namespace":"group/tool"},{"id":4,"path_with_namespace":"me/renamed"}]')
+        # One array per page, as some glab versions print them.
+        forks.write_text('[{"id":3,"path_with_namespace":"group/tool"}]\n'
+                         '[{"id":4,"path_with_namespace":"me/renamed","marked_for_deletion_on":null}]')
         self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout,
                          f"{self.root / 'lab/me/renamed'}\n")
         self.assertNotIn("POST", calls.read_text())
+
+        for field in ["marked_for_deletion_on", "marked_for_deletion_at"]:
+            calls.unlink()
+            forks.write_text(json.dumps([{
+                "id": 5, "path_with_namespace": "me/tool-deletion_scheduled-5", field: "2026-12-01",
+            }]))
+            self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout, f"{target}\n")
+            self.assertIn("POST", calls.read_text())
 
     def test_single_clone_prints_the_checkout_path(self):
         self.cli("config", "init")

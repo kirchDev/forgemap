@@ -1,13 +1,16 @@
 use crate::{
     config::{Forge, Loaded, strarg},
-    create::{api, decode, encoded, response},
+    create::{api, body, decode, encoded, response},
     git,
     layout::{self, Repo},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 const WAIT: Duration = Duration::from_secs(120);
 
@@ -56,49 +59,102 @@ fn remote_slug(repo: &Value) -> Result<&str> {
         .context("Missing repository path in the API response")
 }
 
-fn is_github_fork(repo: &Value, source: u64) -> bool {
-    repo["parent"]["id"].as_u64() == Some(source)
+fn owned_by(slug: &str, user: &str) -> bool {
+    slug.rsplit_once('/')
+        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(user))
+}
+
+/// A transferred fork keeps its parent, and its old address redirects to it.
+fn is_github_fork(repo: &Value, source: u64, user: &str) -> Result<bool> {
+    Ok(repo["parent"]["id"].as_u64() == Some(source) && owned_by(remote_slug(repo)?, user))
 }
 
 /// GitHub allows one fork per account and returns it when asked for another.
-/// Only a name taken by another repository has to be caught here, because
-/// GitHub would then create the fork under a different name.
-fn github_fork(forge: &Forge, source: u64, expected: &str) -> Result<Option<Value>> {
+/// Only a name taken by another repository needs a search, because GitHub
+/// would create a missing fork under a different name.
+fn github_fork(
+    forge: &Forge,
+    source: u64,
+    original: &Repo,
+    user: &str,
+    expected: &str,
+) -> Result<Option<Value>> {
     let Some(repo) = lookup(forge, &endpoint(forge, expected))? else {
         return Ok(None);
     };
-    if is_github_fork(&repo, source) {
+    if is_github_fork(&repo, source, user)? {
         return Ok(Some(repo));
     }
-    // A former name redirects to the renamed repository and is free.
-    ensure!(
-        !remote_slug(&repo)?.eq_ignore_ascii_case(expected),
-        "{expected} already exists and is not a fork of the requested repository"
-    );
-    Ok(None)
-}
-
-fn gitlab_fork(forge: &Forge, source: u64, expected: &str) -> Result<Option<Value>> {
-    let (user, _) = expected.rsplit_once('/').unwrap();
-    let forks = response(api(
-        forge,
-        &format!("projects/{source}/forks?owned=true&per_page=100"),
-    )?)?;
-    let mut own = Vec::new();
-    for fork in forks.as_array().context("Invalid GitLab fork list")? {
-        let slug = remote_slug(fork)?;
-        // Owned projects include those of groups.
-        if slug
-            .rsplit_once('/')
-            .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(user))
+    // A former name redirects to the renamed or transferred repository and is free.
+    if !remote_slug(&repo)?.eq_ignore_ascii_case(expected) {
+        return Ok(None);
+    }
+    let mut search = api(forge, "graphql")?;
+    search.args([
+        "-f",
+        "query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){\
+         forks(first:100,affiliations:[OWNER]){nodes{nameWithOwner}}}}",
+        "-f",
+        &format!("owner={}", original.owner),
+        "-f",
+        &format!("name={}", original.name),
+    ]);
+    let found = response(search).context("Cannot search for your fork")?;
+    let forks = found["data"]["repository"]["forks"]["nodes"]
+        .as_array()
+        .context("Invalid GitHub fork list")?;
+    for slug in forks.iter().filter_map(|f| f["nameWithOwner"].as_str()) {
+        if owned_by(slug, user)
+            && let Some(fork) = lookup(forge, &endpoint(forge, slug))?
+            && is_github_fork(&fork, source, user)?
         {
-            own.push((!slug.eq_ignore_ascii_case(expected), fork));
+            return Ok(Some(fork));
         }
     }
-    Ok(own
-        .into_iter()
-        .min_by_key(|(renamed, _)| *renamed)
-        .map(|(_, fork)| fork.clone()))
+    bail!(
+        "{expected} already exists and is not a fork of {}",
+        original.qualified()
+    )
+}
+
+fn gitlab_fork(forge: &Forge, source: u64, user: &str, expected: &str) -> Result<Option<Value>> {
+    let mut list = api(
+        forge,
+        &format!("projects/{source}/forks?owned=true&per_page=100"),
+    )?;
+    list.arg("--paginate");
+    let bytes = body(git::network(&mut list)?).context("Cannot list your forks")?;
+    ensure!(!bytes.trim_ascii().is_empty(), "Empty GitLab fork list");
+    let mut own = Vec::new();
+    // glab versions can emit one array per page or a single combined array.
+    for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<Value>>() {
+        for fork in page? {
+            // A deleted project stays in the list, read-only, until GitLab removes it.
+            let deleted = ["marked_for_deletion_on", "marked_for_deletion_at"]
+                .iter()
+                .any(|field| !fork[field].is_null());
+            // Owned projects include those of groups.
+            if !deleted && owned_by(remote_slug(&fork)?, user) {
+                own.push(fork);
+            }
+        }
+    }
+    Ok(own.into_iter().min_by_key(|fork| {
+        !remote_slug(fork).is_ok_and(|slug| slug.eq_ignore_ascii_case(expected))
+    }))
+}
+
+/// A request that timed out may still have reached the forge.
+fn request_failed(error: anyhow::Error, original: &str, address: &str) -> anyhow::Error {
+    let timed_out = error
+        .root_cause()
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut);
+    error.context(if timed_out {
+        format!("The fork of {original} may exist. To continue, run forgemap fork {address}")
+    } else {
+        format!("Could not fork {original}")
+    })
 }
 
 fn wait_until_available(forge: &Forge, slug: &str, deadline: Instant) -> Result<()> {
@@ -158,16 +214,19 @@ fn upstream_url(origin: &str, fork: &str, original: &str) -> Option<String> {
         .then(|| format!("{prefix}{original}.git"))
 }
 
-fn add_upstream(ctx: &Loaded, fork: &Repo, original: &Repo) -> Result<()> {
-    // gh and glab can add the remote themselves when they clone a fork.
-    if has_upstream(ctx, fork, original)? {
+fn set_upstream(ctx: &Loaded, fork: &Repo, original: &Repo, new_clone: bool) -> Result<()> {
+    // gh and glab can add the remote themselves when they clone a fork, but
+    // without the SSH account of origin.
+    let exists = has_upstream(ctx, fork, original)?;
+    if exists && !new_clone {
         return Ok(());
     }
     // The stored value, since get-url expands insteadOf rules.
     let origin = git::checkout_git(&fork.path, &["config", "--get", "remote.origin.url"])?;
     let url = upstream_url(&origin, &fork.slug(), &original.slug())
         .context("Cannot derive the upstream address from origin")?;
-    git::checkout_git(&fork.path, &["remote", "add", "upstream", &url])?;
+    let action = if exists { "set-url" } else { "add" };
+    git::checkout_git(&fork.path, &["remote", action, "upstream", &url])?;
     Ok(())
 }
 
@@ -208,9 +267,9 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
 
     let expected = format!("{user}/{}", original.name);
     let existing = if forge.kind == "github" {
-        github_fork(forge, source_id, &expected)?
+        github_fork(forge, source_id, &original, user, &expected)?
     } else {
-        gitlab_fork(forge, source_id, &expected)?
+        gitlab_fork(forge, source_id, user, &expected)?
     };
     let target = match &existing {
         Some(fork) => remote_slug(fork)?,
@@ -226,7 +285,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 &format!("{}/{fork_path}", endpoint(forge, &original.slug())),
             )?;
             create.args(["--method", "POST"]);
-            response(create).with_context(|| format!("Could not fork {}", original.qualified()))?
+            response(create)
+                .map_err(|e| request_failed(e, &original.qualified(), &address(&original)))?
         }
     };
     let slug = remote_slug(&fork)?;
@@ -244,13 +304,14 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if created && forge.kind == "github" {
         let repo = poll(deadline, || lookup(forge, &endpoint(forge, slug))).with_context(retry)?;
         ensure!(
-            is_github_fork(&repo, source_id),
-            "Your fork {} belongs to another repository than {}",
+            is_github_fork(&repo, source_id, user)?,
+            "GitHub returned {}, which is not a fork of {} in your namespace",
             fork.qualified(),
             original.qualified()
         );
     }
     wait_until_available(forge, slug, deadline).with_context(retry)?;
+    let new_clone = !fork.path.try_exists()?;
     let cloned = git::clone_one(
         ctx,
         &address(&fork),
@@ -259,7 +320,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         git::CloneIo::Terminal,
     )
     .with_context(retry)?;
-    add_upstream(ctx, &cloned, &original).with_context(retry)?;
+    set_upstream(ctx, &cloned, &original, new_clone).with_context(retry)?;
     crate::output::path(a, &cloned.path)
 }
 
@@ -281,6 +342,19 @@ mod tests {
                 .contains("within 120 seconds")
         );
         assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn only_a_timed_out_request_asks_for_a_retry() {
+        let timeout = anyhow::Error::from(io::Error::from(io::ErrorKind::TimedOut));
+        let error = request_failed(timeout.context("API"), "hub:a/tool", "git@work:a/tool.git");
+        assert!(
+            error
+                .to_string()
+                .contains("run forgemap fork git@work:a/tool.git")
+        );
+        let error = request_failed(anyhow::anyhow!("denied"), "hub:a/tool", "hub:a/tool");
+        assert_eq!(error.to_string(), "Could not fork hub:a/tool");
     }
 
     #[test]
