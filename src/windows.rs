@@ -915,12 +915,16 @@ pub fn quoted(path: &Path) -> String {
 
 /// A private SSH program for parallel clones, or none if it cannot be used.
 pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
-    let dir = tempfile::tempdir().ok()?;
-    let path = private_dir(dir.path()).ok()?;
-    // Git for Windows starts a script with the shell that comes with it.
-    let program = path.join("ssh");
-    fs::write(&program, format!("#!/bin/sh\nexec {command} \"$@\"\n")).ok()?;
-    Some((dir, program))
+    let create = || -> Result<_> {
+        let dir = tempfile::tempdir()?;
+        // Git for Windows starts a script with the shell that comes with it.
+        let program = private_dir(dir.path())?.join("ssh");
+        fs::write(&program, format!("#!/bin/sh\nexec {command} \"$@\"\n"))?;
+        Ok((dir, program))
+    };
+    create()
+        .inspect_err(|e| eprintln!("Warning: parallel SSH clones have no connect timeout. {e:#}"))
+        .ok()
 }
 
 /// The folder that the active Git rules name, spelled like `current`.
