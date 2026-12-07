@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.18.1](https://github.com/kirchDev/forgemap/compare/v0.18.0...v0.18.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **config:** keep checkouts out of hidden home folders ([081316f](https://github.com/kirchDev/forgemap/commit/081316fdfed8a7eb2e8737924eec7bd4dcafefb6))
+* **delete:** keep repositories that contain a bare repository ([#203](https://github.com/kirchDev/forgemap/issues/203)) ([081316f](https://github.com/kirchDev/forgemap/commit/081316fdfed8a7eb2e8737924eec7bd4dcafefb6))
+* **layout:** use the new SSH host of Bitbucket Cloud ([#202](https://github.com/kirchDev/forgemap/issues/202)) ([daf6ad0](https://github.com/kirchDev/forgemap/commit/daf6ad039f5ba86b115c92b5dd810b270afa22fc))
+
 ## [0.18.0](https://github.com/kirchDev/forgemap/compare/v0.17.0...v0.18.0) (2026-12-07)
 
 
