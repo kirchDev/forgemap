@@ -15,12 +15,18 @@ mod open;
 mod profile;
 mod release;
 mod self_update;
+#[cfg(test)]
+mod self_update_tests;
 mod shell;
 mod update_check;
 mod update_files;
 mod version;
 mod worktrees;
+#[cfg(not(test))]
 const VERSION: &str = env!("FORGEMAP_VERSION");
+/// Unit tests act as a release build: a dev stamp blocks every update path.
+#[cfg(test)]
+const VERSION: &str = "1.0.0";
 use anyhow::{Result, bail};
 use config::{Loaded, flag, strarg};
 fn run() -> Result<()> {

@@ -51,6 +51,9 @@ pub(crate) const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
 /// every other entry included: the binary plus room for the rest.
 const UNPACKED_LIMIT: u64 = ARCHIVE_LIMIT + METADATA_LIMIT;
 
+#[cfg(test)]
+pub(crate) const TEST_KEY_VAR: &str = "FORGEMAP_TEST_RELEASE_KEY";
+
 const API_VAR: &str = "FORGEMAP_API_URL";
 const DOWNLOAD_VAR: &str = "FORGEMAP_DOWNLOAD_URL";
 
@@ -279,6 +282,12 @@ pub fn key_blocker() -> Option<String> {
 }
 
 fn release_key() -> Result<minisign_verify::PublicKey, Failure> {
+    // Unit-test builds only: the throwaway key their loopback releases are signed with.
+    #[cfg(test)]
+    if let Ok(line) = std::env::var(TEST_KEY_VAR) {
+        return minisign_verify::PublicKey::from_base64(&line)
+            .map_err(|e| Failure::NoKey(e.to_string()));
+    }
     let line = RELEASE_KEY_FILE.lines().nth(1).unwrap_or("");
     if line.contains("PLACEHOLDER") {
         return Err(Failure::NoKey(
@@ -435,6 +444,10 @@ impl std::error::Error for Failure {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_shipped_release_key_is_usable() {
+        assert_eq!(key_blocker(), None);
+    }
     #[test]
     fn default_npm_registry_is_an_allowed_lookup() {
         assert!(
