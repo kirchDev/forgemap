@@ -5040,6 +5040,35 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertTrue((path / ".git").exists())
         self.assertEqual([entry.name for entry in outer.iterdir()], [".git"])
 
+    def test_new_worktrees_need_a_free_folder(self):
+        self.tool("gh", "exit 0")
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
+        shared = self.root / "shared"
+        self.placement(".", "hub", worktrees={"dir": str(shared)})
+        first, second = (self.repo(f"hub/team/{name}", f"git@github.com:team/{name}.git") for name in "ab")
+        self.cli("worktree", "add", "topic", cwd=first)
+        (shared / "file").write_text("keep")
+        for branch, message in (("topic", "already exists and is not empty"), ("file", "is not a folder"),
+                                ("file/topic", "is not a folder")):
+            # A second attempt gives the same answer.
+            for _ in range(2):
+                with self.subTest(branch=branch):
+                    self.assertIn(message, self.cli("worktree", "add", branch, cwd=second, code=1).stderr)
+                    self.assertEqual(self.git(second, "branch", "--list", branch), "")
+        self.assertEqual((shared / "file").read_text(), "keep")
+        self.assertEqual(self.git(shared / "topic", "branch", "--show-current"), "topic")
+        # Nothing is prepared for a worktree that is refused.
+        self.placement(".", "hub")
+        kept = second / ".worktrees/topic/note"
+        kept.parent.mkdir(parents=True)
+        kept.write_text("keep")
+        self.cli("worktree", "add", "topic", cwd=second, code=1)
+        exclude = second / ".git/info/exclude"
+        self.assertNotIn(".worktrees", exclude.read_text() if exclude.exists() else "")
+        kept.unlink()
+        self.cli("worktree", "add", "topic", cwd=second)
+        self.assertTrue((second / ".worktrees/topic/.git").exists())
+
     def linked_homes(self):
         """Give the home directory hidden links, and yield each with its target."""
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
