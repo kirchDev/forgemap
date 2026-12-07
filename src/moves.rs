@@ -1,11 +1,13 @@
 use crate::{
     agents,
-    config::{Loaded, flag, strarg},
-    git::{checkout_command, checkout_git, remote},
+    config::{Loaded, check_placement, flag, strarg},
+    git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
+    tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
+use serde_json::Value;
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -22,7 +24,7 @@ pub struct Plan {
 pub fn plan(ctx: &Loaded, r: &Repo, check: bool) -> Result<Option<Plan>> {
     let origin =
         checkout_git(&r.path, &["remote", "get-url", "origin"]).context("no origin remote")?;
-    let forge_dir = ctx.root()?.join(&ctx.cfg.forges[&r.forge].dir);
+    let forge_dir = ctx.forge_dir(&ctx.cfg.forges[&r.forge])?;
     let preferred = r.path.starts_with(forge_dir).then_some(r.forge.as_str());
     let mut to = layout::resolve_remote(ctx, &origin, preferred)?;
     let mut new_url = None;
@@ -46,8 +48,9 @@ pub fn plan(ctx: &Loaded, r: &Repo, check: bool) -> Result<Option<Plan>> {
     if r.path == to.path && new_url.is_none() {
         return Ok(None);
     }
-    let base = ctx.root()?.join(&ctx.cfg.forges[&to.forge].dir);
+    let base = ctx.forge_dir(&ctx.cfg.forges[&to.forge])?;
     if r.path != to.path {
+        layout::check_root(ctx, &to.forge)?;
         check_destination(&base, &r.path, &to.path)?;
         crate::worktrees::nested_to_repair(&r.path)?;
     }
@@ -109,13 +112,17 @@ fn checkout_at(ctx: &Loaded, path: &Path, scanned: &[Repo]) -> Result<Repo> {
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let all = flag(a, "all");
     let dry = flag(a, "dry-run");
-    let repos = layout::scan(ctx)?.repos;
+    let layout = layout::scan_quietly(ctx)?;
+    if all {
+        layout.report_unavailable(None);
+    }
+    let repos = layout.repos;
     let selected = match (all, strarg(a, "repo")) {
         (true, Some(_)) => bail!("Pass either a repo or --all"),
         (true, None) => repos,
         (false, Some(q)) if explicit_path(q) => vec![checkout_at(ctx, Path::new(q), &repos)?],
         (false, Some(q)) => {
-            let path = layout::locate(ctx, q, true)?.path;
+            let path = layout::locate_to_change(ctx, q)?.path;
             vec![
                 repos
                     .into_iter()
@@ -150,7 +157,13 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             continue;
         }
-        match inspected.and_then(|()| plan(ctx, &r, !flag(a, "no-remote-check"))) {
+        let frozen = inspected.and_then(|()| Ok(all && tags::frozen(&r.path)?));
+        if matches!(frozen, Ok(true)) {
+            writeln!(out, "– {}  frozen — not moved by --all", r.qualified())?;
+            skipped.push(serde_json::json!({"path":r.path.to_str(),"reason":"frozen"}));
+            continue;
+        }
+        match frozen.and_then(|_| plan(ctx, &r, !flag(a, "no-remote-check"))) {
             Err(e) => {
                 skipped.push(serde_json::json!({"path":r.path.to_str(),"error":e.to_string()}));
                 writeln!(out, "! {}  {e}", r.qualified())?;
@@ -181,7 +194,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
         }
     }
-    let report = |applied: bool| {
+    let report = |applied: bool, moves: &[Value], skipped: &[Value]| {
         crate::output::result(
             a,
             serde_json::json!({"dryRun":dry,"applied":applied,"moves":moves,"skipped":skipped}),
@@ -189,15 +202,21 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     };
     if plans.is_empty() {
         eprintln!("Nothing to move.");
-        return report(false);
+        return report(false, &moves, &skipped);
     }
     if all && !dry && !confirm(a)? {
-        return report(false);
+        return report(false, &moves, &skipped);
     }
-    for p in plans {
-        p.apply(dry, flag(a, "agents"), &mut out)?;
+    let mut done = vec![];
+    for (p, row) in plans.into_iter().zip(moves) {
+        if !p.apply(dry, all, flag(a, "agents"), &mut out)? {
+            writeln!(out, "– {}  frozen — not moved by --all", p.from.qualified())?;
+            skipped.push(serde_json::json!({"path":p.from.path.to_str(),"reason":"frozen"}));
+            continue;
+        }
+        done.push(row);
         if !dry && p.from.path != p.to.path {
-            let base = ctx.root()?.join(&ctx.cfg.forges[&p.from.forge].dir);
+            let base = ctx.forge_dir(&ctx.cfg.forges[&p.from.forge])?;
             for dir in p
                 .from
                 .path
@@ -215,7 +234,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if dry {
         eprintln!("Dry run — nothing moved.");
     }
-    report(!dry)
+    report(!dry && !done.is_empty(), &done, &skipped)
 }
 
 pub fn confirm(a: &ArgMatches) -> Result<bool> {
@@ -233,7 +252,14 @@ pub fn confirm(a: &ArgMatches) -> Result<bool> {
 }
 
 impl Plan {
-    pub fn apply(&self, dry: bool, carry_agents: bool, out: &mut impl Write) -> Result<()> {
+    /// Returns false if the checkout stays because `keep_frozen` is set and it is frozen.
+    pub fn apply(
+        &self,
+        dry: bool,
+        keep_frozen: bool,
+        carry_agents: bool,
+        out: &mut impl Write,
+    ) -> Result<bool> {
         let from = &self.from.path;
         let to = &self.to.path;
         if !dry {
@@ -248,9 +274,16 @@ impl Plan {
                 "origin changed since planning: {}",
                 from.display()
             );
-            if from != to {
+            let nested = if from != to {
                 check_destination(&self.base, from, to)?;
-                let nested = crate::worktrees::nested_to_repair(from)?;
+                crate::worktrees::nested_to_repair(from)?
+            } else {
+                vec![]
+            };
+            if keep_frozen && tags::frozen(from)? {
+                return Ok(false);
+            }
+            if from != to {
                 relocate(from, to)?;
                 let finish = repair(to, &nested).and_then(|()| self.update_origin());
                 if let Err(failure) = finish {
@@ -279,7 +312,7 @@ impl Plan {
             }
             agents::migrate(from, to, dry, out)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn update_origin(&self) -> Result<()> {
@@ -302,6 +335,7 @@ fn repair(root: &Path, nested: &[std::path::PathBuf]) -> Result<()> {
 }
 
 fn check_destination(base: &Path, from: &Path, to: &Path) -> Result<()> {
+    check_placement(to)?;
     ensure!(
         !to.strip_prefix(base)?
             .components()
@@ -353,12 +387,34 @@ fn rename_unused(from: &Path, to: &Path) -> Result<()> {
         );
         fs::rename(from, to)
     };
-    result.with_context(|| format!("Could not rename {} to {}", from.display(), to.display()))
+    result.map_err(|error| {
+        let hint = if error.kind() == io::ErrorKind::CrossesDevices {
+            ". The checkout stays where it is, because forgemap does not move between file systems"
+        } else {
+            ""
+        };
+        anyhow::Error::new(error).context(format!(
+            "Could not rename {} to {}{hint}",
+            from.display(),
+            to.display()
+        ))
+    })
 }
 
 fn relocate(from: &Path, to: &Path) -> Result<()> {
+    let created = create_parents(to)?;
+    let moved = rename_checkout(from, to);
+    if moved.is_err() {
+        for dir in created {
+            // Fails on a folder with content, which stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    moved
+}
+
+fn rename_checkout(from: &Path, to: &Path) -> Result<()> {
     let parent = to.parent().context("missing target parent")?;
-    fs::create_dir_all(parent)?;
     // A case-insensitive filesystem resolves either spelling to the same entry.
     // Recase a namespace only if this checkout is its sole occupant. Moving the
     // directory itself preserves its permissions and other metadata.

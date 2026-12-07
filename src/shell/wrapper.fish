@@ -13,14 +13,18 @@ function FORGEMAP_WRAPPER --description "forgemap with checkout navigation"
   end
   if test (count $argv) -ge 1 -a "$argv[1]" = "cd"
     set --erase argv[1]
-    set target ""
+    set -l target
+    set -l code 0
     if test (count $argv) -eq 0
-      set target (command forgemap pick --worktrees); or return $status
+      set target (command forgemap pick --worktrees); or set code $status
     else
-      set target (command forgemap path --cloned $argv[1]); or return $status
+      set target (command forgemap path --cloned $argv[1]); or set code $status
     end
-    test -n "$target"; and builtin cd $target
-    return
+    # A missing root makes the search exit 1, but the other roots can have a match.
+    if test -n "$target"
+      builtin cd $target; or return $status
+    end
+    return $code
   end
   if contains -- "$argv[1]" wt worktree
     for arg in $argv

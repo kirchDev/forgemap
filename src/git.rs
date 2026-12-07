@@ -1,5 +1,6 @@
 use crate::{
     config::{Forge, Loaded, flag, strarg},
+    hooks::Hooks,
     layout::{self, Repo},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -7,7 +8,7 @@ use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -54,8 +55,8 @@ pub fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U +
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// The worker limit shared by `sync` and batch clones.
-fn worker_limit(a: &ArgMatches) -> Result<usize> {
+/// The worker limit shared by `sync`, `exec`, `restore` and batch clones.
+pub fn worker_limit(a: &ArgMatches) -> Result<usize> {
     if flag(a, "sequential") {
         return Ok(1);
     }
@@ -82,13 +83,52 @@ pub fn current_checkout() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The absolute entries of PATH. A relative or empty entry would find programs in
+/// the checkout they run in.
+pub fn search_path() -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let entries = std::env::split_paths(&path).filter(|entry| entry.is_absolute());
+    std::env::join_paths(entries)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/usr/bin:/bin".into())
+}
+
+/// Keep a program that runs in a checkout from finding programs or the user's
+/// settings in there.
+pub fn own_environment(command: &mut Command) {
+    command.env("PATH", search_path());
+    for name in ["HOME", "XDG_CONFIG_HOME"] {
+        if std::env::var_os(name).is_some_and(|dir| !Path::new(&dir).is_absolute()) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Git or a forge client. All of them start here.
+pub fn tool(name: &str) -> Command {
+    let mut command = Command::new(name);
+    own_environment(&mut command);
+    command
+}
+
+/// Whether `tool` finds the program.
+pub fn installed(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&search_path()).any(|dir| {
+        dir.join(name)
+            .metadata()
+            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    })
+}
+
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
 pub fn checkout_command(path: &Path) -> Result<Command> {
     let root = path
         .canonicalize()
         .with_context(|| format!("Cannot resolve checkout {}", path.display()))?;
     let command = || {
-        let mut git = Command::new("git");
+        let mut git = tool("git");
         git.current_dir(&root)
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
@@ -104,6 +144,22 @@ pub fn checkout_command(path: &Path) -> Result<Command> {
         path.display()
     );
     Ok(command())
+}
+
+/// Whether a checkout is a linked worktree. Fails if it is no checkout at all.
+pub fn is_linked(path: &Path) -> Result<bool> {
+    let dirs = checkout_bytes(
+        path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    // Only a main checkout prints the same line twice. A path can contain newlines.
+    let (dir, common) = dirs.split_at(dirs.len() / 2);
+    Ok(dir != common)
 }
 
 pub fn checkout_git(path: &Path, args: &[impl AsRef<OsStr>]) -> Result<String> {
@@ -127,7 +183,7 @@ fn path_line(bytes: &[u8]) -> &Path {
 }
 
 pub fn git(p: &Path, args: &[&str]) -> Result<String> {
-    git_output(Command::new("git").current_dir(p), p, args)
+    git_output(tool("git").current_dir(p), p, args)
 }
 
 fn git_output(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Result<String> {
@@ -137,6 +193,11 @@ fn git_output(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Re
 }
 
 fn git_stdout(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
+    // Inspecting a partial clone must not download missing file contents. Only
+    // adding a worktree needs them.
+    if args[0].as_ref() != "worktree" {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
     let out = command.env("GIT_OPTIONAL_LOCKS", "0").args(args).output()?;
     if !out.status.success() {
         if out.stderr.starts_with(b"fatal: detected dubious ownership") {
@@ -157,16 +218,16 @@ const BATCH_SSH: &str = "ssh -oBatchMode=yes -oConnectTimeout=5";
 fn forge_command(f: &Forge) -> Result<Command> {
     Ok(match f.kind.as_str() {
         "github" => {
-            let mut cmd = Command::new("gh");
+            let mut cmd = tool("gh");
             cmd.env("GH_HOST", &f.host);
             cmd
         }
         "gitlab" => {
-            let mut cmd = Command::new("glab");
+            let mut cmd = tool("glab");
             cmd.env("GITLAB_HOST", &f.host);
             cmd
         }
-        "git" => Command::new("git"),
+        "git" | "azure-devops" => tool("git"),
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
     })
 }
@@ -253,7 +314,7 @@ pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
     Ok(Some(canonical))
 }
 /// Verify a single clone before offering its path for navigation.
-fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
+pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
     let path = &repo.path;
     // From the checkout root, --show-prefix adds an empty line after "true".
     let location = checkout_git(
@@ -282,8 +343,9 @@ fn alias_clone_target(
     cmd: &mut Command,
     forge: &Forge,
     prefix: &str,
-    slug: &str,
-) -> Result<String> {
+    repo: &Repo,
+) -> Result<(String, Vec<String>)> {
+    let path = repo.remote_path(forge, true);
     let (endpoint, sources) = match forge.kind.as_str() {
         "github" => {
             let web = url::Url::parse(&format!("https://{}", forge.host))?;
@@ -301,7 +363,7 @@ fn alias_clone_target(
             let endpoint = format!("ssh://{host}/");
             (endpoint.clone(), vec![endpoint])
         }
-        _ => return Ok(format!("{prefix}{slug}.git")),
+        _ => return Ok((format!("{prefix}{path}"), Vec::new())),
     };
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
@@ -317,10 +379,44 @@ fn alias_clone_target(
         )
         .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
     }
-    Ok(format!("{endpoint}{slug}.git"))
+    Ok((format!("{endpoint}{path}"), sources))
 }
 
-fn alias_prefix(input: &str) -> Result<String> {
+/// Before origin gets the SSH alias: the client must have cloned the requested
+/// repository, from an address that Git replaced with the alias. Git sends the
+/// path as it is written, so this compares the text and parses nothing.
+fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<()> {
+    // The stored value, since get-url expands insteadOf rules.
+    let origin = checkout_bytes(
+        &repo.path,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+    )?;
+    let forge = &ctx.cfg.forges[&repo.forge];
+    let expected = repo.remote_path(forge, true);
+    let bare = expected.strip_suffix(".git").unwrap_or(&expected);
+    let requested = sources.iter().any(|source| {
+        origin
+            .strip_suffix(b"\n")
+            .and_then(|origin| origin.strip_prefix(source.as_bytes()))
+            .is_some_and(|path| {
+                [&expected, bare].iter().any(|wanted| {
+                    path == wanted.as_bytes()
+                        || forge.case_insensitive_slugs()
+                            && path.eq_ignore_ascii_case(wanted.as_bytes())
+                })
+            })
+    });
+    ensure!(
+        requested,
+        "Origin at {} does not match {}. The forge may have renamed the repository. \
+         The checkout stays there with the origin it was cloned from",
+        repo.path.display(),
+        repo.qualified()
+    );
+    Ok(())
+}
+
+pub fn alias_prefix(input: &str) -> Result<String> {
     if input.trim().starts_with("ssh://") {
         let mut url = url::Url::parse(input.trim())?;
         let _ = url.set_password(None);
@@ -341,6 +437,16 @@ pub enum CloneMode {
     Single,
     Batch,
     Discovery,
+    Restore,
+}
+
+/// The result of a clone command for one repository.
+pub struct Checkout {
+    pub repo: Repo,
+    /// False if the checkout was already there.
+    pub created: bool,
+    /// The SSH alias it was cloned through.
+    pub ssh_alias: Option<String>,
 }
 
 /// How a clone shares the terminal with the rest of its batch.
@@ -406,13 +512,25 @@ fn needed_prompt(output: &str) -> bool {
     .any(|message| output.contains(message))
 }
 
-/// Run a clone without letting its output mix with the other workers'.
 fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
+    eprintln!("Cloning {label}");
+    let (success, output) = captured(cmd, label, ssh)?;
+    ensure!(
+        success || !needed_prompt(&output),
+        "Clone failed. It may need a password, passphrase or host key confirmation: \
+         run it again with --sequential to answer prompts"
+    );
+    ensure!(success, "Clone failed");
+    Ok(())
+}
+
+/// Run a command without letting its output mix with the other workers'.
+/// Returns whether it succeeded, and its output.
+fn captured(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<(bool, String)> {
     use std::io::{Read, Seek, Write};
     refuse_prompts(cmd, ssh);
-    eprintln!("Cloning {label}");
     // A file instead of a pipe: an SSH connection kept open in the background
-    // would hold the pipe and block the worker after the clone is done.
+    // would hold the pipe and block the worker after the command is done.
     let mut file = tempfile::tempfile()?;
     let status = cmd
         .stdin(Stdio::null())
@@ -422,25 +540,19 @@ fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<
     file.rewind()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let output = String::from_utf8_lossy(&bytes);
+    let output = String::from_utf8_lossy(&bytes).into_owned();
     let block: String = output
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with("Cloning into '"))
         .map(|line| format!("{label}: {line}\n"))
         .collect();
     std::io::stderr().lock().write_all(block.as_bytes())?;
-    ensure!(
-        status.success() || !needed_prompt(&output),
-        "Clone failed. It may need a password, passphrase or host key confirmation: \
-         run it again with --sequential to answer prompts"
-    );
-    ensure!(status.success(), "Clone failed");
-    Ok(())
+    Ok((status.success(), output))
 }
 
 /// Create the missing parents of a destination. Returns the folders this call
 /// made, deepest first, and leaves out any that another process made meanwhile.
-fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
     let parent = path.parent().unwrap();
     let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
     let mut created = Vec::new();
@@ -479,16 +591,47 @@ fn require_branch(repo: &Repo, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fetch the submodules of a new checkout, at the commits it records. A failure
+/// keeps the checkout, and cloning again would skip it, so the error names the
+/// Git command that finishes the job.
+fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
+    const ARGS: [&str; 4] = ["submodule", "update", "--init", "--recursive"];
+    let label = repo.qualified();
+    let mut cmd = checkout_command(&repo.path)?;
+    cmd.args(ARGS);
+    let fetched = match io {
+        CloneIo::Terminal => cmd
+            .stdout(Stdio::from(std::io::stderr()))
+            .status()?
+            .success(),
+        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh)?.0,
+    };
+    ensure!(
+        fetched,
+        "Cannot fetch the submodules of {label}. The checkout stays at {}. \
+         To retry, run: git -C '{}' {}",
+        repo.path.display(),
+        repo.path.display().to_string().replace('\'', r"'\''"),
+        ARGS.join(" ")
+    );
+    Ok(())
+}
+
 pub fn clone_one(
     ctx: &Loaded,
     s: &str,
     a: &ArgMatches,
     mode: CloneMode,
     io: CloneIo,
-) -> Result<Repo> {
+) -> Result<Checkout> {
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
     let branch = strarg(a, "branch");
-    let verify_path = mode == CloneMode::Single || crate::output::structured(a);
+    let submodules = flag(a, "submodules");
+    let size = [("shallow", "--depth=1"), ("partial", "--filter=blob:none")]
+        .into_iter()
+        .find(|(name, _)| flag(a, name));
+    let verify_path =
+        matches!(mode, CloneMode::Single | CloneMode::Restore) || crate::output::structured(a);
     let parsed = layout::parse(s)?;
     let r = parsed.resolve(ctx)?;
     let r = if mode == CloneMode::Discovery {
@@ -519,40 +662,54 @@ pub fn clone_one(
         if let Some(branch) = branch {
             eprintln!("The branch was not switched to {branch}");
         }
-        return Ok(r);
+        if submodules {
+            eprintln!("The submodules were not fetched");
+        }
+        if let Some((name, _)) = size {
+            eprintln!("The existing clone was not made {name}");
+        }
+        return Ok(Checkout {
+            repo: r,
+            created: false,
+            ssh_alias: None,
+        });
     }
     let protocol = protocol
         .or(f.protocol.as_deref())
         .or(ctx.cfg.protocol.as_deref());
-    let slug = r.slug();
     let prefix = ssh_alias.map(|_| alias_prefix(s)).transpose()?;
-    let alias_url = prefix.as_ref().map(|p| format!("{p}{slug}.git"));
+    let alias_url = prefix
+        .as_ref()
+        .map(|p| format!("{p}{}", r.remote_path(f, true)));
     let mut c = forge_command(f)?;
+    let mut sources = Vec::new();
     let target = if let Some(prefix) = &prefix {
-        alias_clone_target(&mut c, f, prefix, &slug)?
+        let target;
+        (target, sources) = alias_clone_target(&mut c, f, prefix, &r)?;
+        target
     } else {
         match protocol {
-            Some("https") => format!("https://{}/{slug}.git", f.host),
-            Some("ssh") => format!("git@{}:{slug}.git", f.host.split(':').next().unwrap()),
-            None if f.kind == "git" => {
-                format!("git@{}:{slug}.git", f.host.split(':').next().unwrap())
-            }
-            None => slug,
+            Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
+            None if !f.uses_git() => r.slug(),
+            Some("ssh") | None => format!("git@{}:{}", f.ssh_host(), r.remote_path(f, true)),
             _ => bail!("Invalid clone protocol"),
         }
     };
     let created = create_parents(&r.path)?;
-    if f.kind != "git" {
+    if !f.uses_git() {
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
+    // gh and glab hand everything after -- to git clone.
+    if !f.uses_git() && (branch.is_some() || size.is_some()) {
+        c.arg("--");
+    }
     if let Some(branch) = branch {
-        // gh and glab hand everything after -- to git clone. One argument keeps
-        // a name with a leading dash from being read as an option.
-        if f.kind != "git" {
-            c.arg("--");
-        }
+        // One argument keeps a name with a leading dash from being read as an option.
         c.arg(format!("--branch={branch}"));
+    }
+    if let Some((_, option)) = size {
+        c.arg(option);
     }
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
@@ -566,17 +723,25 @@ pub fn clone_one(
         }
     }
     cloned?;
+    layout::invalidate()?;
     if let Some(url) = alias_url
         && url != target
     {
+        verify_alias_clone(ctx, &r, &sources)?;
         checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
     }
-    layout::invalidate()?;
     eprintln!("Cloned {}", r.qualified());
-    if verify_path {
+    if verify_path || submodules {
         verify_clone_path(ctx, &r)?;
     }
-    Ok(r)
+    if submodules {
+        fetch_submodules(&r, io)?;
+    }
+    Ok(Checkout {
+        repo: r,
+        created: true,
+        ssh_alias: ssh_alias.map(str::to_owned),
+    })
 }
 
 /// Group the clones that may run at the same time. Equal and nested destinations
@@ -617,8 +782,6 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         "--branch works with exactly one repository. Pass a single slug"
     );
     let workers = worker_limit(a)?;
-    let mut failed = 0;
-    let mut results = Vec::new();
     let (slugs, mode, incomplete) = match a.get_many::<String>("slug") {
         Some(slugs) => {
             let mode = if slugs.len() == 1 {
@@ -644,6 +807,22 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             (slugs, CloneMode::Discovery, incomplete)
         }
     };
+    clone_batch(ctx, a, &slugs, mode, workers)?;
+    ensure!(!incomplete, "Repository discovery was incomplete");
+    Ok(())
+}
+
+/// Clone every slug, continue after a failure and report the results in input order.
+pub fn clone_batch(
+    ctx: &Loaded,
+    a: &ArgMatches,
+    slugs: &[String],
+    mode: CloneMode,
+    workers: usize,
+) -> Result<()> {
+    let hooks = Hooks::load(ctx, a)?;
+    let mut failed = 0;
+    let mut results = Vec::new();
     let ssh;
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
@@ -664,7 +843,10 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         group
             .iter()
             .map(|&i| {
-                let result = clone_one(ctx, &slugs[i], a, mode, io);
+                let result = clone_one(ctx, &slugs[i], a, mode, io).and_then(|checkout| {
+                    hooks.run(ctx, &checkout)?;
+                    Ok(checkout.repo)
+                });
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
                     match &targets[i] {
@@ -696,11 +878,50 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     crate::output::result(a, json!(results))?;
     ensure!(failed == 0, "{failed} clone(s) failed");
-    ensure!(!incomplete, "Repository discovery was incomplete");
     Ok(())
 }
 fn dirty(path: &Path) -> Result<bool> {
-    Ok(!checkout_git(path, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
+    // Rename detection can need file contents that a partial clone does not have.
+    Ok(!checkout_git(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--no-renames",
+            "--untracked-files=normal",
+        ],
+    )?
+    .is_empty())
+}
+
+/// Commits ahead of and behind the upstream, or None when that is unknown.
+fn divergence(path: &Path) -> Option<(u64, u64)> {
+    let count = |options: &[&str]| {
+        let args = [
+            &["rev-list", "--left-right", "--count"],
+            options,
+            &["@{u}...HEAD"],
+        ]
+        .concat();
+        let counts = checkout_git(path, &args).ok()?;
+        let (behind, ahead) = counts.split_once('\t')?;
+        Some((ahead.parse().ok()?, behind.parse().ok()?))
+    };
+    let counts = count(&[])?;
+    if counts != (0, 0)
+        && checkout_git(path, &["rev-parse", "--is-shallow-repository"]).ok()? != "false"
+    {
+        // The missing history can hold commits that belong to either side or to
+        // both. The counts are exact only if every counted commit builds on each
+        // commit where the local history starts.
+        let starts = checkout_git(path, &["rev-list", "--max-parents=0", "@{u}", "HEAD"]).ok()?;
+        for start in starts.lines() {
+            if count(&[&format!("--ancestry-path={start}")])? != counts {
+                return None;
+            }
+        }
+    }
+    Some(counts)
 }
 
 pub fn status(r: &Repo) -> Result<Value> {
@@ -710,12 +931,7 @@ pub fn status(r: &Repo) -> Result<Value> {
     let stashes = checkout_git(p, &["stash", "list", "--format=%gd"])?
         .lines()
         .count();
-    let counts = checkout_git(p, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])
-        .unwrap_or_default();
-    let nums: Vec<u64> = counts
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let (ahead, behind) = divergence(p).unzip();
     let last = checkout_git(p, &["log", "-1", "--format=%h|%cr"])
         .ok()
         .and_then(|v| {
@@ -723,15 +939,11 @@ pub fn status(r: &Repo) -> Result<Value> {
                 .map(|(sha, date)| json!({"sha":sha,"relativeDate":date}))
         });
     Ok(
-        json!({"branch":if branch.is_empty(){"HEAD"}else{&branch},"detached":branch.is_empty()||branch=="HEAD","dirty":dirty,"ahead":nums.get(1).unwrap_or(&0),"behind":nums.first().unwrap_or(&0),"stashes":stashes,"lastCommit":last}),
+        json!({"branch":if branch.is_empty(){"HEAD"}else{&branch},"detached":branch.is_empty()||branch=="HEAD","dirty":dirty,"ahead":ahead,"behind":behind,"stashes":stashes,"lastCommit":last}),
     )
 }
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
-    Ok(layout::matches(
-        layout::cached(ctx, !flag(a, "no-cache"))?,
-        a,
-        strarg(a, "query"),
-    ))
+    crate::tags::select(layout::cached(ctx, a)?, a, strarg(a, "query"))
 }
 pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut results = vec![];
@@ -759,10 +971,10 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         let mut line = vec![r.name.clone()];
         let arrows = [("↑", "ahead"), ("↓", "behind")]
             .into_iter()
-            .filter_map(|(arrow, k)| {
-                s[k].as_u64()
-                    .filter(|v| *v > 0)
-                    .map(|v| format!("{arrow}{v}"))
+            .filter_map(|(arrow, k)| match s[k].as_u64() {
+                Some(0) => None,
+                Some(v) => Some(format!("{arrow}{v}")),
+                None => Some(format!("{arrow}?")),
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -805,9 +1017,21 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     ensure!(!flag(a, "strict") || !has_dirty, "Dirty repositories found");
     Ok(())
 }
-fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'static str> {
-    if pull && dirty(&repo.path)? {
-        return Ok("skip");
+enum Synced {
+    Ran(&'static str),
+    Skipped(&'static str),
+}
+
+fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synced> {
+    if pull {
+        // Read last, so that it is as close to the pull as possible.
+        let dirty = dirty(&repo.path)?;
+        if crate::tags::frozen(&repo.path)? {
+            return Ok(Synced::Skipped("frozen"));
+        }
+        if dirty {
+            return Ok(Synced::Skipped("dirty"));
+        }
     }
 
     let args: &[&str] = if pull {
@@ -819,7 +1043,7 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'sta
         if !pull {
             checkout_command(&repo.path)?;
         }
-        return Ok(args[0]);
+        return Ok(Synced::Ran(args[0]));
     }
 
     let result = network(
@@ -832,7 +1056,7 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'sta
         result.is_ok_and(|o| o.status.success()),
         "Failed to sync {slug}"
     );
-    Ok(args[0])
+    Ok(Synced::Ran(args[0]))
 }
 
 pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -859,15 +1083,20 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut failed = false;
     for (slug, result) in results {
         match result {
-            Ok(action) => {
+            Ok(Synced::Skipped(reason)) => {
+                if crate::output::structured(a) {
+                    report.push(
+                        json!({"slug":slug,"action":"skip","reason":reason,"dryRun":dry_run}),
+                    );
+                } else if dry_run {
+                    println!("Would skip {slug} ({reason})");
+                } else {
+                    eprintln!("{slug} — skipped ({reason})");
+                }
+            }
+            Ok(Synced::Ran(action)) => {
                 if crate::output::structured(a) {
                     report.push(json!({"slug":slug,"action":action,"dryRun":dry_run}));
-                } else if action == "skip" {
-                    if dry_run {
-                        println!("Would skip {slug} (dirty)");
-                    } else {
-                        eprintln!("{slug} — skipped (dirty)");
-                    }
                 } else if dry_run {
                     println!("Would {action} {slug}");
                 }

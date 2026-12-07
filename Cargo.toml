@@ -27,6 +27,7 @@ libc = "0.2"
 minisign-verify = "0.3"
 sha2 = "0.11"
 same-file = "1"
+shell-words = "1"
 tar = { version = "0.4", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 nucleo-matcher = "0.3"

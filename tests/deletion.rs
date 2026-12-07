@@ -210,3 +210,214 @@ fn incomplete_worktree_inspections_cannot_be_overridden() {
         assert!(!String::from_utf8_lossy(&delete.stdout).contains("cannot inspect worktree"));
     }
 }
+
+const INCLUDE_ALL: [&str; 4] = [
+    "--include-worktrees",
+    "--include-dirty",
+    "--include-unpushed",
+    "--include-stashed",
+];
+
+impl Fixture {
+    /// Both commands keep the only repository, tools/parent, and say why.
+    fn assert_kept(&self, reason: &str, flags: &[&str]) {
+        let repo = self.dir.path().join("comGithub/tools/parent");
+        for mode in ["--dry-run", "--yes"] {
+            let delete = self.cli(&[&["delete", "github:tools/parent", mode], flags].concat());
+            assert_eq!(delete.status.code(), Some(1));
+            let err = String::from_utf8_lossy(&delete.stderr);
+            assert!(
+                err.contains(&format!("Refusing to delete — {reason}")),
+                "{err}"
+            );
+            let cleanup = self.cli(&[&["cleanup", "--no-cache", mode], flags].concat());
+            assert!(cleanup.status.success());
+            let out = String::from_utf8_lossy(&cleanup.stdout);
+            assert!(
+                out.contains("1 idle repo(s) kept") && out.contains(reason),
+                "{out}"
+            );
+            assert!(repo.is_dir());
+        }
+    }
+
+    /// Record everything in the working tree as a pushed commit.
+    fn publish(&self, repo: &Path) {
+        self.git(repo, &["add", "."]);
+        self.git(repo, &["commit", "-qm", "Update"]);
+        self.git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    /// A checkout with its own .git directory and a commit that exists nowhere else.
+    fn local_checkout(&self, path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        self.git(path, &["init", "-q", "-b", "main"]);
+        self.git(path, &["commit", "--allow-empty", "-qm", "Local only"]);
+    }
+}
+
+fn nested(root: &Path, checkout: &Path) -> String {
+    format!(
+        "{} contains nested checkout {}",
+        root.display(),
+        checkout.display()
+    )
+}
+
+#[test]
+fn submodule_data_blocks_deletion_and_cleanup_until_it_is_gone() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    let data = |owner: &Path| format!("submodule data in {}", owner.display());
+
+    let lib = repo.join("lib");
+    f.local_checkout(&lib);
+    fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"lib\"]\npath = lib\nurl = https://github.com/tools/lib.git\n",
+    )
+    .unwrap();
+    f.publish(&repo);
+    f.assert_kept(&nested(&repo, &lib), &INCLUDE_ALL);
+
+    f.git(&repo, &["submodule", "--quiet", "init"]);
+    f.git(&repo, &["submodule", "--quiet", "absorbgitdirs"]);
+    assert!(lib.join(".git").is_file());
+    f.assert_kept(&data(&repo), &INCLUDE_ALL);
+
+    f.git(&repo, &["submodule", "--quiet", "deinit", "lib"]);
+    assert!(!lib.join(".git").exists());
+    f.assert_kept(&data(&repo), &INCLUDE_ALL);
+
+    // A linked worktree has submodule data of its own.
+    let external = f.dir.path().join("external");
+    let path = external.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+    let linked = repo.join(".git/worktrees/external/modules");
+    fs::rename(repo.join(".git/modules"), &linked).unwrap();
+    f.assert_kept(&data(&external), &INCLUDE_ALL);
+
+    // Empty folders left after removing the data hold no work.
+    fs::remove_dir_all(linked.join("lib")).unwrap();
+    fs::remove_dir(&linked).unwrap();
+    fs::create_dir_all(repo.join(".git/modules/nested")).unwrap();
+    let delete = f.cli(&[
+        "delete",
+        "github:tools/parent",
+        "--yes",
+        "--include-worktrees",
+    ]);
+    assert!(
+        delete.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delete.stderr)
+    );
+    assert!(!repo.exists());
+}
+
+#[test]
+fn a_submodule_of_another_branch_blocks_deletion_and_cleanup() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    f.git(&repo, &["switch", "-qc", "feature"]);
+    let lib = repo.join("lib");
+    f.local_checkout(&lib);
+    f.git(
+        &repo,
+        &[
+            "submodule",
+            "--quiet",
+            "add",
+            "https://github.com/tools/lib.git",
+            "lib",
+        ],
+    );
+    f.git(&repo, &["commit", "-qm", "Add lib"]);
+    f.git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+    );
+    f.git(&repo, &["switch", "-q", "main"]);
+    assert!(lib.join(".git").is_dir() && !repo.join(".git/modules").exists());
+    f.assert_kept(&nested(&repo, &lib), &["--include-dirty"]);
+
+    fs::write(repo.join(".gitignore"), "/lib/\n").unwrap();
+    f.publish(&repo);
+    f.assert_kept(&nested(&repo, &lib), &[]);
+}
+
+#[test]
+fn nested_checkouts_block_deletion_but_registered_worktrees_do_not() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
+    f.publish(&repo);
+    let topic = repo.join(".worktrees/topic");
+    let external = f.dir.path().join("external");
+    for tree in [&topic, &external] {
+        let path = tree.to_str().unwrap();
+        f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+    }
+    for root in [&repo, &external] {
+        let clone = root.join("vendor/deep/tool");
+        f.local_checkout(&clone);
+        f.assert_kept(&nested(root, &clone), &INCLUDE_ALL);
+        fs::remove_dir_all(root.join("vendor")).unwrap();
+    }
+    let clone = topic.join("vendor/tool");
+    f.local_checkout(&clone);
+    f.assert_kept(&nested(&repo, &clone), &INCLUDE_ALL);
+    fs::remove_dir_all(topic.join("vendor")).unwrap();
+
+    let delete = f.cli(&[
+        "delete",
+        "github:tools/parent",
+        "--yes",
+        "--include-worktrees",
+    ]);
+    assert!(
+        delete.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delete.stderr)
+    );
+    assert!(!repo.exists() && !external.exists());
+}
+
+#[test]
+fn a_checkout_that_appears_before_removal_blocks_it() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "/late/\n").unwrap();
+    f.publish(&repo);
+    // The second remote lookup belongs to the check right before the removal.
+    f.tool(
+        "gh",
+        r#"[ ! -e "$HOME/asked" ] || mkdir -p "$HOME/comGithub/tools/parent/late/.git"
+touch "$HOME/asked"
+echo "${2#repos/}""#,
+    );
+    let delete = f.cli(&["delete", "github:tools/parent", "--yes"]);
+    assert_eq!(delete.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&delete.stderr);
+    assert!(err.contains(&nested(&repo, &repo.join("late"))), "{err}");
+    assert!(repo.join("late/.git").is_dir());
+}
+
+#[test]
+fn an_unreadable_folder_blocks_deletion_and_cleanup() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "/private/\n").unwrap();
+    f.publish(&repo);
+    let private = repo.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can read every folder.
+    if fs::read_dir(&private).is_err() {
+        f.assert_kept(
+            &format!("Cannot inspect {} for nested checkouts", private.display()),
+            &INCLUDE_ALL,
+        );
+    }
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+}

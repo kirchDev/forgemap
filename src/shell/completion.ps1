@@ -28,7 +28,8 @@ Register-ArgumentCompleter -Native -CommandName 'FORGEMAP_WRAPPER' -ScriptBlock 
                 if (!$help) { $help = $value }
                 $insert = $value
                 if ($value -match '[^\w./:\\=+-]') {
-                    $insert = "'" + $value.Replace("'", "''") + "'"
+                    # PowerShell also reads these typographic quotes as single quotes.
+                    $insert = "'" + ($value -replace "(['\u2018-\u201B])", '$1$1') + "'"
                 }
                 [System.Management.Automation.CompletionResult]::new($insert, $value, 'ParameterValue', $help)
             }

@@ -1,6 +1,8 @@
 use crate::{
     config::{Forge, Loaded, flag, strarg},
-    git, layout,
+    git,
+    hooks::Hooks,
+    layout,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -8,19 +10,20 @@ use serde_json::Value;
 use std::{
     fs,
     io::ErrorKind,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 fn template_path(input: &str, forge: &Forge) -> Result<()> {
     let source = layout::parse(input).context("Expected a template project path")?;
+    let (owner, name) = source
+        .address_for(forge)
+        .context("Expected a template project path")?;
     ensure!(
-        source.alias.is_none()
-            && source.host.is_none()
-            && format!("{}/{}", source.owner, source.name) == input,
+        source.alias.is_none() && source.host.is_none() && format!("{owner}/{name}") == input,
         "Expected a template project path"
     );
-    layout::check_depth(forge, &source.owner)
+    layout::check_depth(forge, owner)
 }
 
 fn github(forge: &Forge, slug: &str, a: &ArgMatches) -> Result<()> {
@@ -58,11 +61,11 @@ fn github(forge: &Forge, slug: &str, a: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn encoded(path: &str) -> String {
+pub fn encoded(path: &str) -> String {
     url::form_urlencoded::byte_serialize(path.as_bytes()).collect()
 }
 
-fn api(forge: &Forge, endpoint: &str) -> Result<Command> {
+pub fn api(forge: &Forge, endpoint: &str) -> Result<Command> {
     let mut cmd = git::adapter(forge)?;
     cmd.args(["api", endpoint]);
     // glab 1.x rejects ports in --hostname; GITLAB_HOST selects such instances.
@@ -72,17 +75,24 @@ fn api(forge: &Forge, endpoint: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn response(mut cmd: Command) -> Result<Value> {
-    let out = git::network(&mut cmd).context("Cannot run glab api")?;
+pub fn response(mut cmd: Command) -> Result<Value> {
+    decode(git::network(&mut cmd).context("Cannot run the forge API client")?)
+}
+
+pub fn decode(out: Output) -> Result<Value> {
+    Ok(serde_json::from_slice(&body(out)?)?)
+}
+
+pub fn body(out: Output) -> Result<Vec<u8>> {
     if !out.status.success() {
         let detail = serde_json::from_slice::<Value>(&out.stdout)
             .ok()
             .and_then(|v| v.get("message").cloned())
             .map(|v| v.to_string())
             .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
-        bail!("GitLab API request failed ({}) {detail}", out.status);
+        bail!("API request failed ({}) {detail}", out.status);
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
+    Ok(out.stdout)
 }
 
 fn gitlab_template(forge: &Forge, template: &str, owner: &str, create: &mut Command) -> Result<()> {
@@ -244,13 +254,14 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if clone {
         layout::check_clone_destination(ctx, &repo)?;
     }
+    let hooks = clone.then(|| Hooks::load(ctx, a)).transpose()?;
     match forge.kind.as_str() {
         "github" => github(forge, &repo.slug(), a)?,
         "gitlab" => gitlab(forge, &repo, a)?,
         _ => bail!("Create is unsupported for forge type {}", forge.kind),
     }
     eprintln!("Created {}", repo.qualified());
-    if clone {
+    if let Some(hooks) = hooks {
         let cloned = git::clone_one(
             ctx,
             input,
@@ -264,7 +275,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 repo.qualified()
             )
         })?;
-        return crate::output::path(a, &cloned.path);
+        hooks.run(ctx, &cloned)?;
+        return crate::output::path(a, &cloned.repo.path);
     }
     crate::output::result(a, serde_json::json!({"slug":repo.qualified()}))
 }

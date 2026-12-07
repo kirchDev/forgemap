@@ -6,20 +6,11 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     io::{IsTerminal, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Command,
 };
-
-fn user_dir() -> Result<PathBuf> {
-    let base = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or(config::home()?.join(".config"));
-    Ok(base.join("forgemap"))
-}
 
 fn identifier(s: &str) -> bool {
     !s.is_empty()
@@ -42,16 +33,24 @@ fn quote(s: &str) -> Result<String> {
     ))
 }
 
-fn trusted_values() -> Result<Profile> {
-    let Some(path) = config::discover(&user_dir()?)? else {
-        return Ok(Profile::new());
+/// The config only the user controls, whichever config is active.
+fn user_config() -> Result<Option<serde_json::Value>> {
+    let Ok(dir) = config::global_dir() else {
+        return Ok(None);
+    };
+    let Some(path) = config::discover(&dir)? else {
+        return Ok(None);
     };
     let Some(file) = crate::update_files::open_plain(&path, false) else {
-        return Ok(Profile::new());
+        return Ok(None);
     };
-    let value = config::read(&path, &std::io::read_to_string(file)?)?;
-    Ok(value
-        .get("allowUnsafeKeys")
+    config::read(&path, &std::io::read_to_string(file)?).map(Some)
+}
+
+fn trusted_values() -> Result<Profile> {
+    Ok(user_config()?
+        .as_ref()
+        .and_then(|value| value.get("allowUnsafeKeys"))
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?
         .unwrap_or_default())
@@ -129,7 +128,12 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                 "Unknown profile {name}"
             );
             ensure!(
-                prefix.is_empty() || prefix.split('/').all(identifier),
+                prefix.is_empty()
+                    || prefix.split('/').all(if forge.is_azure() {
+                        layout::azure_name
+                    } else {
+                        identifier
+                    }),
                 "Invalid namespace prefix {prefix}"
             );
             ensure!(
@@ -147,7 +151,7 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                         .all(|c| c.is_ascii_alphanumeric() || b"-.:[]".contains(&c)),
                 "Invalid profile forge host"
             );
-            let root = ctx.root()?;
+            let root = ctx.forge_root(forge)?;
             let root = root.canonicalize().unwrap_or(root);
             let path = root.join(&forge.dir).join(prefix);
             let path = path
@@ -181,6 +185,8 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
             let ssh = escape(endpoint.host_str().context("Missing forge hostname")?);
             let scope = if prefix.is_empty() {
                 "**".into()
+            } else if forge.is_azure() {
+                format!("{}/**", layout::percent_encode(prefix))
             } else {
                 format!("{prefix}/**")
             };
@@ -256,7 +262,7 @@ fn supported_git() -> Result<()> {
 fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> {
     for (key, value) in values {
         let git_accepts = |kind: &str| {
-            Command::new("git")
+            git::tool("git")
                 .args(["config", "--file"])
                 .arg(staged)
                 .args(["--no-includes", "--type", kind, "--get-all", key])
@@ -278,16 +284,20 @@ fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> 
     Ok(())
 }
 
+pub fn others_can_write(file: &fs::Metadata) -> bool {
+    file.permissions().mode() & 0o022 != 0
+}
+
 fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     // Git runs commands named in these files, so no other user may change them.
-    let base = user_dir()?;
+    let base = config::global_dir()?;
     let dir = base.join("git");
     let private = |path: &Path| -> Result<bool> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(path)?;
-        Ok(path.metadata()?.permissions().mode() & 0o022 == 0)
+        Ok(!others_can_write(&path.metadata()?))
     };
     ensure!(
         private(&base)?,
@@ -334,7 +344,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let include = current.join("rules.inc");
     let value = include.to_str().context("Profile path is not UTF-8")?;
-    let list = Command::new("git")
+    let list = git::tool("git")
         .args([
             "config",
             "--global",
@@ -420,7 +430,10 @@ fn configured(ctx: &Loaded) -> bool {
 }
 
 fn stale(ctx: &Loaded) -> Result<bool> {
-    let current = user_dir()?.join("git/current");
+    let Ok(dir) = config::global_dir() else {
+        return Ok(configured(ctx));
+    };
+    let current = dir.join("git/current");
     if !configured(ctx)
         && fs::read_to_string(current.join("source")).ok().as_deref()
             != Some(
@@ -460,7 +473,7 @@ pub fn load(a: &ArgMatches) -> Result<Loaded> {
 
 fn profile_path(name: &str) -> Result<PathBuf> {
     ensure!(identifier(name), "Invalid profile name");
-    Ok(user_dir()?
+    Ok(config::global_dir()?
         .join("git/current/profiles")
         .join(format!("{name}.inc")))
 }
@@ -569,12 +582,12 @@ struct Description {
 
 fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
     let common = crate::worktrees::git_common(repo)?.canonicalize()?;
-    let root = ctx.root()?;
-    let root = root.canonicalize().unwrap_or(root);
     let mut warnings = Vec::new();
     let mut names = BTreeSet::new();
     let mut managed = false;
     for forge in ctx.cfg.forges.values() {
+        let root = ctx.forge_root(forge)?;
+        let root = root.canonicalize().unwrap_or(root);
         if let Some(owner) = common
             .strip_prefix(root.join(&forge.dir))
             .ok()
@@ -608,7 +621,11 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
                 if !matches {
                     continue;
                 }
-                if let Some(n) = selected(f, owner) {
+                let decoded = owner
+                    .to_str()
+                    .filter(|_| f.is_azure())
+                    .and_then(layout::percent_decode);
+                if let Some(n) = selected(f, decoded.as_deref().map_or(owner, Path::new)) {
                     names.insert(n);
                 }
             }
@@ -620,7 +637,8 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
             ));
         }
     }
-    let exception_dir = user_dir()?.join("git/current/profiles");
+    let base = config::global_dir().ok().map(|dir| dir.join("git"));
+    let exception_dir = base.as_ref().map(|base| base.join("current/profiles"));
     let includes = query(
         repo,
         &["--local", "--no-includes", "--get-all", "include.path"],
@@ -629,7 +647,7 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
         .iter()
         .rev()
         .map(Path::new)
-        .find(|p| p.parent() == Some(&exception_dir))
+        .find(|p| exception_dir.is_some() && p.parent() == exception_dir.as_deref())
         .and_then(Path::file_stem)
         .and_then(|s| s.to_str())
     {
@@ -651,7 +669,6 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
         }
     }
     let selected = names.iter().copied().next().filter(|_| names.len() == 1);
-    let base = user_dir()?.join("git");
     for key in keys {
         let expected = selected.and_then(|n| Some((n, ctx.cfg.profiles.get(n)?.get(key)?)));
         let result = query(repo, &["--show-origin", "--show-scope", "--get", key])?;
@@ -665,7 +682,8 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
                 });
                 let generated = origin
                     .strip_prefix("file:")
-                    .is_some_and(|s| Path::new(s).starts_with(&base));
+                    .zip(base.as_ref())
+                    .is_some_and(|(s, base)| Path::new(s).starts_with(base));
                 if let Some((name, configured)) = expected {
                     if scope == "global" && !generated {
                         warnings.push(format!("Global {key} at {origin} shadows profile {name}"));
@@ -735,7 +753,11 @@ pub fn run(ctx: &Loaded, args: &ArgMatches) -> Result<()> {
         eprintln!("Git profile files are stale; run forgemap profile apply");
     }
     let path = if let Some(s) = strarg(a, "slug") {
-        layout::locate(ctx, s, true)?.path
+        if sub == "show" {
+            layout::locate_named(ctx, s, true)?.path
+        } else {
+            layout::locate_to_change(ctx, s)?.path
+        }
     } else {
         git::current_checkout()?
     };

@@ -1,11 +1,16 @@
 mod agents;
+mod backup;
 mod cli;
 mod completion;
 mod create;
 use forgemap::config;
 mod delete;
 mod discovery;
+mod exec;
+mod fork;
 mod git;
+mod grep;
+mod hooks;
 mod import;
 mod inspect;
 mod install;
@@ -18,6 +23,8 @@ mod self_update;
 #[cfg(test)]
 mod self_update_tests;
 mod shell;
+mod stats;
+mod tags;
 mod update_check;
 mod update_files;
 mod version;
@@ -42,10 +49,21 @@ fn run() -> Result<()> {
         "cleanup" => delete::cleanup(&profile::load(a)?, a),
         "move" => moves::run(&profile::load(a)?, a),
         "import" => import::run(a),
+        "backup" => backup::backup(&profile::load(a)?, a),
+        "restore" => backup::restore(&profile::load(a)?, a),
         "create" => create::run(&profile::load(a)?, a),
+        "fork" => fork::run(&profile::load(a)?, a),
         "clone" => git::clone_repos(&profile::load(a)?, a),
         "status" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "status"),
         "status" => git::statuses(&profile::load(a)?, a),
+        "tag" | "freeze" | "unfreeze" => tags::run(&profile::load(a)?, cmd, a),
+        "stats" => stats::run(&profile::load(a)?, a),
+        "exec" => exec::exec(&profile::load(a)?, a),
+        "grep" => {
+            let code = grep::run(a);
+            update_check::after_run();
+            std::process::exit(code)
+        }
         "sync" => git::sync(&profile::load(a)?, a),
         "validate" => inspect::validate(&Loaded::load(a)?, a),
         "info" => inspect::info(a),
@@ -61,26 +79,26 @@ fn run() -> Result<()> {
         "cd" => bail!("Source the shell wrapper: eval \"$(forgemap shell-init)\""),
         "pick" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "pick"),
         "pick" => {
-            let rows = layout::matches(
-                layout::scan(&profile::load(a)?)?.repos,
-                a,
-                strarg(a, "query"),
-            );
-            output::path(a, &layout::pick(&rows)?.path)
+            let ctx = profile::load(a)?;
+            let rows = layout::candidates(&ctx, strarg(a, "query"))?;
+            output::path(a, &layout::pick(&ctx, &rows)?.path)
         }
         "worktree" => worktrees::run(&profile::load(a)?, a),
         "open" => open::run(&profile::load(a)?, a),
         "completion" | "shell-init" => shell::run(cmd, a),
         "self-update" => std::process::exit(self_update::run(a)?),
         "list" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "list"),
-        "list" => layout::list(&profile::load(a)?, a),
+        "list" => {
+            let repos = layout::scan(&profile::load(a)?)?.repos;
+            layout::list(tags::select(repos, a, strarg(a, "query"))?, a)
+        }
         "path" if flag(a, "cloned") => output::path(
             a,
             &worktrees::path(&profile::load(a)?, strarg(a, "slug").unwrap())?,
         ),
         "path" => output::path(
             a,
-            &layout::locate(
+            &layout::locate_named(
                 &profile::load(a)?,
                 strarg(a, "slug").unwrap(),
                 flag(a, "cloned"),
@@ -105,6 +123,9 @@ fn main() {
     update_check::after_run();
     if let Err(err) = result {
         eprintln!("{err:#}");
+        std::process::exit(1)
+    }
+    if layout::incomplete() {
         std::process::exit(1)
     }
 }

@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
     io::{IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
@@ -16,6 +16,17 @@ pub type Profile = BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktrees {
     pub dir: PathBuf,
+}
+
+/// A program to run in every new checkout from this host. A misspelled `namespace`
+/// must not widen the hook to the whole host, so unknown keys are errors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub run: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -39,6 +50,9 @@ pub struct Forge {
     pub host: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Overrides the global root for this forge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
     pub dir: String,
     #[serde(rename = "webBase", skip_serializing_if = "Option::is_none")]
     pub web_base: Option<String>,
@@ -59,9 +73,26 @@ pub fn parse_web_base(value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+pub const AZURE_HOST: &str = "dev.azure.com";
+pub const AZURE_SSH_HOST: &str = "ssh.dev.azure.com";
+
 impl Forge {
     pub fn case_insensitive_slugs(&self) -> bool {
-        matches!(self.kind.as_str(), "github" | "gitlab")
+        matches!(self.kind.as_str(), "github" | "gitlab" | "azure-devops")
+    }
+    pub fn is_azure(&self) -> bool {
+        self.kind == "azure-devops"
+    }
+    /// Whether plain Git clones from this forge, without a forge CLI.
+    pub fn uses_git(&self) -> bool {
+        self.kind == "git" || self.is_azure()
+    }
+    pub fn ssh_host(&self) -> &str {
+        if self.is_azure() {
+            AZURE_SSH_HOST
+        } else {
+            self.host.split(':').next().unwrap()
+        }
     }
     pub fn profile_names(&self) -> impl Iterator<Item = &String> {
         self.profile.iter().chain(
@@ -78,6 +109,8 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub allow_unsafe_keys: Profile,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<Hook>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<Worktrees>,
     pub root: PathBuf,
@@ -92,6 +125,7 @@ impl Default for Config {
             worktrees: None,
             profiles: BTreeMap::new(),
             allow_unsafe_keys: Profile::new(),
+            hooks: Vec::new(),
             root: ".".into(),
             default_forge: "github".into(),
             protocol: None,
@@ -107,10 +141,97 @@ impl Default for Config {
         }
     }
 }
+/// Resolve symbolic links in the part of a path that exists.
+pub fn physical(path: &Path) -> PathBuf {
+    for dir in path.ancestors() {
+        if let (Ok(mut real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
+            for part in rest.components() {
+                if part == Component::ParentDir {
+                    real.pop();
+                } else {
+                    real.push(part);
+                }
+            }
+            return real;
+        }
+    }
+    path.to_owned()
+}
+
+/// Two forge keys with their directories.
+struct Overlap<'a>([(&'a str, PathBuf); 2]);
+
+impl std::fmt::Display for Overlap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let [(a, first), (b, second)] = &self.0;
+        write!(
+            f,
+            "Directories of forges {a} and {b} overlap: {} and {}",
+            first.display(),
+            second.display()
+        )
+    }
+}
+
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 impl Config {
+    pub fn has_forge_roots(&self) -> bool {
+        self.forges.values().any(|forge| forge.root.is_some())
+    }
+
+    /// Relative roots start at `base`, the directory of the config file.
+    fn forge_root(&self, base: &Path, forge: &Forge) -> Result<PathBuf> {
+        expand(base, forge.root.as_deref().unwrap_or(&self.root))
+    }
+
+    fn forge_dirs(&self, base: &Path) -> Result<Vec<(&str, PathBuf)>> {
+        self.forges
+            .iter()
+            // `validate` reports an empty dir.
+            .filter(|(_, forge)| !forge.dir.trim().is_empty())
+            .map(|(key, forge)| {
+                let dir = self.forge_root(base, forge)?.join(&forge.dir);
+                Ok((key.as_str(), physical(&dir)))
+            })
+            .collect()
+    }
+
+    /// The pairs of forges with identical or nested directories.
+    fn overlaps(&self, base: &Path) -> Result<Vec<Overlap<'_>>> {
+        let dirs = self.forge_dirs(base)?;
+        let mut found = Vec::new();
+        for (i, (key, dir)) in dirs.iter().enumerate() {
+            for (other, taken) in &dirs[..i] {
+                if overlap(dir, taken) {
+                    found.push(Overlap([(*other, taken.clone()), (*key, dir.clone())]));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// An edit may leave an overlap in place, but not add one.
+    fn validate_edit(&self, before: &Config, base: &Path) -> Result<()> {
+        self.validate_forges()?;
+        let known = before.overlaps(base)?;
+        for new in self.overlaps(base)? {
+            let [a, b] = &new.0;
+            let old = known.iter().any(|o| o.0.contains(a) && o.0.contains(b));
+            ensure!(old, "{new}");
+        }
+        Ok(())
+    }
+
     fn validate_forges(&self) -> Result<()> {
         let mut aliases = BTreeMap::new();
         for (key, forge) in &self.forges {
+            ensure!(
+                !forge.is_azure() || forge.host.eq_ignore_ascii_case(AZURE_HOST),
+                "Forge {key} has the type azure-devops, which needs the host {AZURE_HOST}"
+            );
             if let Some(base) = &forge.web_base {
                 parse_web_base(base).with_context(|| format!("Invalid webBase on forge {key}"))?;
             }
@@ -153,11 +274,50 @@ pub struct Loaded {
     pub dir: PathBuf,
     pub source: &'static str,
 }
+/// The current directory must never stand in for the home directory.
 pub fn home() -> Result<PathBuf> {
     let home = env::var_os("HOME");
     #[cfg(windows)]
     let home = home.or_else(|| env::var_os("USERPROFILE"));
-    home.map(PathBuf::from).context("HOME is unset")
+    home.map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("HOME is unset or not an absolute path")
+}
+/// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
+/// the global config, so it is ignored.
+fn config_home() -> Result<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map_or_else(|| Ok(home()?.join(".config")), Ok)
+}
+/// The user-level config directory. Fails without a home directory.
+pub fn global_dir() -> Result<PathBuf> {
+    Ok(config_home()?.join("forgemap"))
+}
+/// Call this before a checkout gets a new place. The user-level files of forgemap
+/// and Git decide which programs run, so no repository may supply them.
+pub fn check_placement(path: &Path) -> Result<()> {
+    let Ok(base) = config_home() else {
+        return Ok(());
+    };
+    // Some filesystems ignore case, also in names that do not exist yet.
+    let real = |path: &Path| PathBuf::from(physical(path).to_string_lossy().to_lowercase());
+    let new = real(path);
+    let own = base.join("forgemap");
+    for (dir, reserved) in [
+        (&own, real(&own).starts_with(&new)),
+        (&own.join("git"), overlap(&real(&own.join("git")), &new)),
+        (&base.join("git"), overlap(&real(&base.join("git")), &new)),
+    ] {
+        ensure!(
+            !reserved,
+            "Cannot put a checkout at {}: {} is reserved for your user-level config",
+            path.display(),
+            dir.display()
+        );
+    }
+    Ok(())
 }
 pub fn discover(dir: &Path) -> Result<Option<PathBuf>> {
     let mut found = vec![];
@@ -206,7 +366,7 @@ impl Loaded {
         )
     }
 
-    pub fn load_path_from(explicit: Option<&Path>, start: &Path) -> Result<Self> {
+    fn find(explicit: Option<&Path>, start: &Path) -> Result<(Option<PathBuf>, &'static str)> {
         let cwd = env::current_dir()?;
         let (file, source) = if let Some(p) = explicit {
             (Some(cwd.join(p)), "flag")
@@ -223,22 +383,28 @@ impl Loaded {
             if found.is_some() {
                 (found, "walk-up")
             } else {
-                let global = env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or(home()?.join(".config"));
-                let p = discover(&global.join("forgemap"))?;
+                let p = match global_dir() {
+                    Ok(dir) => discover(&dir)?,
+                    Err(_) => None,
+                };
                 let s = if p.is_some() { "global" } else { "default" };
                 (p, s)
             }
         };
-        let dir = file
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(&cwd)
-            .to_owned();
+        if let Some(dir) = file.as_deref().and_then(Path::parent) {
+            discover(dir)?;
+        }
+        Ok((file, source))
+    }
+
+    pub fn load_path_from(explicit: Option<&Path>, start: &Path) -> Result<Self> {
+        let (file, source) = Self::find(explicit, start)?;
+        let dir = match file.as_deref().and_then(Path::parent) {
+            Some(dir) => dir.to_owned(),
+            None => env::current_dir()?,
+        };
         let mut cfg = Config::default();
         if let Some(p) = &file {
-            discover(&dir)?;
             cfg = serde_json::from_value(read(
                 p,
                 &fs::read_to_string(p).with_context(|| p.display().to_string())?,
@@ -248,6 +414,12 @@ impl Loaded {
             }
         }
         cfg.validate_forges()?;
+        // Configs with only the global root could always overlap. `validate` reports those.
+        if cfg.has_forge_roots()
+            && let Some(message) = cfg.overlaps(&dir)?.first()
+        {
+            bail!("{message}");
+        }
         Ok(Self {
             cfg,
             file,
@@ -255,15 +427,37 @@ impl Loaded {
             source,
         })
     }
+    /// The global root. A forge may override it, so use `forge_dir` to find repositories.
     pub fn root(&self) -> Result<PathBuf> {
-        let root = &self.cfg.root;
-        let p = if let Ok(r) = root.strip_prefix("~") {
-            home()?.join(r)
-        } else {
-            self.dir.join(root)
-        };
-        Ok(std::path::absolute(p)?)
+        expand(&self.dir, &self.cfg.root)
     }
+    pub fn forge_root(&self, forge: &Forge) -> Result<PathBuf> {
+        self.cfg.forge_root(&self.dir, forge)
+    }
+    /// The directory that holds the namespaces of a forge.
+    pub fn forge_dir(&self, forge: &Forge) -> Result<PathBuf> {
+        Ok(self.forge_root(forge)?.join(&forge.dir))
+    }
+    pub fn overlaps(&self) -> Result<Vec<String>> {
+        let found = self.cfg.overlaps(&self.dir)?;
+        Ok(found.iter().map(ToString::to_string).collect())
+    }
+    /// The distinct roots in use, in forge order.
+    pub fn roots(&self) -> Result<IndexSet<PathBuf>> {
+        self.cfg
+            .forges
+            .values()
+            .map(|forge| self.forge_root(forge))
+            .collect()
+    }
+}
+fn expand(base: &Path, root: &Path) -> Result<PathBuf> {
+    let path = if let Ok(rest) = root.strip_prefix("~") {
+        home()?.join(rest)
+    } else {
+        base.join(root)
+    };
+    Ok(std::path::absolute(path)?)
 }
 pub fn print_json(value: Value) -> Result<()> {
     let mut out = std::io::stdout().lock();
@@ -352,17 +546,17 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         .get_one::<PathBuf>("config")
         .map(std::path::absolute)
         .transpose()?;
-    let path = if action == "add" && explicit.as_ref().is_some_and(|p| !p.exists()) {
-        explicit
+    let missing = explicit.as_ref().filter(|p| action == "add" && !p.exists());
+    let (p, creating) = if let Some(p) = missing {
+        (p.clone(), true)
     } else {
-        Loaded::load(a)?.file
+        // Not loaded, because an edit can repair a config that does not load.
+        match Loaded::find(explicit.as_deref(), &env::current_dir()?)?.0 {
+            Some(p) => (p, false),
+            None if action == "add" => (env::current_dir()?.join("forgemap.config.yaml"), true),
+            None => bail!("No config file found. Run forgemap config init."),
+        }
     };
-    let p = match path {
-        Some(p) => p,
-        None if action == "add" => env::current_dir()?.join("forgemap.config.yaml"),
-        None => bail!("No config file found. Run forgemap config init."),
-    };
-    let creating = !p.exists();
     let (text, before) = if creating {
         ensure!(
             matches!(p.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")),
@@ -370,7 +564,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         );
         (String::new(), json!({"root":".","forges":{}}))
     } else {
-        let text = fs::read_to_string(&p)?;
+        let text = fs::read_to_string(&p).with_context(|| p.display().to_string())?;
         let before = read(&p, &text)?;
         (text, before)
     };
@@ -393,7 +587,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         .context("Expected forges mapping")?;
     match action {
         "remove" => {
-            ensure!(forges.remove(&key).is_some(), "Unknown forge {key}");
+            ensure!(forges.shift_remove(&key).is_some(), "Unknown forge {key}");
             if let Some(other) = strarg(a, "default") {
                 ensure!(forges.contains_key(other), "Unknown forge {other}");
                 after["defaultForge"] = json!(other);
@@ -413,7 +607,11 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
             for field in ["type", "host", "dir", "protocol"] {
                 if let Some(v) = strarg(a, field) {
                     forge[field] = json!(v);
-                } else if tty && (field != "protocol" || forge["type"] == "git") {
+                } else if tty
+                    && (field != "protocol"
+                        || forge["type"] == "git"
+                        || forge["type"] == "azure-devops")
+                {
                     let current = forge[field].as_str().unwrap_or_default();
                     let v: String = dialoguer::Input::new()
                         .with_prompt(field)
@@ -437,6 +635,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                     Some("github") => "github.com",
                     Some("gitlab") => "gitlab.com",
                     Some("codeberg") => "codeberg.org",
+                    Some("azure-devops") => AZURE_HOST,
                     _ => bail!("Missing host. Pass --host."),
                 });
             }
@@ -448,7 +647,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
             ensure!(
                 matches!(
                     f.kind.as_str(),
-                    "github" | "gitlab" | "git" | "codeberg" | "gitea"
+                    "github" | "gitlab" | "git" | "azure-devops" | "codeberg" | "gitea"
                 ),
                 "Unknown forge type"
             );
@@ -467,7 +666,13 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         }
         _ => unreachable!(),
     }
-    serde_json::from_value::<Config>(after.clone())?.validate_forges()?;
+    let base = p.parent().context("missing parent")?;
+    let edited = Config::deserialize(&after)?;
+    if action == "remove" {
+        edited.validate_forges()?;
+    } else {
+        edited.validate_edit(&Config::deserialize(&before)?, base)?;
+    }
     if tty
         && !flag(a, "yes")
         && !dialoguer::Confirm::new()
@@ -504,8 +709,22 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
             let text = fs::read_to_string(&p)?;
             let before = read(&p, &text)?;
             let mut after = before.clone();
+            let existing = Config::deserialize(&before)?;
+            let base = std::path::absolute(dir)?;
+            let mut taken = existing.forge_dirs(&base)?;
+            // Without a forges mapping these are the defaults, which an added forge replaces.
+            taken.retain(|(key, _)| before["forges"].get(key).is_some());
             for (k, f) in &cfg.forges {
-                if after["forges"].get(k).is_none() {
+                let target = physical(&existing.forge_root(&base, f)?.join(&f.dir));
+                let other = taken.iter().find(|(_, dir)| overlap(dir, &target));
+                if let Some((key, dir)) = other.filter(|(key, dir)| key != k && *dir != target) {
+                    eprintln!(
+                        "Not added to the config: {} overlaps forge {key} in {}",
+                        target.display(),
+                        dir.display()
+                    );
+                }
+                if after["forges"].get(k).is_none() && other.is_none() {
                     after["forges"][k] = json!(f);
                     for name in f.profile_names() {
                         if after["profiles"].get(name).is_none() {
@@ -518,7 +737,7 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
                     }
                 }
             }
-            Config::deserialize(&after)?.validate_forges()?;
+            Config::deserialize(&after)?.validate_edit(&existing, &base)?;
             return write_changes(&p, &text, &before, &after);
         }
         ensure!(

@@ -1,16 +1,16 @@
 use crate::{
     config::{Loaded, flag},
-    git, layout, moves,
+    git, layout, moves, tags,
 };
 use anyhow::{Result, bail};
 use clap::ArgMatches;
 use serde_json::{Value, json};
-use std::{env, path::Path, process::Command};
+use std::{env, path::Path};
 
 pub fn info(a: &ArgMatches) -> Result<()> {
     let config = match Loaded::load(a) {
         Ok(ctx) => {
-            json!({"source":ctx.source,"file":ctx.file.as_deref().and_then(Path::to_str),"root":ctx.root()?.to_str(),"forges":ctx.cfg.forges.iter().map(|(k,f)|json!({"name":k,"type":f.kind,"dir":f.dir})).collect::<Vec<_>>(),"error":null})
+            json!({"source":ctx.source,"file":ctx.file.as_deref().and_then(Path::to_str),"root":ctx.root()?.to_str(),"forges":ctx.cfg.forges.iter().map(|(k,f)|Ok(json!({"name":k,"type":f.kind,"dir":f.dir,"root":ctx.forge_root(f)?.to_str()}))).collect::<Result<Vec<_>>>()?,"error":null})
         }
         Err(e) => {
             json!({"source":"error","file":null,"root":null,"forges":[],"error":e.to_string()})
@@ -33,11 +33,23 @@ pub fn info(a: &ArgMatches) -> Result<()> {
             config["file"].as_str().unwrap_or("none"),
             config["root"].as_str().unwrap_or("unknown")
         );
+        for forge in config["forges"].as_array().into_iter().flatten() {
+            if forge["root"] != config["root"] {
+                println!(
+                    "  root      {} ({})",
+                    forge["root"].as_str().unwrap_or("unknown"),
+                    forge["name"].as_str().unwrap_or_default()
+                );
+            }
+        }
         if let Some(e) = config["error"].as_str() {
             eprintln!("{e}");
         }
         Ok(())
     }
+}
+fn left_frozen(plan: &moves::Plan) -> String {
+    format!("{}: frozen, not moved", plan.from.path.display())
 }
 pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut checks = vec![];
@@ -45,7 +57,15 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         checks.push(json!({"name":name,"severity":severity,"message":message}))
     };
     for (name, f) in &ctx.cfg.forges {
-        let (s, m) = if !["git", "gitlab", "github", "codeberg", "gitea"].contains(&f.kind.as_str())
+        let (s, m) = if ![
+            "git",
+            "gitlab",
+            "github",
+            "azure-devops",
+            "codeberg",
+            "gitea",
+        ]
+        .contains(&f.kind.as_str())
         {
             ("fail", format!("unknown type \"{}\"", f.kind))
         } else if f.host.trim().is_empty() {
@@ -57,6 +77,9 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         };
         push(&format!("forge \"{name}\""), s, m);
     }
+    for overlap in ctx.overlaps()? {
+        push("forge directories", "warn", overlap);
+    }
     let def = &ctx.cfg.default_forge;
     if ctx.cfg.forges.contains_key(def) {
         push("defaultForge", "ok", format!("→ {def}"))
@@ -67,15 +90,17 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             format!("\"{def}\" is not in forges"),
         )
     }
-    let root = ctx.root()?.display().to_string();
-    if ctx.root()?.exists() {
-        push("root directory", "ok", root)
-    } else {
-        push(
-            "root directory",
-            "fail",
-            format!("{root} does not exist (mkdir -p it or fix root in config)"),
-        )
+    for path in ctx.roots()? {
+        let root = path.display();
+        if path.exists() {
+            push("root directory", "ok", root.to_string())
+        } else {
+            push(
+                "root directory",
+                "fail",
+                format!("{root} does not exist (mkdir -p it or fix root in config)"),
+            )
+        }
     }
     for (cmd, kind, url) in [
         ("git", "", "https://git-scm.com/"),
@@ -91,10 +116,8 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if targets.peek().is_none() {
             continue;
         }
-        let present = env::var_os("PATH")
-            .is_some_and(|p| env::split_paths(&p).any(|p| p.join(cmd).is_file()));
         let name = format!("{cmd} CLI");
-        if !present {
+        if !git::installed(cmd) {
             push(&name, "fail", format!("install from {url}"));
             continue;
         }
@@ -103,7 +126,7 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             continue;
         }
         if cmd == "gh" {
-            if git::success(Command::new("gh").args(["auth", "status"]).output()) {
+            if git::success(git::tool("gh").args(["auth", "status"]).output()) {
                 push("gh auth", "ok", "authenticated".into())
             } else {
                 push(
@@ -135,7 +158,10 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
         }
     }
-    let layout = layout::scan(ctx)?;
+    let layout = layout::scan_quietly(ctx)?;
+    for (_, message) in &layout.unavailable {
+        push("layout", "fail", message.clone());
+    }
     for warning in crate::profile::validate(ctx, &layout.repos) {
         push("Git profiles", "warn", warning);
     }
@@ -212,6 +238,19 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             false
         }
     });
+    if flag(a, "fix") {
+        plans.retain(|p| match tags::frozen(&p.from.path) {
+            Ok(false) => true,
+            Ok(true) => {
+                push("layout repair", "warn", left_frozen(p));
+                false
+            }
+            Err(e) => {
+                push("layout repair", "fail", format!("{e:#}"));
+                false
+            }
+        });
+    }
     if flag(a, "fix") && !plans.is_empty() {
         for p in &plans {
             eprintln!("{} → {}", p.from.path.display(), p.to.path.display());
@@ -219,8 +258,9 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if moves::confirm(a)? {
             for p in plans {
                 let (severity, message) =
-                    match p.apply(false, flag(a, "agents"), &mut std::io::stderr()) {
-                        Ok(()) => (
+                    match p.apply(false, true, flag(a, "agents"), &mut std::io::stderr()) {
+                        Ok(false) => ("warn", left_frozen(&p)),
+                        Ok(true) => (
                             "ok",
                             format!("moved {} to {}", p.from.path.display(), p.to.path.display()),
                         ),

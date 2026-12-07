@@ -28,7 +28,8 @@ function FORGEMAP_WRAPPER {
         & $binary @args
         return
     }
-    if ($LASTEXITCODE -eq 0 -and $target) {
+    # A missing root makes the search exit 1, but the other roots can have a match.
+    if ($target -and ($LASTEXITCODE -eq 0 -or $args[0] -eq 'cd')) {
         Set-Location -LiteralPath ($target -join [Environment]::NewLine)
     }
 }

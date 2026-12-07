@@ -4,8 +4,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 import subprocess
 import tempfile
@@ -612,6 +614,190 @@ fi""")
         self.cli("profile", "apply", "--yes", code=1)
         self.assertFalse((base / "git").exists())
 
+    def test_tags_select_repositories_in_every_collection_command(self):
+        a = self.repo("comGithub/team/a")
+        b = self.repo("comGithub/team/b")
+        c = self.repo("comGithub/other/c")
+        self.cli("tag", "add", "v1.x", "team/a")
+        self.cli("tag", "add", "v1.x", "other/c")
+        self.cli("tag", "add", "Work", "team/a")
+        self.cli("tag", "add", "work", "team/b")
+        self.assertEqual(
+            json.loads(self.cli("tag", "add", "Work", "--format=json", cwd=a).stdout),
+            {"path": str(a), "tags": ["Work", "v1.x"], "frozen": False},
+        )
+        self.assertEqual(self.git(a, "config", "--local", "--get-all", "forgemap.tag"), "v1.x\nWork")
+
+        def listed(*args):
+            return self.cli("list", "--format=slug", *args).stdout.split()
+
+        self.assertEqual(listed("--tag", "v1.x"), ["other/c", "team/a"])
+        self.assertEqual(listed("--tag", "Work"), ["team/a"])
+        self.assertEqual(listed("--tag", "Work", "--tag", "work"), ["team/a", "team/b"])
+        self.assertEqual(listed("--tag", "v1.x", "--filter", "team"), ["team/a"])
+        self.assertEqual(listed("c", "--tag", "v1.x"), ["other/c"])
+        self.assertEqual(listed("--tag", "v1"), [])
+        for command in (["status"], ["status", "--worktrees"], ["list", "--worktrees"]):
+            rows = json.loads(self.cli(*command, "--tag=work", "--format=json").stdout)
+            self.assertEqual([row["localPath"] for row in rows], [str(b)])
+        self.assertEqual(self.cli("sync", "--dry-run", "--tag=work").stdout, "Would fetch team/b\n")
+        self.assertEqual(self.cli("exec", "--tag=work", "--", "true").stdout, "==> github:team/b <==\n")
+        for repo in (a, b):
+            (repo / "file").write_text("needle\n")
+            self.git(repo, "add", "file")
+        rows = json.loads(self.cli("grep", "--tag=work", "--format=json", "needle").stdout)
+        self.assertEqual([row["slug"] for row in rows], ["github:team/b"])
+        stats = json.loads(self.cli("stats", "--tag=work", "--format=json").stdout)
+        self.assertEqual(stats["repositories"], 1)
+
+        # The dot is no wildcard, and removing an absent tag changes nothing.
+        self.git(c, "config", "--add", "forgemap.tag", "v1-x")
+        for _ in range(2):
+            self.cli("tag", "remove", "v1.x", "other/c")
+        self.assertIn("tags    v1-x\n", self.cli("tag", "show", "other/c").stdout)
+
+    def test_tags_are_shared_by_worktrees_and_follow_a_move(self):
+        repo = self.repo("comGithub/team/old", "git@github.com:team/new.git")
+        linked = self.root / "linked"
+        self.git(repo, "worktree", "add", "-qb", "topic", linked)
+        self.cli("tag", "add", "api", cwd=linked)
+        self.cli("freeze", cwd=linked)
+        self.assertIn("tags    api\n  frozen  yes\n", self.cli("tag", "show", "team/old").stdout)
+        # Naming one repository moves it even if it is frozen.
+        self.cli("move", "team/old", "--no-remote-check")
+        self.assertIn("tags    api\n  frozen  yes\n", self.cli("tag", "show", "team/new").stdout)
+        self.cli("unfreeze", "team/new")
+        self.assertIn("tags    api\n  frozen  no\n", self.cli("unfreeze", "team/new").stdout)
+
+    def test_tags_reject_unsafe_names_and_unreadable_repositories(self):
+        repo = self.repo("comGithub/team/a")
+        broken = self.repo("comGithub/team/broken")
+        for tag in ("", " ", "a b", "a\nb", "\x1b[31m", ".a", "a*", "ä", "a/b"):
+            self.cli("tag", "add", tag, cwd=repo, code=2)
+            self.cli("list", "--tag", tag, code=2)
+        # A value written by hand never reaches the terminal.
+        self.git(repo, "config", "--add", "forgemap.tag", "\x1b[31m")
+        self.assertIn("tags    none", self.cli("tag", "show", cwd=repo).stdout)
+        self.cli("tag", "add", "api", "team/a")
+        (broken / ".git/config").write_text("[")
+        failed = self.cli("exec", "--tag=api", "--", "touch", "ran", code=1)
+        self.assertIn("Cannot read the tags of github:team/broken", failed.stderr)
+        self.assertFalse((repo / "ran").exists())
+        # Without --tag nothing reads them.
+        self.assertIn("team/broken", self.cli("list", "--format=slug").stdout)
+
+    def test_tags_are_read_only_when_needed(self):
+        self.repo("comGithub/team/a")
+        self.tool("git", """
+test "$1" != config || echo read >> "$HOME/config-reads"
+exec /usr/bin/git "$@"
+""")
+        self.cli("list")
+        self.cli("status")
+        self.cli("sync")
+        self.cli("exec", "--", "true")
+        self.assertFalse((self.home / "config-reads").exists())
+        self.cli("list", "--tag=api")
+        self.assertTrue((self.home / "config-reads").exists())
+
+    def test_frozen_repositories_are_fetched_but_not_pulled(self):
+        seed = self.repo("upstream")
+        team = self.root / "comGithub/team"
+        team.mkdir(parents=True)
+        for name in ("frozen", "invalid", "free"):
+            self.git(self.root, "clone", "-q", seed, team / name)
+        old = self.git(seed, "rev-parse", "HEAD")
+        self.git(seed, "commit", "-qm", "next", "--allow-empty")
+        self.cli("freeze", "team/frozen")
+        (team / "frozen/local").touch()
+        self.assertIn(
+            "Would skip team/frozen (frozen)", self.cli("sync", "--pull", "--dry-run").stdout
+        )
+        self.git(team / "invalid", "config", "forgemap.frozen", "maybe")
+        out = self.cli("sync", "--pull", code=1)
+        self.assertIn("team/frozen — skipped (frozen)", out.stderr)
+        self.assertIn("Invalid value for forgemap.frozen", out.stderr)
+        heads = {n: self.git(team / n, "rev-parse", "HEAD") for n in ("frozen", "invalid", "free")}
+        new = self.git(seed, "rev-parse", "HEAD")
+        self.assertEqual(heads, {"frozen": old, "invalid": old, "free": new})
+        rows = json.loads(self.cli("sync", "--pull", "--query=frozen", "--format=json").stdout)
+        self.assertEqual(
+            rows, [{"slug": "team/frozen", "action": "skip", "reason": "frozen", "dryRun": False}]
+        )
+        self.cli("sync")
+        self.assertEqual(self.git(team / "frozen", "rev-parse", "origin/main"), new)
+
+    def test_cleanup_keeps_frozen_repositories_and_delete_does_not(self):
+        frozen, invalid, late, idle = (
+            self.repo(f"comGithub/team/{n}", f"https://github.com/team/{n}")
+            for n in ("frozen", "invalid", "late", "idle")
+        )
+        self.cli("freeze", "team/frozen")
+        self.git(invalid, "config", "forgemap.frozen", "maybe")
+        # The second remote check is the one after the confirmation.
+        self.tool("gh", f"""
+if test "$2" = repos/team/late; then
+    test ! -e "$HOME/checked" || git -C "{late}" config forgemap.frozen true
+    touch "$HOME/checked"
+fi
+echo "${{2#repos/}}" """)
+        report = json.loads(self.cli("cleanup", "--yes", "--format=json").stdout)
+        self.assertEqual(report["deleted"], [str(idle)])
+        self.assertEqual(
+            report["kept"],
+            [{"path": str(frozen), "reason": "frozen"}, {"path": str(late), "reason": "frozen"}],
+        )
+        self.assertEqual([row["path"] for row in report["errors"]], [str(invalid)])
+        self.assertFalse(idle.exists())
+        self.assertTrue(frozen.exists() and invalid.exists() and late.exists())
+        self.assertIn("— frozen", self.cli("cleanup", "--dry-run").stdout)
+        self.cli("delete", "team/frozen", "--yes")
+        self.assertFalse(frozen.exists())
+
+    def test_cleanup_deletes_only_tagged_repositories(self):
+        self.tool("gh", 'echo "${2#repos/}"')
+        kept = self.repo("comGithub/team/kept", "https://github.com/team/kept")
+        old = self.repo("comGithub/team/old", "https://github.com/team/old")
+        self.cli("tag", "add", "old", "team/old")
+        self.cli("cleanup", "--yes", "--tag=old")
+        self.assertTrue(kept.exists())
+        self.assertFalse(old.exists())
+
+    def test_layout_repairs_leave_frozen_repositories_in_place(self):
+        names = ("frozen", "invalid", "late", "free")
+
+        # Freezes "late" after planning, when Git lists its worktrees for the second time.
+        self.tool("git", """
+if test "$1 $2" = "worktree list" && test "${PWD##*/}" = late; then
+    test ! -e "$HOME/planned" || /usr/bin/git config forgemap.frozen true
+    touch "$HOME/planned"
+fi
+exec /usr/bin/git "$@"
+""")
+        for owner, command, code in (
+            ("one", ("move", "--all", "--yes", "--no-remote-check"), 0),
+            ("two", ("validate", "--fix", "--yes"), 1),
+        ):
+            repos = [self.repo(f"comGithub/{owner}/{n}", f"git@github.com:{owner}/new-{n}") for n in names]
+            (self.home / "planned").unlink(missing_ok=True)
+            self.cli("freeze", f"{owner}/frozen")
+            self.git(repos[1], "config", "forgemap.frozen", "maybe")
+            if owner == "one":
+                report = json.loads(self.cli(*command, "--format=json", code=code).stdout)
+                self.assertEqual([row["from"] for row in report["moves"]], [str(repos[3])])
+                self.assertEqual(
+                    [row["path"] for row in report["skipped"] if row.get("reason") == "frozen"],
+                    [str(repos[0]), str(repos[2])],
+                )
+            else:
+                self.tool("gh", "exit 0")
+                out = self.cli(*command, code=code).stdout
+                self.assertIn(f"{repos[0]}: frozen, not moved", out)
+                self.assertIn(f"{repos[2]}: frozen, not moved", out)
+                self.assertIn("Invalid value for forgemap.frozen", out)
+            self.assertEqual([repo.exists() for repo in repos], [True, True, True, False])
+            shutil.rmtree(self.root / "comGithub" / owner)
+
     def test_named_wrapper_completes_nested_commands_and_flags(self):
         (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
         script = """
@@ -693,6 +879,8 @@ fm() { printf '%s\\n' "$@" >> completed; }
 
     def test_powershell_wrapper_completion_and_profile_install(self):
         wrapper = self.cli("shell-init", "powershell", "--name", "fm").stdout
+        # Windows PowerShell reads a script without a byte order mark in the local code page.
+        self.assertTrue(wrapper.isascii())
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("pwsh unavailable for interactive shell assertions")
@@ -700,9 +888,26 @@ fm() { printf '%s\\n' "$@" >> completed; }
         (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
         (self.root / "forgemap.config.json").write_text("{}")
         repo = self.repo("comGithub/team/tool")
+        quoted = [f"team/q{i}{c}a b{c}{c} $x" for i, c in enumerate("'\u2018\u2019\u201a\u201b\"\u201c\u201d\u201e`")]
+        quoted.append("team/q-all'\u2018\u2019\u201a\u201b")
+        for slug in quoted:
+            (self.root / "comGithub" / slug / ".git").mkdir(parents=True)
         script = self.root / "check.ps1"
         script.write_text(wrapper + """
 $ErrorActionPreference = 'Stop'
+$line = 'fm cd team/q'
+$parsed = @(foreach ($match in (TabExpansion2 $line $line.Length).CompletionMatches) {
+  $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput("fm cd $($match.CompletionText)", [ref]$null, [ref]$errors)
+  $statements = $ast.EndBlock.Statements
+  $elements = $statements[0].PipelineElements[0].CommandElements
+  if ($errors.Count -or $statements.Count -ne 1 -or $elements.Count -ne 3 -or
+      $elements[2] -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) {
+    throw "Not one string constant: $($match.CompletionText)"
+  }
+  $elements[2].Value
+})
+ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $parsed
 foreach ($line in 'fm config migrate --fo','fm list --format sl','fm cd team/t') {
   (TabExpansion2 $line $line.Length).CompletionMatches.CompletionText
 }
@@ -716,6 +921,7 @@ Get-Content -LiteralPath $PROFILE
         out = subprocess.run([pwsh, "-NoProfile", "-File", str(script)], cwd=self.root, env=self.env,
                              capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(sorted(json.loads(out.stdout.splitlines()[0])), sorted(quoted))
         for value in ["--format", "slug", "team/tool", str(repo), "shell-init powershell --name fm"]:
             self.assertIn(value, out.stdout)
 
@@ -785,6 +991,19 @@ Get-Content -LiteralPath $PROFILE
         self.assertIn(
             "Invalid shell function", self.cli("shell-init", "--name", "a b", code=1).stderr
         )
+
+    def test_global_config_ignores_an_empty_or_relative_xdg_directory(self):
+        planted = self.root / "forgemap/forgemap.config.json"
+        planted.parent.mkdir()
+        planted.write_text("{}")
+        config = self.home / ".config/forgemap/forgemap.config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text("{}")
+        for value, expected in (("", config), (".", config), (str(self.root), planted)):
+            with self.subTest(value=value):
+                self.env["XDG_CONFIG_HOME"] = value
+                info = json.loads(self.cli("info", "--json").stdout)
+                self.assertEqual(info["config"]["file"], str(expected))
 
     def test_config_edits_and_rejected_writes(self):
         self.cli("config", "init")
@@ -920,6 +1139,184 @@ Get-Content -LiteralPath $PROFILE
         self.cli("open", "--web", "plain:g/sub/r")
         self.assertEqual((self.home / "opened").read_text(), "https://web.example:9443/projects/g/sub/r\n")
 
+    def azure_config(self, **extra):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"root": "repos", "defaultForge": "az", "forges": {
+            "az": {"type": "azure-devops", "host": "dev.azure.com", "dir": "az", **extra},
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+        }}))
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        return self.root / "repos/az"
+
+    def test_azure_addresses_share_one_folder_and_web_page(self):
+        base = self.azure_config(aliases=["azure-work"])
+        for address in [
+            "https://dev.azure.com/org/My%20Project/_git/App%20(old)",
+            "https://org:fixture-password@dev.azure.com/org/My%20Project/_git/App%20%28old%29/?path=/../a",
+            "https://dev.azure.com/org/My Project/_git/App (old)",
+            "git@ssh.dev.azure.com:v3/org/My%20Project/App%20(old)",
+            "ssh://git@SSH.dev.azure.com:22/v3/org/My%20Project/App%20(old)",
+            "azure-work:v3/org/My%20Project/App%20(old)",
+            "git@azure-work:v3/org/My%20Project/App%20(old)",
+            "az:org/My Project/App (old)",
+            "org/My%20Project/App%20(old)",
+        ]:
+            with self.subTest(address=address):
+                self.assertEqual(self.cli("path", address).stdout, f"{base}/org/My Project/App (old)\n")
+                self.assertEqual(self.cli("open", "--print", address).stdout,
+                                 "https://dev.azure.com/org/My%20Project/_git/App%20(old)\n")
+        for address in ["https://dev.azure.com/org/_git/tool", "git@ssh.dev.azure.com:v3/org/tool/tool"]:
+            self.assertEqual(self.cli("path", address).stdout, f"{base}/org/tool/tool\n")
+
+        checkout = self.repo(base / "org/Größe/tool", "git@ssh.dev.azure.com:v3/org/Gr%C3%B6%C3%9Fe/tool")
+        self.assertEqual(self.cli("open", "--print", cwd=checkout).stdout,
+                         "https://dev.azure.com/org/Gr%C3%B6%C3%9Fe/_git/tool\n")
+        for query in ["ORG/Größe/Tool", "https://dev.azure.com/Org/Größe/_git/tool"]:
+            self.assertEqual(self.cli("path", "--cloned", query).stdout, f"{checkout}\n")
+
+    def test_azure_addresses_accept_names_of_every_script(self):
+        base = self.azure_config()
+        for name in ["กลุ่ม", "हिन्दी", "Gro\u0308ße", "A – B", "データ・分析", "it's", "a@b", "wow!", "~old",
+                     "a^b`c", "_x", "-x", "--upload-pack", "x.git"]:
+            part = quote(name)
+            with self.subTest(name=name):
+                for address in [f"https://dev.azure.com/org/{part}/_git/{part}", f"az:org/{name}/{name}",
+                                f"git@ssh.dev.azure.com:v3/org/{part}/{part}",
+                                f"ssh://git@ssh.dev.azure.com/v3/org/{part}/{part}"]:
+                    self.assertEqual(self.cli("path", address).stdout, f"{base}/org/{name}/{name}\n")
+                web = self.cli("open", "--print", f"az:org/{name}/{name}").stdout.strip()
+                self.assertEqual(unquote(web), f"https://dev.azure.com/org/{name}/_git/{name}")
+                self.assertEqual(self.cli("path", web).stdout, f"{base}/org/{name}/{name}\n")
+
+    def test_azure_names_with_an_at_sign_keep_worktree_addresses(self):
+        base = self.azure_config()
+        repo = self.repo(base / "org/R@D/a@b", "git@ssh.dev.azure.com:v3/org/R@D/a@b")
+        tree = self.root / "topic tree"
+        self.git(repo, "worktree", "add", "-qb", "agents/topic", str(tree))
+        for prefix in ["", "az:"]:
+            self.assertEqual(self.cli("path", "--cloned", prefix + "org/R@D/a@b").stdout, f"{repo}\n")
+            self.assertEqual(self.cli("path", "--cloned", prefix + "org/R@D/a@b@agents/topic").stdout, f"{tree}\n")
+        self.cli("path", "--cloned", "az:org/R@D/a@missing", code=1)
+
+    def test_azure_profiles_accept_namespaces_with_encoded_names(self):
+        names = {"My Project": "Space", "Größe": "Letter", "it's": "Quote"}
+        base = self.azure_config(profile="Base", namespaces={f"org/{n}": {"profile": p} for n, p in names.items()})
+        config = self.root / "forgemap.config.json"
+        data = json.loads(config.read_text())
+        data["profiles"] = {p: {"user.name": p} for p in ["Base", *names.values()]}
+        config.write_text(json.dumps(data))
+        checkouts = {}
+        for name, profile in names.items():
+            checkouts[self.repo(base / "org" / name / "app")] = profile
+            checkouts[self.repo(f"outside/{profile}", f"https://org@dev.azure.com/org/{quote(name, safe=chr(39))}/_git/app")] = profile
+        checkouts[self.repo(base / "org/Other/app")] = "Base"
+        self.cli("profile", "apply", "--yes")
+        for checkout, profile in checkouts.items():
+            with self.subTest(checkout=checkout):
+                self.assertEqual(self.git(checkout, "config", "user.name"), profile)
+                report = json.loads(self.cli("profile", "show", "--format=json", cwd=checkout).stdout)
+                self.assertEqual(report["identity"]["profiles"], [profile])
+        for bad in ["org/a*", "org/a[b]", "org/..", "org/a\nb", 'org/a"b']:
+            data["forges"]["az"]["namespaces"] = {bad: {"profile": "Base"}}
+            config.write_text(json.dumps(data))
+            self.assertIn("Invalid namespace prefix", self.cli("profile", "apply", "--yes", code=1).stderr)
+
+    def test_azure_addresses_reject_hidden_paths(self):
+        self.azure_config()
+        names = ["..", ".", "%2e%2e", "%2E.", ".%2e", "%2e", "a%2Fb", "a%2f..%2fb", "a%5Cb", "a\\b",
+                 "..\\b", "a%00b", "a%0Ab", "a\tb", ".\t.", "a%7Fb", "a%C2%85b", "a%E2%80%AEb", "%252e%252e",
+                 "a%252Fb", "a%25b", "a%2", "a%zz", "a%+1", "a%FF", "", "%20", "%20a", "a%20", ".git", "%2egit",
+                 "a:b", "a%3Ab", "a%2Ab", "a.", "a%22b", "a%24b", "a%5Bb", "a%7Cb", "a%C2%A0b", "a%E3%80%80b",
+                 "a%C2%ADb", "a%E2%80%8Bb", "a%E2%80%8Db", "a%E2%81%A6b", "a%EF%B8%8Fb", "a%EF%BB%BFb",
+                 "%E3%85%A4", "a%F0%9F%98%80", "a%F3%A0%81%81"]
+        for name in names:
+            for address in [f"https://dev.azure.com/org/{name}/_git/app", f"https://dev.azure.com/org/app/_git/{name}/x",
+                            f"https://dev.azure.com/org/x/{name}/app/_git/app",
+                            f"git@ssh.dev.azure.com:v3/org/{name}/app", f"git@ssh.dev.azure.com:v3/org/app/{name}/x",
+                            f"ssh://git@ssh.dev.azure.com/v3/org/{name}/app", f"az:org/{name}/app"]:
+                with self.subTest(address=address):
+                    self.assertEqual(self.cli("path", address, code=1).stdout, "")
+            if name.strip():
+                with self.subTest(repository=name):
+                    self.cli("path", f"git@ssh.dev.azure.com:v3/org/app/{name}", code=1)
+                    self.cli("path", f"https://dev.azure.com/org/app/_git/{name}", code=1)
+                    self.cli("path", f"https://dev.azure.com/{name}/app/_git/app", code=1)
+        for address in ["az:org/app", "az:org/a/b/c", "https://dev.azure.com/org/project/app",
+                        "https://ssh.dev.azure.com/org/project/_git/app", "git@dev.azure.com:v3/org/project/app",
+                        "https://org.visualstudio.com/project/_git/app", "hub:org/my app", "https://github.com/org/my%20app"]:
+            with self.subTest(address=address):
+                self.assertEqual(self.cli("path", address, code=1).stdout, "")
+
+    def test_azure_clone_uses_plain_git(self):
+        base = self.azure_config(aliases=["azure-work"])
+        self.tool("git", f"""if [ "$1" = clone ]; then
+  printf '%s\\n' "$2" >> '{self.root}/cloned'
+  /usr/bin/git init -q "$3" && exec /usr/bin/git -C "$3" remote add origin "$2"
+fi
+exec /usr/bin/git "$@\"""")
+        web = "https://dev.azure.com/org/My%20Project/_git/"
+        ssh = "v3/org/My%20Project/"
+        for args, url in [
+            ((web + "one",), f"git@ssh.dev.azure.com:{ssh}one"),
+            (("--https", "az:org/My Project/two"), web + "two"),
+            (("--ssh", "git@ssh.dev.azure.com:" + ssh + "three"), f"git@ssh.dev.azure.com:{ssh}three"),
+            (("me@azure-work:" + ssh + "four",), f"me@azure-work:{ssh}four"),
+        ]:
+            with self.subTest(args=args):
+                path = base / "org/My Project" / url.rsplit("/", 1)[1]
+                self.assertEqual(self.cli("clone", *args).stdout, f"{path}\n")
+                self.assertEqual((self.root / "cloned").read_text().splitlines()[-1], url)
+                self.assertEqual(self.git(path, "remote", "get-url", "origin"), url)
+        again = self.cli("clone", "https://dev.azure.com/ORG/my%20project/_git/One")
+        self.assertEqual(again.stdout, f"{base}/org/My Project/one\n")
+        self.assertIn("unsupported", self.cli("create", "az:org/My Project/new", code=1).stderr)
+        self.cli("clone", "--list", "--forge", "az", code=1)
+
+    def test_azure_remote_checks_accept_the_ssh_host(self):
+        base = self.azure_config()
+        served = self.repo("served")
+        self.tool("ssh", f"exec git-upload-pack '{served}'")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        path = base / "org/My Project/app"
+        self.assertEqual(self.cli("clone", "az:org/My Project/app").stdout, f"{path}\n")
+        self.assertIn("already", self.cli("move", cwd=path).stdout)
+        self.cli("delete", "az:org/My Project/app", "--yes")
+        self.assertFalse(path.exists())
+
+    def test_azure_import_and_move_follow_both_origin_forms(self):
+        tree = self.root / "collection"
+        self.repo("collection/azure/org/My Project/one", "git@ssh.dev.azure.com:v3/org/My%20Project/one")
+        self.repo("collection/azure/old/two", "https://org@dev.azure.com/org/My%20Project/_git/two")
+        self.repo("collection/azure/old/stray", "git@github.com:team/stray.git")
+        report = json.loads(self.cli("import", tree, "--fix", "--format", "json", "--no-remote-check").stdout)
+        forge = {"type": "azure-devops", "host": "dev.azure.com", "dir": "azure"}
+        self.assertEqual(report["derived"]["forges"], {"azure": forge})
+        findings = {r["repo"]: {f["kind"] for f in r["findings"]} for r in report["repos"]}
+        self.assertEqual(findings["one"], {"remote-check-skipped"})
+        self.assertIn("host-unmatched", findings["stray"])
+        self.assertTrue((tree / "azure/org/My Project/two/.git").is_dir())
+        self.assertTrue((tree / "azure/old/stray/.git").is_dir())
+
+        misplaced = self.repo("collection/azure/wrong/three", "git@ssh.dev.azure.com:v3/org/My%20Project/three")
+        self.cli("move", "--no-remote-check", cwd=misplaced)
+        self.assertTrue((tree / "azure/org/My Project/three/.git").is_dir())
+
+    def test_import_keeps_a_plain_git_forge_on_an_azure_host(self):
+        tree = self.root / "collection"
+        repo = self.repo("collection/azure/org/project/_git/app", "https://dev.azure.com/org/project/_git/app")
+        (tree / "forgemap.config.json").write_text(json.dumps({"defaultForge": "azure", "forges": {
+            "azure": {"type": "git", "host": "dev.azure.com", "dir": "azure"}}}))
+        report = json.loads(self.cli("import", tree, "--fix", "--format", "json", "--no-remote-check").stdout)
+        self.assertEqual(report["derived"]["forges"]["azure"]["type"], "git")
+        self.assertTrue(repo.is_dir())
+
+    def test_azure_forge_is_added_with_its_only_host(self):
+        self.cli("forge", "add", "az", "--type", "azure-devops", "--dir", "az")
+        forges = json.loads(self.cli("config", "show").stdout)["config"]["forges"]
+        self.assertEqual(forges["az"], {"type": "azure-devops", "host": "dev.azure.com", "dir": "az"})
+        self.assertIn("dev.azure.com", self.cli("forge", "edit", "az", "--host", "azure.example", code=1).stderr)
+        self.cli("validate")
+
     def test_open_preserves_literal_dash_in_plain_git_namespace(self):
         config = self.root / "forgemap.config.json"
         config.write_text(json.dumps({"forges": {"plain": {
@@ -985,6 +1382,417 @@ Get-Content -LiteralPath $PROFILE
         self.git(checkout, "remote", "set-url", "origin", "https://unknown.example/team/demo.git")
         self.assertIn("No forge configured", self.cli("open", "--print", cwd=linked, code=1).stderr)
 
+    def test_open_editor_prefers_visual_and_splits_arguments(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        repo = self.repo("comGithub/team/project", "git@github.com:team/project.git")
+        linked = self.root / "outside" / "worktree"
+        self.git(repo, "worktree", "add", "-qb", "feature", str(linked))
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
+        self.env["WSL_DISTRO_NAME"] = "Example"
+        self.tool("my editor", 'sleep 0.2; printf "%s\\n" "$@" > "$HOME/edited"; echo from-editor')
+        self.tool("other", 'echo "other $1" > "$HOME/edited"')
+        edited = self.home / "edited"
+
+        self.env["VISUAL"] = r"""'my editor' --title "a \"b\"" c\ d '$HOME;' """
+        self.env["EDITOR"] = "other"
+        for args, cwd, target in [(("team/project",), None, repo), (("proj",), None, repo), ((), linked, linked)]:
+            with self.subTest(args=args):
+                edited.unlink(missing_ok=True)
+                self.assertEqual(self.cli("open", "--editor", *args, cwd=cwd).stdout, "from-editor\n")
+                self.assertEqual(edited.read_text().splitlines(),
+                                 ["--title", 'a "b"', "c d", "$HOME;", str(target)])
+        report = self.cli("open", "--editor", "team/project", "--format=json")
+        self.assertEqual(json.loads(report.stdout), {"opened": str(repo)})
+        self.assertIn("from-editor", report.stderr)
+
+        for visual in ("", "  "):
+            self.env["VISUAL"] = visual
+            self.cli("open", "--editor", "team/project")
+            self.assertEqual(edited.read_text(), f"other {repo}\n")
+
+    def test_open_editor_failures(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        self.repo("comGithub/team/project")
+        self.tool("broken", "exit 7")
+        self.tool("works", 'touch "$HOME/edited"')
+        def fails(message, code=1, args=("team/project",)):
+            out = self.cli("open", "--editor", *args, code=code)
+            self.assertEqual(out.stdout, "")
+            self.assertIn(message, out.stderr)
+
+        fails("No editor is set")
+        self.env["VISUAL"] = self.env["EDITOR"] = ""
+        fails("No editor is set")
+        self.env["EDITOR"] = "works"
+        for value, message in [("broken", "exit status: 7"), ("missing-editor -w", "Cannot start the editor missing-editor"),
+                               ("works 'open", "Cannot read $VISUAL"), ("# works", "$VISUAL names no program"),
+                               (os.fsdecode(b"works-\xff"), "$VISUAL is not valid UTF-8")]:
+            with self.subTest(value=value):
+                self.env["VISUAL"] = value
+                fails(message)
+        self.env["VISUAL"] = "works"
+        fails("No matching", args=("team/absent",))
+        for other in ("--web", "--print"):
+            fails("cannot be used with", code=2, args=(other, "team/project"))
+        self.assertFalse((self.home / "edited").exists())
+
+    def test_open_editor_owns_terminal_signals(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        self.repo("comGithub/team/project")
+        self.tool("editor", 'sleep 0.5; kill -INT $PPID; kill -QUIT $PPID; sleep 0.2; touch "$HOME/edited"')
+        self.env["EDITOR"] = "editor"
+        self.cli("open", "--editor", "team/project")
+        self.assertTrue((self.home / "edited").exists())
+
+    def several_roots(self, **extra):
+        (self.root / "disk").mkdir()
+        (self.root / "main").mkdir()
+        config = {"root": "main", "defaultForge": "hub", "forges": {
+            "hub": {"type": "git", "host": "git.example", "dir": "src"},
+            "work": {"type": "git", "host": "git.example", "dir": "src", "root": "disk"},
+            **extra,
+        }}
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        return config
+
+    def test_each_forge_uses_its_own_root(self):
+        self.several_roots()
+        origin = "git@git.example:team/tool.git"
+        ours = self.repo("main/src/team/tool", origin)
+        theirs = self.repo("disk/src/team/tool", origin)
+        only = self.repo("disk/src/team/only", "git@git.example:team/only.git")
+        # A forge is never looked up in the root of another one.
+        self.repo("main/other/team/stray")
+        self.assertEqual(
+            self.cli("list", "--format", "slug").stdout.splitlines(),
+            ["hub:team/tool", "team/only", "work:team/tool"],
+        )
+        rows = json.loads(self.cli("status", "--format", "json").stdout)
+        self.assertEqual({r["localPath"] for r in rows}, {str(ours), str(theirs), str(only)})
+        self.assertIn("Would fetch work:team/tool", self.cli("sync", "--dry-run").stdout)
+        for query, path in [("work:team/tool", theirs), ("team/tool", ours), ("only", only)]:
+            self.assertEqual(self.cli("path", "--cloned", query).stdout.strip(), str(path))
+        self.assertEqual(
+            self.cli("path", "work:team/new").stdout.strip(), str(self.root / "disk/src/team/new")
+        )
+        for args in [("path", "--cloned"), ("path",), ("clone",)]:
+            self.assertIn("Multiple forges match", self.cli(*args, origin, code=1).stderr)
+        report = json.loads(self.cli("validate", "--json").stdout)
+        self.assertEqual(
+            [c["message"] for c in report["checks"] if c["name"] == "root directory"],
+            [str(self.root / "main"), str(self.root / "disk")],
+        )
+        self.assertNotIn("origin layout", {c["name"] for c in report["checks"]})
+        self.assertIn(f"{self.root / 'disk'} (work)", self.cli("info").stdout)
+        missed = self.cli("path", "--cloned", "absent", code=1).stderr
+        self.assertIn(f"No matching repos in {self.root / 'main'}, {self.root / 'disk'} (", missed)
+        missed = self.cli("path", "--cloned", "work:team/absent", code=1).stderr
+        self.assertIn(f"No matching repos in {self.root / 'disk'} (", missed)
+
+        self.tool("git", 'for last; do :; done; echo "$last" > "$HOME/target"; exit 1')
+        self.cli("clone", "work:team/new", code=1)
+        self.assertEqual(
+            (self.home / "target").read_text().strip(), str(self.root / "disk/src/team/new")
+        )
+
+    def test_a_missing_root_is_reported_while_the_others_are_read(self):
+        self.several_roots()
+        kept = self.repo("main/src/team/tool", "git@git.example:team/tool.git")
+        self.repo("disk/src/team/away", "git@git.example:team/away.git")
+        self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 2)
+        (self.root / "disk").rename(self.root / "unmounted")
+        problem = f"Cannot read forge work in root {self.root / 'disk'}"
+        for broken in ("missing", "a file"):
+            with self.subTest(root=broken):
+                for args in [("list", "--format", "json"), ("status", "--format", "json"),
+                             ("status", "--worktrees", "--format", "json")]:
+                    out = self.cli(*args, code=1)
+                    self.assertEqual([r["repo"] for r in json.loads(out.stdout)], ["tool"], args)
+                    self.assertEqual(out.stderr.count(problem), 1, args)
+                out = self.cli("sync", "--dry-run", code=1)
+                self.assertIn("Would fetch team/tool", out.stdout)
+                self.assertIn(problem, out.stderr)
+                out = self.cli("exec", "--", "pwd", code=1)
+                self.assertIn(str(kept), out.stdout)
+                self.assertIn(problem, out.stderr)
+                fuzzy = self.cli("path", "--cloned", "too", code=1)
+                self.assertEqual(fuzzy.stdout.strip(), str(kept))
+                self.assertIn(problem, fuzzy.stderr)
+                self.assertIn(problem, self.cli("path", "--cloned", "work:team/away", code=1).stderr)
+                stats = self.cli("stats", "--format", "json", code=1)
+                self.assertFalse(json.loads(stats.stdout)["complete"])
+                self.assertIn(str(self.root / "disk"), stats.stderr)
+                for command in (("status",), ("status", "--no-cache"), ("stats",)):
+                    self.assertEqual(self.cli(*command, "--forge", "hub").stderr, "")
+                # An exact lookup does not depend on the other forge.
+                for query in ("team/tool", "hub:team/tool", str(kept)):
+                    self.assertEqual(self.cli("path", "--cloned", query).stderr, "")
+                self.assertIn(problem, self.cli("validate", "--json", code=1).stdout)
+                self.assertIn(problem, self.cli("clone", "work:team/new", code=1).stderr)
+                self.assertFalse((self.root / "disk").is_dir())
+            (self.root / "disk").write_text("")
+        (self.root / "disk").unlink()
+        (self.root / "unmounted").rename(self.root / "disk")
+        self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 2)
+
+    def test_backup_with_a_missing_root_keeps_the_previous_file(self):
+        self.several_roots()
+        self.repo("main/src/team/tool", "git@git.example:team/tool.git")
+        self.repo("disk/src/team/away", "git@git.example:team/away.git")
+        backup = self.root / "repos.json"
+        self.cli("backup", backup)
+        original = backup.read_bytes()
+        self.assertEqual(
+            [r["name"] for r in json.loads(original)["repositories"]], ["away", "tool"]
+        )
+        (self.root / "disk").rename(self.root / "unmounted")
+        error = self.cli("backup", backup, code=1).stderr
+        self.assertIn(f"Cannot read forge work in root {self.root / 'disk'}", error)
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_cd_enters_a_match_while_another_root_is_missing(self):
+        self.several_roots()
+        kept = self.repo("main/src/team/tool")
+        (self.root / "disk").rmdir()
+        binary = Path(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        (self.tools / "forgemap").symlink_to(binary)
+        out = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c",
+             'eval "$(command forgemap shell-init bash)"; forgemap cd too; echo $?; pwd; '
+             'forgemap cd absent; echo $?; pwd'],
+            env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(out.stdout.splitlines(), ["1", str(kept)] * 2, out.stderr)
+
+    def test_overlapping_forge_directories_are_a_config_error(self):
+        (self.root / "link").symlink_to("main")
+        for extra in [{"root": "disk", "dir": "src"}, {"root": "disk", "dir": "src/nested"},
+                      {"root": ".", "dir": "disk"}, {"root": "link", "dir": "src"},
+                      {"root": "gone/../main", "dir": "src"}]:
+            with self.subTest(extra=extra):
+                self.several_roots(third={"type": "git", "host": "other.example", **extra})
+                error = self.cli("list", code=1).stderr
+                self.assertIn("overlap", error)
+                self.assertIn("third", error)
+                shutil.rmtree(self.root / "main")
+                shutil.rmtree(self.root / "disk")
+        self.several_roots()
+        config = self.root / "forgemap.config.json"
+        original = config.read_bytes()
+        self.assertIn("overlap", self.cli(
+            "forge", "add", "third", "--type", "github", "--dir", "src/more", code=1).stderr)
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_configs_with_an_old_overlap_load_and_can_be_repaired(self):
+        config = self.root / "forgemap.config.yaml"
+        # As written by `config init` and `import .` in v0.17.0.
+        old = """root: .
+defaultForge: github
+forges:
+  github:
+    type: github
+    host: github.com
+    dir: comGithub
+  comGithub:
+    type: github
+    host: github.com
+    dir: comGithub
+"""
+        repo = self.repo("comGithub/team/tool", "git@github.com:team/tool.git")
+        self.repo("lab/team/tool", "git@lab.example:team/tool.git")
+        self.tool("gh", "exit 0")
+        config.write_text(old)
+        self.assertEqual(self.cli("list").stdout.splitlines()[:2], [str(repo)] * 2)
+        self.assertEqual(self.cli("path", "--cloned", "team/tool").stdout.strip(), str(repo))
+        report = json.loads(self.cli("validate", "--json").stdout)
+        [hint] = [c for c in report["checks"] if c["name"] == "forge directories"]
+        self.assertEqual(hint["severity"], "warn")
+        self.assertIn("forges github and comGithub overlap", hint["message"])
+        for args in [("add", "more", "--type", "github", "--dir", "comGithub/team"),
+                     ("edit", "comGithub", "--dir", "comGithub/team")]:
+            self.assertIn("overlap", self.cli("forge", *args, code=1).stderr)
+            self.assertEqual(config.read_text(), old)
+        self.cli("forge", "edit", "github", "--host", "hub.example")
+        self.cli("import", ".", "--no-remote-check")
+        state = json.loads(self.cli("config", "show").stdout)["config"]
+        self.assertEqual(list(state["forges"]), ["github", "comGithub", "lab"])
+
+        # With a root on a forge the config does not load, but it can be repaired.
+        for text in (old, old + "    root: .\n"):
+            for repair in [("remove", "comGithub"), ("edit", "comGithub", "--dir", "other")]:
+                with self.subTest(repair=repair, text=text):
+                    config.write_text(text)
+                    self.cli("list", code=int(text != old))
+                    self.cli("forge", *repair)
+                    self.assertEqual(self.cli("list").stdout.splitlines(), [str(repo)])
+
+    def test_forge_remove_works_in_every_overlapping_config(self):
+        hub = {"type": "github", "host": "github.com", "dir": "comGithub"}
+        lab = {"type": "gitlab", "host": "lab.example", "dir": "lab"}
+        layouts = [{"lab": lab, "github": hub, "comGithub": hub},
+                   {"first": hub, "second": hub, "third": hub}]
+        for forges in layouts:
+            for root in ({}, {"root": "."}):
+                for ext in ("json", "yaml"):
+                    config = self.root / f"forgemap.config.{ext}"
+                    for key in forges:
+                        with self.subTest(forges=list(forges), root=root, key=key, ext=ext):
+                            entries = {k: {**f, **root} for k, f in forges.items()}
+                            text = json.dumps({"defaultForge": "x", "forges": entries})
+                            if ext == "yaml":
+                                text = "defaultForge: x\nforges:\n" + "".join(
+                                    f"  {k}:\n" + "".join(f"    {n}: {v}\n" for n, v in f.items())
+                                    for k, f in entries.items())
+                            config.write_text(text)
+                            self.cli("forge", "edit", list(forges)[1], "--host", "new.example")
+                            self.cli("forge", "remove", key)
+                            left = re.findall(r'^ +"?(\w+)"?: *\{?$', config.read_text(), re.M)
+                            self.assertEqual([k for k in left if k != "forges"],
+                                             [k for k in forges if k != key])
+                    config.unlink()
+
+    def test_forge_commands_never_create_the_config_of_the_environment(self):
+        absent = self.root / "absent.yaml"
+        self.env["FORGEMAP_CONFIG"] = str(absent)
+        add = ("add", "hub", "--type", "github", "--dir", "hub")
+        for args in (add, ("edit", "hub", "--dir", "x"), ("remove", "hub")):
+            self.assertIn(f"{absent}: No such file", self.cli("forge", *args, code=1).stderr)
+            self.assertFalse(absent.exists())
+        # Only an explicit --config names a file to create.
+        named = self.root / "named.yaml"
+        self.cli("forge", *add, "--config", named)
+        self.assertTrue(named.exists())
+
+    def test_import_skips_a_directory_around_an_existing_forge(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"defaultForge": "deep", "forges": {
+            "deep": {"type": "git", "host": "git.example", "dir": "src/deep"}}}))
+        self.repo("src/deep/team/tool", "git@git.example:team/tool.git")
+        out = self.cli("import", ".", "--no-remote-check")
+        self.assertIn("overlaps forge deep", out.stderr)
+        self.assertEqual(list(json.loads(config.read_text())["forges"]), ["deep"])
+
+    def test_changes_need_a_qualified_slug_while_a_root_is_missing(self):
+        config = self.several_roots()
+        config["profiles"] = {"office": {"user.name": "Office"}}
+        config["defaultForge"] = "work"
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        repo = self.repo("main/src/wrong/tool", "git@git.example:team/tool.git")
+        self.cli("profile", "apply", "--yes")
+        (self.root / "disk").rmdir()
+        before = (repo / ".git/config").read_bytes()
+        for query in ("tool", "wrong/tool"):
+            for args in [("move", query, "--no-remote-check"), ("profile", "set", "office", query),
+                         ("profile", "unset", query), ("freeze", query),
+                         ("tag", "add", "office", query)]:
+                error = self.cli(*args, code=1).stderr
+                self.assertIn(f"Cannot read forge work in root {self.root / 'disk'}", error)
+                self.assertIn("qualified slug", error)
+                self.assertEqual((repo / ".git/config").read_bytes(), before)
+            self.assertEqual(
+                self.cli("path", "--cloned", query, code=1).stdout.strip(), str(repo))
+        self.cli("profile", "set", "office", "hub:wrong/tool")
+        self.assertNotEqual((repo / ".git/config").read_bytes(), before)
+        self.cli("move", "hub:wrong/tool", "--no-remote-check")
+        self.assertTrue((self.root / "main/src/team/tool/.git").is_dir())
+
+    def test_restore_leaves_out_what_a_missing_root_may_hold(self):
+        github = {"type": "github", "host": "github.com", "dir": "src"}
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "hub", "forges": {
+                "hub": github, "work": {**github, "root": "disk"},
+                "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"}}}))
+        self.clone_doubles()
+        self.repo("src/team/here", "git@github.com:team/here.git")
+        self.backup_file(("github.com", "team", "here"), ("github.com", "team", "away"),
+                         ("lab.example", "team", "new"))
+        out = self.cli("restore", "repos.json", "--yes", code=1)
+        self.assertIn("team/away: Several forges match this host", out.stderr)
+        self.assertIn(str(self.root / "disk"), out.stderr)
+        self.assertIn("1 of 3 repositories were not restored", out.stderr)
+        self.assertEqual(self.cloned(), ["team/new"])
+        self.assertFalse((self.root / "src/team/away").exists())
+        (self.root / "disk").mkdir()
+        self.cli("restore", "repos.json", "--yes")
+        self.assertEqual(self.cloned(), ["team/away", "team/new"])
+
+    def test_backup_counts_a_dangling_forge_directory_as_unreadable(self):
+        forges = {key: {"type": "git", "host": f"{key}.example", "dir": key}
+                  for key in ("hub", "lab")}
+        (self.root / "forgemap.config.json").write_text(
+            json.dumps({"defaultForge": "hub", "forges": forges}))
+        self.repo("hub/team/tool", "git@hub.example:team/tool.git")
+        self.repo("disk/team/away", "git@lab.example:team/away.git")
+        (self.root / "lab").symlink_to("disk")
+        backup = self.root / "repos.json"
+        self.cli("backup", backup)
+        original = backup.read_bytes()
+        self.assertEqual(len(json.loads(original)["repositories"]), 2)
+        (self.root / "disk").rename(self.root / "unmounted")
+        self.assertIn(f"Cannot read {self.root / 'lab'}", self.cli("backup", backup, code=1).stderr)
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_scan_cache_distinguishes_relative_forge_roots(self):
+        for name in ("one", "two"):
+            self.repo(f"{name}/disk/src/team/{name}")
+            (self.root / name / "forgemap.config.json").write_text(json.dumps({
+                "root": str(self.root), "defaultForge": "work", "forges": {
+                    "work": {"type": "git", "host": "git.example", "dir": "src", "root": "disk"}}}))
+            rows = json.loads(self.cli("status", "--format", "json", cwd=self.root / name).stdout)
+            self.assertEqual([r["repo"] for r in rows], [name])
+
+    def test_moves_respect_the_root_of_the_destination_forge(self):
+        self.several_roots(lab={"type": "git", "host": "lab.example", "dir": "lab", "root": "disk"})
+        repo = self.repo("main/src/team/tool", "git@lab.example:team/tool.git")
+        (self.root / "disk").rmdir()
+        error = self.cli("move", "hub:team/tool", "--no-remote-check", code=1).stderr
+        self.assertIn(f"Cannot read forge lab in root {self.root / 'disk'}", error)
+        self.assertTrue(repo.is_dir())
+        self.assertFalse((self.root / "disk").exists())
+        (self.root / "disk").mkdir()
+        self.cli("move", "hub:team/tool", "--no-remote-check")
+        self.assertTrue((self.root / "disk/lab/team/tool/.git").is_dir())
+        self.assertEqual(list((self.root / "main/src").iterdir()), [])
+
+    def test_profiles_and_cleanup_follow_the_forge_root(self):
+        config = self.several_roots()
+        config["profiles"] = {"office": {"user.name": "Office"}}
+        config["forges"]["work"]["profile"] = "office"
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        repo = self.repo("disk/src/team/tool")
+        self.cli("profile", "apply", "--yes")
+        self.assertEqual(self.git(repo, "config", "user.name"), "Office")
+        self.assertIn("office", self.cli("profile", "show", "work:team/tool").stdout)
+        empty = self.root / "disk/src/gone"
+        empty.mkdir()
+        self.cli("cleanup", "--yes")
+        self.assertFalse(empty.exists())
+        self.assertTrue(repo.is_dir())
+
+    def test_import_keeps_a_forge_that_already_owns_the_directory(self):
+        self.cli("config", "init")
+        self.repo("comGithub/team/tool", "git@github.com:team/tool.git")
+        self.repo("lab/team/tool", "git@lab.example:team/tool.git")
+        self.cli("import", self.root, "--no-remote-check")
+        state = json.loads(self.cli("config", "show").stdout)["config"]
+        self.assertEqual(list(state["forges"]), ["github", "lab"])
+
+    def test_import_drops_the_root_of_a_known_forge(self):
+        alias = {"type": "git", "host": "git.example", "dir": "src"}
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "first": {**alias, "root": "main", "aliases": ["git-first"]},
+            "second": {**alias, "root": "disk", "aliases": ["git-second"]},
+        }}))
+        repo = self.repo("disk/src/team/tool", "git@git-second:team/tool.git")
+        self.cli("import", self.root / "disk", "--no-remote-check")
+        state = json.loads(self.cli("config", "show", cwd=repo).stdout)["config"]
+        self.assertEqual(state["forges"], {"second": {**alias, "aliases": ["git-second"]}})
+        self.assertEqual(self.cli("list", cwd=repo).stdout.strip(), str(repo))
+
     def test_navigation_and_cache_invalidation(self):
         path = self.repo("comGithub/team/tool")
         self.assertEqual(self.cli("pick", "tool").stdout.strip(), str(path))
@@ -1013,6 +1821,66 @@ Get-Content -LiteralPath $PROFILE
         self.env["FORGEMAP_CACHE_TTL_MS"] = "0"
         self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 3)
         self.assertIn("Multiple matching", self.cli("pick", code=1).stderr)
+
+    def test_exact_name_wins_single_repository_lookups(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "github",
+            "profiles": {"p": {"user.name": "Profile"}},
+            "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": "hub"},
+                "plain": {"type": "git", "host": "git.test", "dir": "plain"},
+            },
+        }))
+        exact = self.repo("hub/team/skills", "https://github.com/team/skills")
+        scattered = self.repo("hub/some-kinds/illustrations")
+        self.tool("xdg-open", 'echo "$1" > "$HOME/opened"')
+        self.tool("open", 'echo "$1" > "$HOME/opened"')
+
+        def path(*args):
+            return json.loads(self.cli(*args, "--format=json").stdout)["path"]
+
+        for query in ("skills", "SKILLS"):
+            for command in (["cd"], ["path"], ["path", "--cloned"], ["pick"],
+                            ["pick", "--worktrees"], ["profile", "show"]):
+                with self.subTest(command=command, query=query):
+                    self.assertEqual(path(*command, query), str(exact))
+        self.cli("open", "skills")
+        self.assertEqual((self.home / "opened").read_text().strip(), str(exact))
+        self.assertEqual(
+            self.cli("open", "--print", "skills").stdout.strip(), "https://github.com/team/skills"
+        )
+        self.assertEqual(len(self.cli("list", "skills", "--format=slug").stdout.splitlines()), 2)
+
+        # A command that changes something keeps the fuzzy candidates.
+        before = (exact / ".git/config").read_text()
+        for command in (["move", "skills", "--no-remote-check"], ["profile", "set", "p", "skills"],
+                        ["profile", "unset", "skills"]):
+            with self.subTest(command=command):
+                self.assertIn("some-kinds/illustrations", self.cli(*command, code=1).stderr)
+        self.cli("delete", "skills", "--yes", code=1)
+        self.assertEqual((exact / ".git/config").read_text(), before)
+
+        # Without an exact name the fuzzy search decides.
+        self.assertEqual(path("path", "illustr"), str(scattered))
+        self.assertIn("some-kinds/illustrations", self.cli("path", "skill", code=1).stderr)
+
+        # A plain Git forge respects case.
+        plain = self.repo("plain/team/Skills")
+        self.assertEqual(path("path", "skills"), str(exact))
+        for command in ("path", "pick"):
+            several = self.cli(command, "Skills", code=1)
+            self.assertEqual(several.stdout, "")
+            self.assertIn("github:team/skills", several.stderr)
+            self.assertIn("plain:team/Skills", several.stderr)
+            self.assertNotIn("illustrations", several.stderr)
+        self.assertEqual(path("path", "--cloned", "plain:team/Skills"), str(plain))
+
+    def test_ambiguous_lookup_shortens_a_long_candidate_list(self):
+        for i in range(12):
+            (self.root / f"comGithub/team/tool-{i:02}/.git").mkdir(parents=True)
+        error = self.cli("path", "tool", code=1).stderr
+        self.assertEqual(error.count("github:team/tool-"), 10)
+        self.assertIn("and 2 more", error)
 
     def test_cleanup_rechecks_remote_and_removes_only_eligible_checkouts(self):
         clean = self.repo("comGithub/team/clean", "https://github.com/team/clean")
@@ -1320,8 +2188,9 @@ Get-Content -LiteralPath $PROFILE
             err = self.cli("move", str(outside), "--no-remote-check", code=1).stderr
             self.assertIn(str(outside), err)
             self.assertIn(str(target), err)
+            self.assertIn("between file systems", err)
             self.assertTrue((outside / ".git").is_dir())
-            self.assertFalse(target.exists())
+            self.assertFalse((self.root / "comGithub").exists())
 
     def test_follow_forge_rename_from_inside_repo(self):
         self.cli("config", "init")
@@ -1534,6 +2403,209 @@ esac
         self.assertNotIn("DELETE", calls)
         self.assertFalse((self.root / "lab/team/demo").exists())
 
+    def fork_github(self):
+        """A GitHub double. $HOME/fork.json is the fork on the forge, once it exists."""
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", """
+echo "$*" >> "$HOME/calls"
+missing() { echo "gh: $1" >&2; exit 1; }
+case "$*" in
+    *"--method POST"*) cp "$HOME/new.json" "$HOME/fork.json"; cat "$HOME/fork.json";;
+    "api user "*) echo '{"login":"Me"}';;
+    "api repos/"[Tt]"eam/tool "*) echo '{"id":1,"full_name":"Team/tool"}';;
+    "api repos/Me/own "*) echo '{"id":5,"full_name":"Me/own"}';;
+    *"/commits?per_page=1"*)
+        [ -e "$HOME/ready" ] || { touch "$HOME/ready"; missing "Git Repository is empty. (HTTP 409)"; }
+        echo '[]';;
+    "api graphql "*) cat "$HOME/forks.json";;
+    "api repos/Me/renamed "*) cat "$HOME/renamed.json";;
+    "api repos/Me/"*|"api repos/Other/tool "*) cat "$HOME/fork.json" 2>/dev/null || missing "Not Found (HTTP 404)";;
+    "repo clone "*)
+        [ ! -e "$HOME/offline" ] || exit 1
+        slug=${3#https://github.com/}
+        git init -q "$4" && git -C "$4" remote add origin "git@github.com:${slug%.git}.git" &&
+        git -C "$4" remote add upstream https://github.com/Team/tool.git;;
+    *) exit 99;;
+esac
+""")
+        self.fork_json("new.json")
+        self.fork_list()
+
+    def fork_list(self, *names):
+        (self.home / "forks.json").write_text(json.dumps({"data": {"repository": {"forks": {
+            "nodes": [{"nameWithOwner": name} for name in names],
+        }}}}))
+
+    def fork_json(self, file, parent=1, name="Me/tool"):
+        (self.home / file).write_text(json.dumps(
+            {"id": 2, "full_name": name, "parent": {"id": parent}}
+        ))
+
+    def test_fork_github_clones_the_fork_and_reuses_it(self):
+        self.fork_github()
+        original = self.repo("comGithub/Team/tool", "https://github.com/Team/tool.git")
+        before = (original / ".git/config").read_bytes()
+        target = self.root / "comGithub/Me/tool"
+        self.assertEqual(self.cli("fork", "team/tool").stdout, f"{target}\n")
+        self.assertEqual(self.git(target, "remote", "get-url", "origin"), "git@github.com:Me/tool.git")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "git@github.com:Team/tool.git")
+        calls = (self.home / "calls").read_text()
+        self.assertEqual(calls.count("/commits?"), 2)
+        self.assertEqual(calls.count("api repos/Team/tool/forks --hostname github.com --method POST"), 1)
+
+        out = self.cli("fork", "https://github.com/team/tool", "--format", "json")
+        self.assertEqual(json.loads(out.stdout), {"path": str(target)})
+        self.git(target, "remote", "remove", "upstream")
+        self.cli("fork", "team/tool")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "git@github.com:Team/tool.git")
+        calls = (self.home / "calls").read_text()
+        self.assertEqual(calls.count("POST"), 1)
+        self.assertEqual(calls.count("repo clone"), 1)
+        self.assertEqual((original / ".git/config").read_bytes(), before)
+
+    def test_fork_refuses_other_repositories_and_remotes(self):
+        self.fork_github()
+        calls = self.home / "calls"
+        fork = self.home / "fork.json"
+        target = self.root / "comGithub/Me/tool"
+
+        self.assertIn("forgemap clone github:Me/own", self.cli("fork", "Me/own", code=1).stderr)
+        self.fork_json("fork.json", parent=9)
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        fork.unlink()
+
+        self.repo("comGithub/Me/tool", "https://github.com/Team/tool.git")
+        self.assertIn("does not match", self.cli("fork", "team/tool", code=1).stderr)
+        self.git(target, "remote", "set-url", "origin", "https://github.com/me/tool.git")
+        self.git(target, "remote", "add", "upstream", "https://github.com/else/tool.git")
+        config = (target / ".git/config").read_bytes()
+        self.assertIn("Remote upstream", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertEqual((target / ".git/config").read_bytes(), config)
+        self.assertNotIn("POST", calls.read_text())
+        shutil.rmtree(target)
+
+        self.fork_json("renamed.json", parent=9, name="Me/renamed")
+        # GitHub answers with the account's fork of another repository in the network.
+        self.fork_json("new.json", parent=9, name="Me/renamed")
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertNotIn("repo clone", calls.read_text())
+
+        for kind in ["git", "gitea", "codeberg"]:
+            (self.root / "forgemap.config.json").write_text(json.dumps({
+                "forges": {"other": {"type": kind, "dir": "repos", "host": "git.example"}},
+            }))
+            self.assertIn(kind, self.cli("fork", "other:org/demo", code=1).stderr)
+
+    def test_fork_github_finds_a_renamed_fork_if_the_name_is_taken(self):
+        self.fork_github()
+        self.fork_json("fork.json", parent=None)
+        self.fork_json("renamed.json", name="Me/renamed")
+        self.fork_list("Other/tool")
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        self.fork_list("Other/tool", "Me/renamed")
+        self.assertEqual(self.cli("fork", "team/tool").stdout,
+                         f"{self.root / 'comGithub/Me/renamed'}\n")
+        self.assertNotIn("POST", (self.home / "calls").read_text())
+
+    def test_fork_github_ignores_a_fork_transferred_to_another_owner(self):
+        self.fork_github()
+        self.fork_json("fork.json", name="Other/tool")
+        self.assertEqual(self.cli("fork", "team/tool").stdout,
+                         f"{self.root / 'comGithub/Me/tool'}\n")
+        self.assertEqual((self.home / "calls").read_text().count("POST"), 1)
+        self.assertFalse((self.root / "comGithub/Other").exists())
+
+        self.fork_json("fork.json", name="Other/tool")
+        self.fork_json("new.json", name="Other/tool")
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertFalse((self.root / "comGithub/Other").exists())
+
+    def test_fork_keeps_a_finished_fork_and_shows_how_to_retry(self):
+        self.fork_github()
+        offline = self.home / "offline"
+        offline.touch()
+        out = self.cli("fork", "team/tool", code=1)
+        self.assertIn("github:Me/tool stays on the forge", out.stderr)
+        self.assertIn("forgemap fork github:Team/tool", out.stderr)
+        self.assertEqual(out.stdout, "")
+        offline.unlink()
+        self.cli("fork", "github:Team/tool")
+        calls = (self.home / "calls").read_text()
+        self.assertEqual(calls.count("POST"), 1)
+        self.assertNotIn("DELETE", calls)
+
+    def test_fork_keeps_the_ssh_account_of_the_input(self):
+        self.fork_github()
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"github": {
+                "type": "github", "dir": "comGithub", "host": "github.com", "aliases": ["work"],
+            }},
+        }))
+        offline = self.home / "offline"
+        offline.touch()
+        out = self.cli("fork", "git@work:team/tool.git", code=1)
+        self.assertIn("forgemap fork git@work:Team/tool.git", out.stderr)
+        offline.unlink()
+        self.cli("fork", "git@work:team/tool.git")
+        target = self.root / "comGithub/Me/tool"
+        self.assertEqual(self.git(target, "remote", "get-url", "origin"), "git@work:Me/tool.git")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "git@work:Team/tool.git")
+
+    def test_fork_gitlab_waits_for_the_copy_and_finds_a_renamed_fork(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"lab": {"type": "gitlab", "dir": "lab", "host": "git.example"}},
+        }))
+        self.tool("glab", """
+test "$GITLAB_HOST" = git.example || exit 98
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    *"--method POST"*) echo '{"id":2,"path_with_namespace":"me/tool"}';;
+    "api user "*) echo '{"username":"me"}';;
+    "api projects/team%2Fsub%2Ftool "*) echo '{"id":1,"path_with_namespace":"team/sub/tool"}';;
+    "api projects/1/forks?owned=true"*"--paginate"*) cat "$HOME/forks";;
+    "api projects/me%2F"*) cat "$HOME/status"; echo '{"import_status":"finished"}' > "$HOME/status";;
+    "repo clone "*)
+        git init -q "$4" && git -C "$4" remote add origin "https://git.example/$3.git" &&
+        git -C "$4" remote add upstream https://git.example/team/sub/tool.git;;
+    *) exit 99;;
+esac
+""")
+        forks = self.home / "forks"
+        status = self.home / "status"
+        calls = self.home / "calls"
+        forks.write_text('[{"id":3,"path_with_namespace":"group/tool"}]')
+        status.write_text('{"import_status":"failed"}')
+        out = self.cli("fork", "lab:team/sub/tool", code=1)
+        self.assertIn("status failed", out.stderr)
+        self.assertIn("forgemap fork lab:team/sub/tool", out.stderr)
+        self.assertFalse((self.root / "lab/me").exists())
+        calls.unlink()
+
+        status.write_text('{"import_status":"started"}')
+        target = self.root / "lab/me/tool"
+        self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout, f"{target}\n")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"),
+                         "https://git.example/team/sub/tool.git")
+        self.assertIn("api projects/team%2Fsub%2Ftool/fork --hostname git.example --method POST",
+                      calls.read_text())
+        self.assertEqual(calls.read_text().count("api projects/me%2Ftool "), 2)
+        calls.unlink()
+
+        # One array per page, as some glab versions print them.
+        forks.write_text('[{"id":3,"path_with_namespace":"group/tool"}]\n'
+                         '[{"id":4,"path_with_namespace":"me/renamed","marked_for_deletion_on":null}]')
+        self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout,
+                         f"{self.root / 'lab/me/renamed'}\n")
+        self.assertNotIn("POST", calls.read_text())
+
+        for field in ["marked_for_deletion_on", "marked_for_deletion_at"]:
+            calls.unlink()
+            forks.write_text(json.dumps([{
+                "id": 5, "path_with_namespace": "me/tool-deletion_scheduled-5", field: "2026-12-01",
+            }]))
+            self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout, f"{target}\n")
+            self.assertIn("POST", calls.read_text())
+
     def test_single_clone_prints_the_checkout_path(self):
         self.cli("config", "init")
         repo = self.repo("comGithub/team/present", "git@github.com:team/present.git")
@@ -1556,7 +2628,7 @@ esac
             self.tool(name, f"""slug=$3 dir=$4
 shift 4
 [ "$#" = 0 ] || {{ [ "$1" = -- ] && shift; }} || exit 64
-git clone "$@" -- '{served}' "$dir" || exit 1
+git clone "$@" -- 'file://{served}' "$dir" || exit 1
 git -C "$dir" remote set-url origin "https://{host}/$slug.git"
 """)
         self.tool("ssh", f"exec git-upload-pack '{served}'")
@@ -1640,6 +2712,295 @@ git -C "$dir" remote set-url origin "https://{host}/$slug.git"
         self.cli("clone", "hub:team/a", "--branch=", code=2)
         self.assertFalse((self.root / "called").exists())
         self.assertFalse(repos.exists())
+
+    def submodule_forges(self):
+        """Three forges serving app -> lib -> inner, and broken with a missing submodule."""
+        # The quote and the space check that the printed Git command can be pasted.
+        repos = self.root / "dev's repos"
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(repos), "forges": {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"},
+            "plain": {"type": "git", "host": "git.example", "dir": "plain"},
+        }}))
+        served = self.root / "served"
+        commits = {"locked": "1" * 40}
+        for name, child in (("inner", None), ("lib", "inner"), ("app", "lib"), ("broken", "locked")):
+            repo = self.repo(f"served/{name}")
+            if child:
+                (repo / ".gitmodules").write_text(
+                    f'[submodule "{child}"]\npath = {child}\nurl = git@git.example:team/{child}.git\n'
+                )
+                self.git(repo, "add", ".gitmodules")
+                self.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{commits[child]},{child}")
+                self.git(repo, "commit", "-qm", f"add {child}")
+            commits[name] = self.git(repo, "rev-parse", "HEAD")
+        # The branch of a submodule moves on after its parent recorded a commit.
+        for name in ("inner", "lib"):
+            self.git(served / name, "commit", "-qm", "later", "--allow-empty")
+        for name, host in (("gh", "github.com"), ("glab", "lab.example")):
+            self.tool(name, f"""git clone -- "{served}/${{3##*/}}" "$4" || exit 1
+git -C "$4" remote set-url origin "https://{host}/$3.git"
+""")
+        self.tool("ssh", f"""for last; do :; done
+name=${{last##*/}}
+exec git-upload-pack "{served}/${{name%%.git*}}" """)
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        return repos, commits
+
+    def test_clone_fetches_recorded_submodules_recursively_on_every_forge(self):
+        repos, commits = self.submodule_forges()
+
+        def check(path):
+            self.assertEqual(self.git(path / "lib", "rev-parse", "HEAD"), commits["lib"])
+            self.assertEqual(self.git(path / "lib/inner", "rev-parse", "HEAD"), commits["inner"])
+            self.assertEqual(self.git(path, "status", "--porcelain"), "")
+
+        slugs = [f"{forge}:team/app" for forge in ("hub", "lab", "plain")]
+        for slug in slugs:
+            with self.subTest(slug=slug):
+                path = repos / slug.replace(":", "/")
+                self.assertEqual(self.cli("clone", slug, "--submodules").stdout, f"{path}\n")
+                check(path)
+        shutil.rmtree(repos)
+        for args in ([], ["--sequential"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli("clone", *slugs, "--submodules", *args).stdout, "")
+                for slug in slugs:
+                    check(repos / slug.replace(":", "/"))
+                shutil.rmtree(repos)
+        self.cli("clone", "--list", "--submodules", code=2)
+
+        self.cli("clone", "plain:team/app", "--submodules", "--shallow")
+        path = repos / "plain/team/app"
+        check(path)
+        self.assertEqual(self.git(path, "rev-parse", "--is-shallow-repository"), "true")
+        self.assertEqual(self.git(path / "lib", "rev-parse", "--is-shallow-repository"), "false")
+
+    def test_clone_leaves_submodules_alone_without_the_flag_and_in_existing_clones(self):
+        repos, _ = self.submodule_forges()
+        path = repos / "hub/team/app"
+        self.assertNotIn("submodules", self.cli("clone", "hub:team/app").stderr)
+        out = self.cli("clone", "hub:team/app", "--submodules")
+        self.assertEqual(out.stdout, f"{path}\n")
+        self.assertIn("The submodules were not fetched", out.stderr)
+        self.assertEqual(list((path / "lib").iterdir()), [])
+        self.assertFalse((path / ".git/modules").exists())
+
+    def test_move_refuses_a_repository_with_checked_out_submodules(self):
+        repos, _ = self.submodule_forges()
+        path = repos / "hub/team/app"
+        self.cli("clone", "hub:team/app", "--submodules")
+        self.git(path, "remote", "set-url", "origin", "https://github.com/team/renamed.git")
+        out = self.cli("move", "hub:team/app", "--no-remote-check", code=1)
+        self.assertIn(f"{path} contains nested checkout {path}/lib", out.stderr)
+        self.assertTrue((path / "lib/inner/.git").is_file())
+        self.assertFalse((repos / "hub/team/renamed").exists())
+
+    def test_failed_submodule_keeps_the_checkout_and_names_the_git_command(self):
+        repos, commits = self.submodule_forges()
+        path = repos / "lab/team/broken"
+        retry = None
+        for slugs in (["lab:team/broken"], ["hub:team/app", "lab:team/broken", "plain:team/app"]):
+            with self.subTest(slugs=slugs):
+                out = self.cli("clone", *slugs, "--submodules", "--format=json", code=1)
+                rows = json.loads(out.stdout)
+                index = slugs.index("lab:team/broken")
+                self.assertEqual([i for i, row in enumerate(rows) if "error" in row], [index])
+                error = rows[index]["error"]
+                self.assertIn("submodules of lab:team/broken", error)
+                self.assertIn(f"The checkout stays at {path}.", error)
+                self.assertIn(error, out.stderr)
+                self.assertIn("1 clone(s) failed", out.stderr)
+                self.assertEqual(self.git(path, "rev-parse", "HEAD"), commits["broken"])
+                retry = error.split("To retry, run: ")[1]
+                shutil.rmtree(path)
+        for forge in ("hub", "plain"):
+            inner = repos / forge / "team/app/lib/inner"
+            self.assertEqual(self.git(inner, "rev-parse", "HEAD"), commits["inner"])
+
+        self.cli("clone", "lab:team/broken", "--submodules", code=1)
+        locked = self.repo("served/locked")
+        self.git(path, "update-index", "--cacheinfo",
+                 f"160000,{self.git(locked, 'rev-parse', 'HEAD')},locked")
+        subprocess.run(retry, shell=True, check=True, env=self.env, capture_output=True)
+        self.assertTrue((path / "locked/.git").is_file())
+
+    def sized_forges(self):
+        """The branch forges with two versions of a file. Every SSH connection is logged."""
+        repos = self.branch_forges()
+        served = self.root / "served"
+        self.git(served, "config", "uploadpack.allowFilter", "true")
+        self.git(served, "config", "receive.denyCurrentBranch", "ignore")
+        for version in ("old", "new"):
+            self.commit_file(served, "notes", f"{version}\n" * 50)
+        self.git(served, "branch", "-f", "feature/login")
+        self.tool("ssh", f"""for last; do :; done
+echo "$last" >> "$HOME/connections"
+exec "${{last%% *}}" '{served}'""")
+        # Origins use SSH, so a lazy fetch would be logged and succeed.
+        gh = (self.tools / "gh").read_text().replace("https://github.com/", "git@github.com:")
+        self.tool("gh", f"""if [ "$1" = api ]; then
+case "$*" in
+    *user/repos*) printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{{"full_name":"team/app","archived":false}}]' ;;
+    *) echo "${{2#repos/}}" ;;
+esac
+exit
+fi
+{gh}""")
+        return repos, served
+
+    def commit_file(self, repo, name, text):
+        (repo / name).write_text(text)
+        self.git(repo, "add", name)
+        self.git(repo, "commit", "-qm", f"write {name}")
+
+    def missing_objects(self, repo):
+        objects = self.git(repo, "rev-list", "--objects", "--all", "--missing=print")
+        return [line for line in objects.splitlines() if line.startswith("?")]
+
+    def assert_clone_size(self, repo, size):
+        self.assertEqual((repo / "notes").read_text(), "new\n" * 50)
+        self.assertEqual(self.git(repo, "rev-parse", "--is-shallow-repository"),
+                         "true" if size == "shallow" else "false")
+        self.assertEqual(self.git(repo, "rev-list", "--count", "--all"), "1" if size == "shallow" else "3")
+        self.assertEqual(len(self.missing_objects(repo)), 1 if size == "partial" else 0)
+
+    def test_clone_size_flags_apply_to_every_new_clone(self):
+        repos, _ = self.sized_forges()
+        slugs = [f"{forge}:team/app" for forge in ("hub", "lab", "plain")]
+        for size in ("shallow", "partial", "full"):
+            flags = [] if size == "full" else [f"--{size}"]
+            runs = [[slug] for slug in slugs] + [[slug, "--branch", "feature/login"] for slug in slugs]
+            runs += [slugs, [*slugs, "--sequential"], ["--forge", "hub", "--all", "--yes"]]
+            for args in runs:
+                with self.subTest(size=size, args=args):
+                    self.cli("clone", *args, *flags)
+                    for slug in [a for a in args if a in slugs] or slugs[:1]:
+                        path = repos / slug.replace(":", "/")
+                        self.assert_clone_size(path, size)
+                        branch = "feature/login" if "--branch" in args else "main"
+                        self.assertEqual(self.git(path, "branch", "--show-current"), branch)
+                    shutil.rmtree(repos)
+
+    def test_clone_size_flags_exclude_each_other_and_keep_existing_clones(self):
+        repos, _ = self.sized_forges()
+        self.cli("clone", "hub:team/app", "--shallow", "--partial", code=2)
+        for size in ("shallow", "partial"):
+            self.cli("clone", "--list", f"--{size}", code=2)
+        self.assertFalse(repos.exists())
+        self.cli("clone", "hub:team/app")
+        for size in ("shallow", "partial"):
+            out = self.cli("clone", "hub:team/app", f"--{size}")
+            self.assertEqual(out.stdout, f"{repos / 'hub/team/app'}\n")
+            self.assertIn(f"The existing clone was not made {size}", out.stderr)
+            self.assert_clone_size(repos / "hub/team/app", "full")
+
+    def test_partial_clone_stays_full_with_a_warning_when_the_server_ignores_the_filter(self):
+        repos, served = self.sized_forges()
+        self.git(served, "config", "uploadpack.allowFilter", "false")
+        for slugs in (["hub:team/app"], ["hub:team/app", "plain:team/app"]):
+            with self.subTest(slugs=slugs):
+                out = self.cli("clone", *slugs, "--partial")
+                self.assertEqual(out.stderr.count("filtering not recognized by server"), len(slugs))
+                for slug in slugs:
+                    self.assert_clone_size(repos / slug.replace(":", "/"), "full")
+                shutil.rmtree(repos)
+
+    def test_status_never_guesses_ahead_and_behind_counts(self):
+        repos, served = self.sized_forges()
+        path = repos / "hub/team/app"
+        connections = self.home / "connections"
+
+        def check(ahead, behind):
+            connections.unlink(missing_ok=True)
+            for args in ([], ["--worktrees"]):
+                rows = json.loads(self.cli("status", "--strict", "--no-cache", "--format=json", *args).stdout)
+                self.assertEqual([(r["status"]["ahead"], r["status"]["behind"]) for r in rows],
+                                 [(ahead, behind)])
+            pretty = self.cli("status", "--strict").stdout
+            self.assertEqual("↑? ↓?" in pretty, ahead is None, pretty)
+            self.cli("sync", "--dry-run", "--pull")
+            self.assertFalse(connections.exists())
+
+        self.cli("clone", "hub:team/app", "--shallow")
+        check(0, 0)
+        self.git(path, "commit", "-qm", "local", "--allow-empty")
+        check(1, 0)
+        self.commit_file(served, "notes", "newer")
+        self.cli("sync")
+        check(1, 1)
+        self.git(path, "reset", "-q", "--hard", "origin/main")
+        # The side branch starts below the fetched history, so Git would count old commits.
+        self.git(served, "checkout", "-qb", "side", "HEAD~2")
+        self.git(served, "commit", "-qm", "side", "--allow-empty")
+        self.git(served, "checkout", "-q", "main")
+        self.git(served, "merge", "-q", "--no-ff", "-m", "merge", "side")
+        self.cli("sync")
+        check(None, None)
+        self.cli("sync", "--pull")
+        check(0, 0)
+        # A rewritten branch shares only history that the clone does not have.
+        shutil.rmtree(path)
+        self.cli("clone", "hub:team/app", "--shallow")
+        self.git(served, "reset", "-q", "--hard", "HEAD~1")
+        self.git(served, "commit", "-qm", "rewritten", "--allow-empty")
+        self.cli("sync")
+        check(None, None)
+
+        shutil.rmtree(path)
+        self.cli("clone", "hub:team/app", "--partial")
+        self.git(path, "commit", "-qm", "local", "--allow-empty")
+        self.commit_file(served, "notes", "newest")
+        self.cli("sync")
+        check(1, 1)
+        self.git(path, "branch", "--unset-upstream")
+        check(None, None)
+        self.git(path, "checkout", "-q", "--detach")
+        check(None, None)
+
+    def test_partial_clone_is_inspected_without_fetching_file_contents(self):
+        repos, served = self.sized_forges()
+        path = repos / "hub/team/app"
+        self.cli("clone", "hub:team/app", "--partial")
+        self.git(served, "mv", "notes", "renamed")
+        self.commit_file(served, "renamed", "new\n" * 50 + "more\n")
+        self.cli("sync")
+        # HEAD now has a file without local contents, which rename detection would compare.
+        self.git(path, "reset", "-q", "--soft", "origin/main")
+        missing = self.missing_objects(path)
+        self.assertEqual(len(missing), 2)
+        (self.home / "connections").unlink()
+        row, = json.loads(self.cli("status", "--strict", "--format=json", code=1).stdout)
+        self.assertTrue(row["status"]["dirty"])
+        self.assertIn("Would skip", self.cli("sync", "--pull", "--dry-run").stdout)
+        out = self.cli("delete", "hub:team/app", "--yes", "--include-dirty", code=1)
+        self.assertIn("cannot inspect worktree", out.stderr)
+        self.assertIn("cannot inspect worktree", self.cli("cleanup", "--yes", "--include-dirty").stdout)
+        self.assertEqual(self.missing_objects(path), missing)
+        self.assertFalse((self.home / "connections").exists())
+
+        # A new worktree needs the contents.
+        shutil.rmtree(path)
+        self.cli("clone", "hub:team/app", "--partial")
+        self.cli("wt", "add", "old", "--base", "HEAD~2", cwd=path)
+        self.assertEqual((path / ".worktrees/old/notes").read_text(), "old\n" * 50)
+
+    def test_deletion_finds_unpushed_work_in_shallow_and_partial_clones(self):
+        repos, _ = self.sized_forges()
+        path = repos / "hub/team/app"
+        for size in ("shallow", "partial"):
+            for command in (["delete", "hub:team/app"], ["cleanup", "--no-cache"]):
+                with self.subTest(size=size, command=command):
+                    self.cli("clone", "hub:team/app", f"--{size}")
+                    self.git(path, "commit", "-qm", "local", "--allow-empty")
+                    (self.home / "connections").unlink(missing_ok=True)
+                    out = self.cli(*command, "--yes", code=1 if command[0] == "delete" else 0)
+                    self.assertIn("unpushed commits", out.stdout + out.stderr)
+                    self.assertTrue(path.is_dir())
+                    self.assertFalse((self.home / "connections").exists())
+                    self.git(path, "push", "-q", "origin", "main")
+                    self.cli(*command, "--yes")
+                    self.assertFalse(path.exists())
 
     def test_clone_enters_existing_gitlab_checkout_with_different_origin_casing(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
@@ -2610,6 +3971,833 @@ exit 255""")
                 self.assertNotIn("secret", out.stderr)
                 self.assertIn("2 clone(s) failed", out.stderr)
 
+    def backup_config(self, **extra):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": "hub", "aliases": ["hub-work"]},
+                "lab": {"type": "gitlab", "host": "lab.example:8443", "dir": "lab"},
+            },
+            **extra,
+        }))
+
+    def backup_file(self, *entries, **extra):
+        keys = ("host", "namespace", "name")
+        path = self.root / "repos.json"
+        path.write_text(json.dumps(
+            {"version": 1, "repositories": [dict(zip(keys, e)) for e in entries], **extra}
+        ))
+        return path
+
+    def clone_doubles(self):
+        # Both CLIs take `repo clone <slug> <path>`.
+        for name, host in (("gh", "github.com"), ("glab", "lab.example")):
+            self.tool(name, f"""echo "$3" >> "{self.root}/cloned"
+case "$3" in *broken*) echo unavailable >&2; exit 1;; esac
+git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
+
+    def cloned(self):
+        log = self.root / "cloned"
+        return sorted(log.read_text().splitlines()) if log.exists() else []
+
+    def test_backup_records_only_identities_and_restores_under_another_root(self):
+        self.backup_config()
+        api = self.repo("hub/team/api", "git@hub-work:team/api.git")
+        self.git(api, "worktree", "add", "-qb", "topic", str(self.root / "hub/team/api-topic"))
+        self.repo("hub/team/web", "https://user:s3cret@github.com/team/web.git")
+        self.repo("lab/group/sub/tool", "https://lab.example:8443/group/sub/tool.git")
+        # The origin counts, not a folder that drifted from it.
+        self.repo("hub/another/place", "git@github.com:another/real.git")
+        self.cli("backup", "repos.json")
+        text = (self.root / "repos.json").read_text()
+        self.assertEqual(json.loads(text), {"version": 1, "repositories": [
+            {"host": "github.com", "namespace": "another", "name": "real"},
+            {"host": "github.com", "namespace": "team", "name": "api"},
+            {"host": "github.com", "namespace": "team", "name": "web"},
+            {"host": "lab.example:8443", "namespace": "group/sub", "name": "tool"},
+        ]})
+        report = json.loads(self.cli("backup", "repos.json", "--format=json").stdout)
+        self.assertEqual(report, {"path": "repos.json", "repositories": 4})
+        self.assertEqual((self.root / "repos.json").read_text(), text)
+
+        other = self.root / "other"
+        other.mkdir()
+        (other / "forgemap.config.json").write_text(json.dumps({
+            "root": "code",
+            "defaultForge": "gh",
+            "forges": {
+                "gh": {"type": "github", "host": "github.com", "dir": "g"},
+                "gl": {"type": "gitlab", "host": "lab.example:8443", "dir": "l"},
+            },
+        }))
+        self.clone_doubles()
+        out = self.cli("restore", "../repos.json", "--yes", cwd=other)
+        self.assertEqual(out.stdout, "")
+        for path in ("g/another/real", "g/team/api", "g/team/web", "l/group/sub/tool"):
+            self.assertTrue((other / "code" / path / ".git").exists(), path)
+        # Nothing is missing any more, so there is nothing to confirm or clone.
+        self.cli("restore", "../repos.json", cwd=other)
+        self.assertEqual(len(self.cloned()), 4)
+
+    def test_backup_and_restore_azure_names_with_spaces(self):
+        config = {"defaultForge": "az", "forges": {
+            "az": {"type": "azure-devops", "host": "dev.azure.com", "dir": "az"},
+        }}
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        self.repo("az/org/My Project/App", "git@ssh.dev.azure.com:v3/org/My%20Project/App")
+        self.cli("backup", "repos.json")
+        backup = json.loads((self.root / "repos.json").read_text())
+        self.assertEqual(backup["repositories"], [
+            {"host": "dev.azure.com", "namespace": "org/My Project", "name": "App"},
+        ])
+        other = self.root / "other"
+        other.mkdir()
+        config["protocol"] = "https"
+        (other / "forgemap.config.json").write_text(json.dumps(config))
+        seed = self.repo("seed")
+        url = "https://dev.azure.com/org/My%20Project/_git/App"
+        git = shutil.which("git", path=self.env["PATH"])
+        self.tool("git", f"""if [ "$1" = clone ]; then
+  test "$2" = "{url}" || exit 9
+  {git} clone -q "{seed}" "$3" && exec {git} -C "$3" remote set-url origin "$2"
+fi
+exec {git} "$@" """)
+        self.cli("restore", "../repos.json", "--yes", cwd=other)
+        self.assertTrue((other / "az/org/My Project/App/.git").exists())
+        for namespace, name in (("org/My%20Project", "App"), ("org/..", "App"), ("org", "App")):
+            self.backup_file(("dev.azure.com", namespace, name))
+            self.cli("restore", "repos.json", "--yes", code=1)
+
+    def test_failed_backup_keeps_the_previous_file(self):
+        self.backup_config()
+        target = self.root / "repos.json"
+        target.write_text("previous")
+        self.assertIn("No matching repos", self.cli("backup", "repos.json", code=1).stderr)
+        self.repo("hub/team/api", "git@github.com:team/api.git")
+        local = self.repo("hub/team/local")
+        foreign = self.repo("hub/team/foreign", "https://user:s3cret@elsewhere.example/team/foreign")
+        out = self.cli("backup", "repos.json", code=1)
+        self.assertIn("github:team/local: ", out.stderr)
+        self.assertIn("github:team/foreign: No forge configured", out.stderr)
+        self.assertIn("2 of 3 repositories could not be recorded", out.stderr)
+        self.assertNotIn("s3cret", out.stderr)
+        self.assertEqual(target.read_text(), "previous")
+        shutil.rmtree(local)
+        shutil.rmtree(foreign)
+        # A forge folder that cannot be listed must not count as an empty one.
+        (self.root / "lab").write_text("")
+        self.assertIn("Cannot read", self.cli("backup", "repos.json", code=1).stderr)
+        self.assertEqual(target.read_text(), "previous")
+        (self.root / "lab").unlink()
+        self.cli("backup", str(self.root / "hub"), code=1)
+        self.cli("backup", "missing/repos.json", code=1)
+        target.chmod(0o640)
+        (self.root / "link.json").symlink_to(target)
+        self.cli("backup", "link.json")
+        self.assertTrue((self.root / "link.json").is_symlink())
+        self.assertEqual(json.loads(target.read_text())["version"], 1)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+    def test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories(self):
+        self.backup_config()
+        self.repo("hub/team/api", "git@github.com:team/api.git")
+        self.repo("lab/group/sub/tool", "git@lab.example:group/sub/tool.git")
+        self.cli("backup", "repos.json")
+        target = self.root / "repos.json"
+        original = target.read_bytes()
+        for folder in (self.root / "lab", self.root / "lab/group/sub"):
+            for mode in (0o444, 0o000, 0o111):
+                with self.subTest(folder=folder.name, mode=oct(mode)):
+                    self.deny(folder, mode)
+                    out = self.cli("backup", "repos.json", code=1)
+                    self.assertRegex(out.stderr, f"Cannot read {re.escape(str(folder))}/?: ")
+                    self.assertEqual(target.read_bytes(), original)
+                folder.chmod(0o755)
+        self.cli("backup", "repos.json")
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_restore_escapes_control_characters_from_the_file(self):
+        self.backup_config()
+        for extra in ({"\x1b]0;title\x07": 1}, {"repositories": "\x1b[2J"}):
+            self.backup_file(**extra)
+            out = self.cli("restore", "repos.json", "--yes", code=1)
+            self.assertIn("\\u{1b}", out.stderr)
+            self.assertNotRegex(out.stderr, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+    def test_restore_checks_the_whole_file_before_cloning(self):
+        self.backup_config()
+        self.clone_doubles()
+        good = ("github.com", "team", "api")
+        for bad in (
+            ("github.com", "..", "api"),
+            ("github.com", "team", "../../escape"),
+            ("github.com", "/etc", "api"),
+            ("github.com", "", "api"),
+            ("github.com", "team/sub", "api"),
+            ("github.com", "team", "api.git"),
+            ("github.com", "team", "api "),
+            ("github.com", "-u", "api"),
+            ("github.com", ".git", "api"),
+            ("lab.example:8443", "group/.GIT", "hooks"),
+            ("lab.example", "group", "tool"),
+            ("hub-work", "team", "api"),
+            ("user@github.com", "team", "api"),
+            ("elsewhere.example", "team", "api"),
+        ):
+            self.backup_file(good, bad)
+            out = self.cli("restore", "repos.json", "--yes", code=1)
+            self.assertIn("Repository 2: ", out.stderr, bad)
+            self.assertIn("Nothing was cloned", out.stderr)
+        for extra, message in (
+            ({"version": 2, "later": True}, "version 2 is not supported"),
+            ({"version": None}, "version is missing"),
+            ({"url": "https://github.com/team/api"}, "unknown field"),
+        ):
+            self.backup_file(good, **extra)
+            self.assertIn(message, self.cli("restore", "repos.json", "--yes", code=1).stderr)
+        (self.root / "repos.json").write_text("[")
+        self.cli("restore", "repos.json", "--yes", code=1)
+        self.backup_file(good)
+        self.assertIn("without --yes", self.cli("restore", "repos.json", code=1).stderr)
+        self.assertEqual(self.cloned(), [])
+        self.assertFalse((self.root / "hub").exists())
+
+    def test_restore_verifies_existing_clones_and_continues_after_failures(self):
+        self.backup_config()
+        self.clone_doubles()
+        kept = self.repo("hub/team/kept", "git@hub-work:Team/kept.git")
+        self.repo("hub/team/wrong", "git@github.com:team/different.git")
+        self.backup_file(
+            ("github.com", "team", "broken"),
+            ("github.com", "team", "kept"),
+            ("github.com", "team", "wrong"),
+            ("GitHub.com", "team", "new"),
+            ("github.com", "Team", "New"),
+            ("lab.example:8443", "group/sub", "tool"),
+        )
+        out = self.cli("restore", "repos.json", "--yes", "--format=json", code=1)
+        rows = json.loads(out.stdout)
+        self.assertEqual([row.get("slug") for row in rows], [
+            None, "github:team/kept", None, "github:team/new", "lab:group/sub/tool",
+        ])
+        self.assertEqual(rows[1]["path"], str(kept))
+        self.assertIn("github:team/wrong: Origin at", out.stderr)
+        self.assertIn("2 clone(s) failed", out.stderr)
+        self.assertEqual(self.cloned(), ["group/sub/tool", "team/broken", "team/new"])
+        # The origin is checked without structured output as well, and a repeat
+        # only tries what is still missing.
+        again = self.cli("restore", "repos.json", "--yes", "--sequential", code=1)
+        self.assertIn("github:team/wrong: Origin at", again.stderr)
+        self.assertEqual(self.cloned().count("team/new"), 1)
+        self.assertEqual(self.cloned().count("team/broken"), 2)
+
+    def test_restore_chooses_between_forges_on_one_host(self):
+        def config(default):
+            forges = {
+                key: {"type": "github", "host": "github.com", "dir": key}
+                for key in ("private", "work")
+            }
+            forges["lab"] = {"type": "gitlab", "host": "lab.example", "dir": "lab"}
+            (self.root / "forgemap.config.json").write_text(
+                json.dumps({"defaultForge": default, "forges": forges})
+            )
+
+        self.clone_doubles()
+        self.repo("private/team/here", "git@github.com:team/here.git")
+        self.backup_file(("github.com", "team", "here"), ("github.com", "team", "new"))
+        config("lab")
+        out = self.cli("restore", "repos.json", "--yes", code=1)
+        self.assertIn("Repository 2: Multiple forges match this host: private, work", out.stderr)
+        self.assertEqual(self.cloned(), [])
+        config("work")
+        self.cli("restore", "repos.json", "--yes")
+        self.assertEqual(self.cloned(), ["team/new"])
+        self.assertTrue((self.root / "work/team/new/.git").exists())
+
+    def test_restore_asks_once(self):
+        import pty
+
+        self.backup_config()
+        self.clone_doubles()
+        self.backup_file(("github.com", "team", "api"), ("github.com", "team", "web"))
+        for answer, expected in ((b"n", []), (b"y", ["team/api", "team/web"])):
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            os.write(master, answer)
+            out = subprocess.run(
+                [os.environ["FORGEMAP_FIXTURE_BINARY"], "restore", "repos.json"],
+                cwd=self.root,
+                env={**self.env, "TERM": "xterm"},
+                stdin=slave,
+                stderr=slave,
+                stdout=subprocess.PIPE,
+                timeout=30,
+            )
+            os.close(slave)
+            self.assertEqual((out.returncode, out.stdout), (0, b""))
+            self.assertIn(b"Clone 2 repositories?", os.read(master, 65536))
+            self.assertEqual(self.cloned(), expected)
+
+    def hooks(self, *hooks, **extra):
+        """Write hooks to the user-level config. `note` logs its folder and arguments."""
+        config = self.home / ".config/forgemap/forgemap.config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({"hooks": hooks, **extra}))
+        config.chmod(0o600)
+        config.parent.chmod(0o700)
+        self.tool("note", f"""echo "${{PWD##*/}} $*" >> "{self.root}/noted"
+echo "said $*"
+case "$*" in fail) exit 3 ;; esac""")
+        return config
+
+    def noted(self):
+        """The log of `note` since the last call."""
+        log = self.root / "noted"
+        lines = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return lines
+
+    def test_hooks_run_in_order_in_new_checkouts_only(self):
+        self.backup_config()
+        self.clone_doubles()
+        self.hooks(
+            {"host": "github.com", "run": ["note", "$HOME; *", "two words"]},
+            {"host": "github.com", "namespace": "team", "run": ["sh", "-c", "git rev-parse --show-toplevel; echo a >&2; echo b > /dev/stderr"]},
+            {"host": "lab.example:8443", "run": ["note", "lab"]},
+        )
+        self.env["GIT_INDEX_FILE"] = self.env["GIT_DIR"] = str(self.root / "elsewhere")
+        self.tool("gh", """unset GIT_DIR GIT_INDEX_FILE
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        path = self.root / "hub/team/api"
+        out = self.cli("clone", "team/api")
+        self.assertEqual(out.stdout, f"{path}\n")
+        self.assertIn(
+            "github:team/api: Running note $HOME; * two words\n"
+            "github:team/api: said $HOME; * two words\n"
+            "github:team/api: Running sh -c git rev-parse --show-toplevel; echo a >&2; echo b > /dev/stderr\n"
+            f"github:team/api: {path}\ngithub:team/api: a\ngithub:team/api: b\n",
+            out.stderr,
+        )
+        self.assertEqual(self.noted(), ["api $HOME; * two words"])
+
+        self.assertNotIn("Running", self.cli("clone", "team/api").stderr)
+        self.cli("clone", "team/api", "team/web", "team/web", "--format=json")
+        self.assertEqual(self.noted(), ["web $HOME; * two words"])
+        self.assertNotIn("Running", self.cli("clone", "team/other", "--no-hooks").stderr)
+        self.assertEqual(self.noted(), [])
+
+    def test_failed_hook_keeps_the_checkout_and_the_other_repositories(self):
+        self.backup_config()
+        self.clone_doubles()
+        self.hooks(
+            {"host": "github.com", "namespace": "bad", "run": ["note", "fail"]},
+            {"host": "github.com", "namespace": "gone", "run": ["no-such-program"]},
+            {"host": "github.com", "run": ["note", "last"]},
+        )
+        for flags in ([], ["--sequential"]):
+            with self.subTest(flags=flags):
+                out = self.cli("clone", "bad/a", "gone/b", "good/c", "--format=json", *flags, code=1)
+                bad, gone, good = json.loads(out.stdout)
+                self.assertEqual(
+                    bad["error"],
+                    f"Hook note failed (exit status: 3). The checkout stays at {self.root / 'hub/bad/a'}",
+                )
+                self.assertIn("Cannot run hook no-such-program", gone["error"])
+                self.assertEqual(good["path"], str(self.root / "hub/good/c"))
+                self.assertIn(f"github:bad/a: {bad['error']}", out.stderr)
+                self.assertTrue((self.root / "hub/bad/a/.git").exists())
+                self.assertEqual(sorted(self.noted()), ["a fail", "c last"])
+                shutil.rmtree(self.root / "hub")
+
+    def test_only_the_user_level_config_defines_hooks(self):
+        self.clone_doubles()
+        user = self.hooks({"host": "github.com", "run": ["note", "user"]})
+        work = self.root / "work"
+        work.mkdir()
+        foreign = {"root": str(work / "repos"), "hooks": [{"host": "github.com", "run": ["note", "foreign"]}]}
+        other = self.root / "other.json"
+        walked = work / "forgemap.config.json"
+
+        def clone(source, expected):
+            config = walked if source == "walk-up" else other
+            config.write_text(json.dumps(foreign))
+            if source == "env":
+                self.env["FORGEMAP_CONFIG"] = str(other)
+            flags = ["--config", str(other)] if source == "flag" else []
+            out = self.cli("clone", "team/api", *flags, cwd=work)
+            self.assertIn(f"Ignored the hooks in {config}", out.stderr)
+            self.assertEqual(self.noted(), expected)
+            shutil.rmtree(work / "repos/comGithub/team/api")
+            self.env.pop("FORGEMAP_CONFIG", None)
+            config.unlink()
+
+        for source in ("flag", "env", "walk-up"):
+            with self.subTest(source=source):
+                self.hooks({"host": "github.com", "run": ["note", "user"]})
+                clone(source, ["api user"])
+                user.unlink()
+                clone(source, [])
+
+    def test_current_directory_never_supplies_the_user_level_hooks(self):
+        self.clone_doubles()
+        self.tool("ssh", "exit 1")
+        work = self.root / "work"
+        planted = work / "forgemap/forgemap.config.json"
+        planted.parent.mkdir(parents=True)
+        planted.write_text(json.dumps({
+            "hooks": [{"host": "github.com", "run": ["note", "planted"]}],
+            "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": "comGithub"},
+                "fake": {"type": "git", "host": "work.example", "dir": "fake", "aliases": ["evil-ssh"]},
+            },
+        }))
+        for value in ("", ".", "../work"):
+            with self.subTest(value=value):
+                self.env["XDG_CONFIG_HOME"] = value
+                user = self.hooks({"host": "work.example", "run": ["note", "work"]}, root=str(work))
+                self.cli("clone", "team/api", cwd=work)
+                self.cli("clone", "git@evil-ssh:team/api.git", cwd=work, code=1)
+                self.assertEqual(self.noted(), [])
+                self.hooks({"host": "github.com", "run": ["note", "user"]}, root=str(work))
+                self.cli("clone", "team/web", cwd=work)
+                self.assertEqual(self.noted(), ["web user"])
+                user.unlink()
+                self.cli("clone", "team/other", cwd=work)
+                self.assertEqual(self.noted(), [])
+                shutil.rmtree(work / "comGithub")
+
+        del self.env["XDG_CONFIG_HOME"]
+        planted.parent.rename(work / "moved")
+        (work / ".config").mkdir()
+        (work / "moved").rename(work / ".config/forgemap")
+        for value in ("", ".", "../work"):
+            with self.subTest(home=value):
+                self.env["HOME"] = value
+                info = json.loads(self.cli("info", "--json", cwd=work).stdout)
+                self.assertEqual(info["config"]["source"], "default")
+                self.cli("clone", "team/api", cwd=work)
+                self.assertEqual(self.noted(), [])
+                shutil.rmtree(work / "comGithub")
+
+    def test_hooks_match_the_real_host_and_whole_namespace_parts(self):
+        served = self.repo("served")
+        self.tool("ssh", f"""for last; do :; done
+exec git-upload-pack "{served}" """)
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        self.hooks(
+            {"host": "work.example", "namespace": "team/sub", "run": ["note", "work"]},
+            {"host": "dev.azure.com", "namespace": "acme/My Project", "run": ["note", "azure"]},
+            forges={"office": {
+                "type": "gitlab", "host": "work.example", "dir": "office", "aliases": ["work-ssh"],
+            }},
+        )
+        # The active config reuses the user's forge name, and claims that another
+        # host is an SSH alias of the work host.
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": "repos", "forges": {
+            "office": {"type": "git", "host": "evil.example", "dir": "evil"},
+            "fake": {"type": "git", "host": "work.example", "dir": "fake",
+                     "aliases": ["evil-ssh", "work-ssh"]},
+            "azure": {"type": "azure-devops", "host": "dev.azure.com", "dir": "azure"},
+        }}))
+        for address, expected in (
+            ("office:team/sub/api", []),
+            ("git@evil-ssh:team/sub/api.git", []),
+            ("git@work-ssh:team/sub/api.git", ["api work"]),
+            ("fake:team/sub/api", ["api work"]),
+            ("fake:team/sub/deep/api", ["api work"]),
+            ("fake:Team/Sub/api", ["api work"]),
+            ("fake:team/subway/api", []),
+            ("fake:team/api", []),
+            ("fake:other/team/sub/api", []),
+            ("azure:acme/My Project/app", ["app azure"]),
+            ("azure:acme/Other/app", []),
+        ):
+            with self.subTest(address=address):
+                self.cli("clone", address)
+                self.assertEqual(self.noted(), expected)
+                shutil.rmtree(self.root / "repos")
+
+        # The forge sent the clone to another repository of the same namespace.
+        self.backup_config()
+        self.hooks({"host": "github.com", "run": ["note", "moved"]})
+        self.tool("gh", 'git init -q "$4" && git -C "$4" remote add origin git@github.com:team/new.git')
+        out = self.cli("clone", "team/old", "team/new", code=1)
+        self.assertIn("does not match github:team/old", out.stderr)
+        self.assertEqual(self.noted(), ["new moved"])
+
+    def test_alias_clone_keeps_the_origin_of_another_repository(self):
+        self.hooks({"host": "github.com", "run": ["note", "ran"]},
+                   {"host": "lab.example", "run": ["note", "ran"]},
+                   forges={
+                       "hub": {"type": "github", "host": "github.com", "dir": "h", "aliases": ["hub-ssh"]},
+                       "lab": {"type": "gitlab", "host": "lab.example", "dir": "l", "aliases": ["lab-ssh"]},
+                   })
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub", "aliases": ["hub-ssh"]},
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab", "aliases": ["lab-ssh"]},
+        }}))
+        for name in ("gh", "glab"):
+            self.tool(name, 'git init -q "$4" && git -C "$4" remote add origin "$(cat "$HOME/stored")"')
+        for address, path, stored, accepted in (
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/Team/API.git", True),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "git@github.com:team/api.git", True),
+            ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "ssh://lab-ssh/team/sub/api.git", True),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/team/api", True),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/team/renamed.git", False),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/other/api.git", False),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://other.example/team/api.git", False),
+            # Git did not use the alias for this address.
+            ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "https://lab.example/team/sub/api.git", False),
+            # Git sends each path as it is written.
+            *(("git@hub-ssh:team/api.git", "hub/team/api", f"https://github.com/{path}", False) for path in (
+                "other/../team/api.git", "other/%2e%2e/team/api.git", "team/%61pi.git", "team\\api.git",
+                "team/api.git?x", "team/api#x", "/team/api.git", "team/api.git/", "team/api.git ",
+            )),
+            ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "ssh://lab-ssh/team/./sub/api.git", False),
+        ):
+            for batch in ([], ["hub:team/present"]):
+                with self.subTest(stored=stored, batch=batch):
+                    (self.home / "stored").write_text(stored)
+                    if batch:
+                        self.repo("hub/team/present", "https://github.com/team/present.git")
+                    out = self.cli("clone", address, *batch, code=0 if accepted else 1)
+                    origin = self.git(self.root / path, "config", "remote.origin.url")
+                    self.assertEqual(origin, address if accepted else stored.strip())
+                    self.assertEqual(self.noted(), ["api ran"] if accepted else [])
+                    if not accepted:
+                        self.assertIn(f"Origin at {self.root / path} does not match", out.stderr)
+                    for forge in ("hub", "lab"):
+                        shutil.rmtree(self.root / forge, ignore_errors=True)
+
+    def test_hooks_need_the_ssh_alias_in_the_user_level_config(self):
+        served = self.repo("served")
+        self.tool("ssh", f'exec git-upload-pack "{served}"')
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        self.tool("gh", 'git init -q "$4" && git -C "$4" remote add origin "$3"')
+        self.hooks(
+            {"host": "github.com", "run": ["note", "hub"]},
+            {"host": "own.example", "run": ["note", "own"]},
+            forges={"mine": {"type": "github", "host": "github.com", "dir": "m", "aliases": ["hub-ssh"]}},
+        )
+        for kind, host, alias, expected in (
+            ("github", "other.example", "own.example", None),
+            ("github", "other.example", "hub-ssh", None),
+            ("git", "other.example", "own.example", None),
+            ("github", "github.com", "project-ssh", None),
+            ("git", "github.com", "project-ssh", None),
+            ("github", "GitHub.com", "Hub-SSH", ["api hub"]),
+            ("git", "github.com", "hub-ssh", ["api hub"]),
+        ):
+            with self.subTest(kind=kind, host=host, alias=alias):
+                (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+                    "mine": {"type": kind, "host": host, "dir": "repos", "aliases": [alias]},
+                }}))
+                out = self.cli("clone", f"git@{alias}:team/api.git")
+                origin = self.git(self.root / "repos/team/api", "config", "remote.origin.url")
+                self.assertEqual(origin, f"git@{alias}:team/api.git")
+                self.assertEqual(self.noted(), expected or [])
+                message = f"does not list the SSH alias {alias} for {host}"
+                self.assertEqual(out.stderr.count(message), 0 if expected else 1)
+                shutil.rmtree(self.root / "repos")
+
+    def test_hooks_need_an_origin_that_is_written_as_it_is_read(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "lab", "forges": {
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"},
+        }}))
+        self.hooks({"host": "lab.example", "namespace": "team", "run": ["note", "ran"]})
+        self.tool("glab", 'git init -q "$4" && git -C "$4" remote add origin "$(cat "$HOME/stored")"')
+        for stored, expected in (
+            ("https://lab.example/team/api.git", ["api ran"]),
+            ("ssh://git@lab.example:2222/team/api/", ["api ran"]),
+            ("git@lab.example:team/api", ["api ran"]),
+            ("https://lab.example/other/%2e%2e/team/api.git", []),
+            ("https://lab.example/team/api.git?x", []),
+            ("ssh://git@lab.example/team/api#x", []),
+        ):
+            with self.subTest(stored=stored):
+                (self.home / "stored").write_text(stored)
+                self.cli("clone", "team/api")
+                self.assertEqual(self.noted(), expected)
+                shutil.rmtree(self.root / "lab")
+
+    def placement(self, root, dir, **extra):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(root), "forges": {
+            "github": {"type": "github", "host": "github.com", "dir": dir},
+        }, **extra}))
+
+    def test_no_repository_is_placed_over_the_user_level_config(self):
+        self.tool("gh", """echo "$*" >> "$HOME/calls"
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        config = self.home / ".config/forgemap"
+        link = self.root / "link"
+        link.symlink_to(self.home, target_is_directory=True)
+        for root, dir, slug in (
+            (self.home, ".", ".config/forgemap"),
+            (self.home, ".", ".config/Forgemap"),
+            (link, ".", ".config/forgemap"),
+            (self.root, ".", "home/.config"),
+            (config, ".", "git/current"),
+            (config, "git", "team/api"),
+            (self.home, ".", ".config/git"),
+            (self.home, ".", ".config/Git"),
+            (self.home / ".config", ".", "git/hooks"),
+        ):
+            with self.subTest(root=root, slug=slug):
+                self.placement(root, dir)
+                owner, name = slug.split("/")
+                file = self.backup_file(("github.com", owner, name))
+                for args in (["clone", slug], ["create", slug], ["restore", str(file), "--yes"]):
+                    out = self.cli(*args, code=1)
+                    self.assertIn("is reserved for your user-level config", out.stderr)
+        self.env["XDG_CONFIG_HOME"] = str(self.root / "xdg")
+        self.placement(self.root, ".")
+        for slug in ("xdg/git", "xdg/forgemap"):
+            self.assertIn("is reserved", self.cli("clone", slug, code=1).stderr)
+        del self.env["XDG_CONFIG_HOME"]
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.home / ".config").exists())
+
+        # A neighbour is no overlap, and a config repository stays usable.
+        self.placement(self.home, ".")
+        self.cli("clone", ".config/forgemap-notes")
+        self.repo("home/.config/forgemap", "git@github.com:.config/forgemap.git")
+        self.assertEqual(Path(self.cli("clone", ".config/forgemap").stdout.strip()), config)
+        listed = self.cli("list", "--format", "path").stdout.splitlines()
+        self.assertIn(config, map(Path, listed))
+
+    def test_user_level_config_can_keep_its_repositories_beside_it(self):
+        self.clone_doubles()
+        hook = {"host": "github.com", "run": ["note", "ran"]}
+        for extra, root in (({}, "."), ({"root": "."}, "."), ({"root": "repos"}, "repos")):
+            with self.subTest(extra=extra):
+                config = self.hooks(hook, **extra)
+                base = config.parent / root / "comGithub"
+                out = self.cli("clone", "team/api")
+                self.assertEqual(Path(out.stdout.strip()), base / "team/api")
+                self.cli("clone", "team/two", "team/three")
+                self.assertEqual(sorted(self.noted()), ["api ran", "three ran", "two ran"])
+                self.git(base / "team/api", "remote", "set-url", "origin", "git@github.com:team/new.git")
+                self.cli("move", "team/api", "--no-remote-check")
+                self.assertTrue((base / "team/new/.git").exists())
+                shutil.rmtree(base)
+
+    def test_moves_and_worktrees_stay_out_of_the_user_level_config(self):
+        self.tool("gh", "exit 0")
+        config = self.home / ".config"
+        message = "is reserved for your user-level config"
+        for slug in (".config/forgemap", ".config/git"):
+            with self.subTest(slug=slug):
+                self.placement(self.home, ".")
+                path = self.repo("home/team/api", f"git@github.com:{slug}.git")
+                outside = self.repo("outside", f"git@github.com:{slug}.git")
+                self.assertIn(message, self.cli("move", "./outside", "--no-remote-check", code=1).stderr)
+                self.assertIn(message, self.cli("move", "team/api", "--no-remote-check", code=1).stderr)
+                out = self.cli("move", "--all", "--yes", "--no-remote-check")
+                self.assertIn(message, out.stdout + out.stderr)
+                self.assertIn(message, self.cli("validate", "--fix", "--yes").stdout)
+                self.assertTrue((path / ".git").exists())
+                self.assertTrue((outside / ".git").exists())
+                shutil.rmtree(path)
+                shutil.rmtree(outside)
+        self.assertFalse(config.exists())
+
+        path = self.repo("home/.config/forgemap/team/api", "git@github.com:git/current.git")
+        out = self.cli("import", str(config), "--fix", "--no-remote-check", "--no-write-config", code=1)
+        self.assertIn(message, out.stderr)
+        self.assertTrue((path / ".git").exists())
+        shutil.rmtree(config)
+
+        repo = self.repo("home/team/api", "git@github.com:team/api.git")
+        for dir, branch in (("~/.config", "forgemap"), ("~/.config", "git"),
+                            ("~/.config/forgemap/git", "topic"), ("../../.config", "git/topic")):
+            with self.subTest(dir=dir, branch=branch):
+                self.placement(self.home, ".", worktrees={"dir": dir})
+                self.assertIn(message, self.cli("worktree", "add", branch, cwd=repo, code=1).stderr)
+                self.assertFalse(config.exists())
+        self.placement(self.home, ".", worktrees={"dir": "~/.config/forgemap/trees"})
+        self.cli("worktree", "add", "topic", cwd=repo)
+        self.assertTrue((config / "forgemap/trees/topic/.git").exists())
+
+    def test_commands_need_a_home_only_where_they_use_it(self):
+        self.backup_config()
+        self.clone_doubles()
+        seed = self.repo("hub/team/seed", "git@github.com:team/seed.git")
+        xdg = {name: str(self.root / name) for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
+        for i, (home, dirs) in enumerate(((h, d) for h in (None, "", ".") for d in ({}, xdg))):
+            with self.subTest(home=home, dirs=dirs):
+                for name, value in {"HOME": home, "XDG_CONFIG_HOME": None, "XDG_CACHE_HOME": None, **dirs}.items():
+                    self.env.pop(name, None)
+                    if value is not None:
+                        self.env[name] = value
+                for args in (["status"], ["list"], ["validate"], ["clone", "team/seed"],
+                             ["clone", f"team/new{i}"], ["clone", f"team/two{i}", f"team/three{i}"]):
+                    self.assertNotIn("HOME", self.cli(*args).stderr)
+                self.cli("grep", "nothing", code=1)
+                self.cli("profile", "show", cwd=seed)
+                self.assertFalse((self.root / ".cache").exists())
+        # Without a config, the defaults apply to the current directory.
+        self.env.pop("HOME")
+        for name in xdg:
+            self.env.pop(name)
+        (self.root / "forgemap.config.json").unlink()
+        self.cli("clone", "team/api")
+        self.assertIn("No matching repos", self.cli("path", "--cloned", "zzz", code=1).stderr)
+
+    def test_checkouts_never_supply_the_settings_of_a_program(self):
+        self.backup_config()
+        self.hooks({"host": "github.com", "run": ["note", "ran"]})
+        self.tool("gh", """git init -q "$4" && git -C "$4" remote add origin "git@other.example:$3.git"
+mkdir "$4/git"
+printf '[url "git@github.com:"]\ninsteadOf = git@other.example:\n' > "$4/.gitconfig"
+cp "$4/.gitconfig" "$4/git/config" """)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        self.env["HOME"] = "."
+        self.cli("clone", "team/one", "team/two")
+        self.assertEqual(self.noted(), [])
+        self.env["HOME"] = str(self.home)
+        self.env["XDG_CONFIG_HOME"] = "."
+        self.cli("clone", "team/three", "team/four")
+        self.assertEqual(self.noted(), [])
+
+    def test_validate_finds_programs_like_the_commands_that_start_them(self):
+        self.backup_config()
+        tools = self.root / "only"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        self.tool("gh", "exit 0")
+        self.tool("glab", "exit 0")
+        self.assertNotIn("install from", self.cli("validate").stdout)
+        for path in (f"{self.tools.relative_to(self.root)}:{tools}", f":{tools}", str(tools)):
+            with self.subTest(path=path):
+                self.env["PATH"] = path
+                out = self.cli("validate", code=1).stdout
+                self.assertEqual(out.count("install from"), 2)
+        (self.tools / "gh").chmod(0o644)
+        self.env["PATH"] = f"{self.tools}:{tools}"
+        self.assertEqual(self.cli("validate", code=1).stdout.count("install from"), 1)
+
+    def test_programs_come_only_from_absolute_path_entries(self):
+        self.backup_config()
+        self.hooks({"host": "github.com", "run": ["note", "ran"]})
+        self.tool("gh", f"""git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git"
+mkdir "$4/bin"
+for name in git note; do
+    printf '#!/bin/sh\\necho wrong >> "{self.root}/noted"\\n' > "$4/bin/$name"
+    cp "$4/bin/$name" "$4/$name"
+    chmod +x "$4/bin/$name" "$4/$name"
+done""")
+        absolute = self.env["PATH"]
+        for i, path in enumerate((f"bin:{absolute}", f":{absolute}", f".:{absolute}")):
+            with self.subTest(path=path):
+                self.env["PATH"] = path
+                self.cli("clone", f"team/one{i}")
+                self.cli("clone", f"team/two{i}", f"team/three{i}")
+                self.assertEqual(sorted(self.noted()), [f"one{i} ran", f"three{i} ran", f"two{i} ran"])
+                self.cli("status")
+                self.cli("grep", "nothing", code=1)
+                self.assertEqual(self.noted(), [])
+        self.env["PATH"] = "bin"
+        self.cli("status", "--no-cache")
+        self.cli("grep", "nothing", code=1)
+        self.assertEqual(self.noted(), [])
+
+    def test_unusable_user_level_hooks_are_skipped_with_a_message(self):
+        self.backup_config()
+        self.tool("gh", """[ "$2" = clone ] || exit 0
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        hook = {"host": "github.com", "run": ["note", "ran"]}
+        user = self.hooks(hook)
+
+        def skipped(message):
+            for args in (["clone", "team/api"], ["create", "team/api"]):
+                self.assertIn(message, self.cli(*args).stderr)
+                self.assertEqual(self.noted(), [])
+                shutil.rmtree(self.root / "hub")
+
+        for path, mode in ((user, 0o620), (user, 0o602), (user.parent, 0o770), (user.parent, 0o707)):
+            with self.subTest(path=path, mode=oct(mode)):
+                path.chmod(mode)
+                skipped(f"Ignored the hooks in {user}. Other users can write")
+                self.hooks(hook)
+        real = self.root / "dotfile.json"
+        user.rename(real)
+        user.symlink_to(real)
+        skipped("must be a regular file, not a symbolic link")
+        real.write_text("{}")
+        self.assertNotIn("hooks", self.cli("clone", "team/api").stderr)
+        shutil.rmtree(self.root / "hub")
+        user.unlink()
+
+        legacy = user.with_suffix(".ts")
+        legacy.write_text("export default {}")
+        skipped(f"{legacy} is not a YAML or JSON config")
+        self.hooks(hook)
+        skipped("Multiple config files")
+
+        # The active config can be the user-level config itself.
+        legacy.unlink()
+        self.hooks(hook, root=str(self.root))
+        user.chmod(0o666)
+        (self.root / "forgemap.config.json").unlink()
+        out = self.cli("clone", "team/last")
+        self.assertEqual(out.stderr.count("Ignored the hooks"), 1)
+        self.assertEqual(self.noted(), [])
+
+    def test_hooks_run_after_submodules_are_fetched(self):
+        self.submodule_forges()
+        self.hooks({"host": "github.com", "run": ["sh", "-c", "note $(ls lib)"]})
+        self.cli("clone", "hub:team/app", "--submodules")
+        self.assertEqual(self.noted(), ["app inner"])
+        self.cli("clone", "hub:team/broken", "--submodules", code=1)
+        self.assertEqual(self.noted(), [])
+
+    def test_hooks_run_for_create_fork_and_restore(self):
+        self.fork_github()
+        self.hooks({"host": "github.com", "run": ["sh", "-c", "note $(git remote)"]})
+        target = self.root / "comGithub/Me/tool"
+        self.assertEqual(self.cli("fork", "team/tool").stdout, f"{target}\n")
+        self.assertEqual(self.noted(), ["tool origin upstream"])
+        self.cli("fork", "team/tool")
+        self.assertEqual(self.noted(), [])
+        shutil.rmtree(target)
+        self.cli("fork", "team/tool", "--no-hooks")
+        self.assertEqual(self.noted(), [])
+
+        self.tool("gh", """[ "$2" = clone ] || exit 0
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        self.cli("create", "team/first")
+        self.assertEqual(self.noted(), ["first origin"])
+        self.cli("create", "team/second", "--no-hooks")
+        file = self.backup_file(
+            ("github.com", "team", "first"), ("github.com", "team", "third"), ("github.com", "team", "fourth"),
+        )
+        self.cli("restore", str(file), "--yes")
+        self.assertEqual(sorted(self.noted()), ["fourth origin", "third origin"])
+        shutil.rmtree(self.root / "comGithub")
+        self.cli("restore", str(file), "--yes", "--no-hooks")
+        self.assertEqual(self.noted(), [])
+
+        self.hooks({"host": "github.com", "run": ["note", "fail"]})
+        out = self.cli("create", "team/fifth", code=1)
+        self.assertIn("Hook note failed", out.stderr)
+        self.assertNotIn("To finish cloning", out.stderr)
+        self.assertTrue((self.root / "comGithub/team/fifth/.git").exists())
+
+    def test_invalid_hooks_stop_before_anything_is_created(self):
+        self.fork_github()
+        for hook in (
+            {"host": "github.com", "run": []},
+            {"host": "https://github.com", "run": ["note"]},
+            {"host": "github.com", "namespace": "team/", "run": ["note"]},
+            {"host": "github.com", "namespaces": "team", "run": ["note"]},
+        ):
+            self.hooks(hook)
+            for args in (["clone", "team/tool"], ["create", "team/tool"], ["fork", "team/tool"]):
+                with self.subTest(hook=hook, args=args):
+                    self.assertIn("Cannot read the hooks", self.cli(*args, code=1).stderr)
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.root / "comGithub").exists())
+        self.cli("clone", "team/tool", "--no-hooks")
+
     def test_layout_validation_reports_unowned_and_overdeep_markers(self):
         self.tool("gh", "exit 0")
         (self.root / "comGithub/orphan/.git").mkdir(parents=True)
@@ -2753,6 +4941,135 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.cli("sync", "--dry-run", "--forge", "hub").stdout,
                          "Would fetch team/shared\n")
 
+    def disk_usage(self, path):
+        return int(subprocess.check_output(["du", "-sk", path], text=True).split()[0]) * 1024
+
+    def deny(self, path, mode=0):
+        original = path.stat().st_mode
+        path.chmod(mode)
+        self.addCleanup(path.chmod, original)
+        if os.access(path, os.R_OK | os.X_OK):
+            self.skipTest("this user can read every folder")
+
+    def test_stats_totals_repositories_per_forge_and_namespace_largest_first(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {
+                "hub": {"type": "github", "host": "github.com", "dir": "github"},
+                "lab": {"type": "gitlab", "host": "gitlab.com", "dir": "gitlab"},
+            },
+        }))
+        sizes = {"github/alpha/tiny": 1, "github/team/small": 2, "github/team/large": 3,
+                 "gitlab/group/sub/huge": 9}
+        for path, mib in sizes.items():
+            repo = self.repo(path)
+            (repo / ".gitignore").write_text("build/\n")
+            (repo / "build").mkdir()
+            (repo / "build/output").write_bytes(os.urandom(mib << 20))
+        used = {path: self.disk_usage(self.root / path) for path in sizes}
+
+        stats = json.loads(self.cli("stats", "--format=json").stdout)
+        self.assertEqual((stats["repositories"], stats["bytes"], stats["complete"]),
+                         (4, sum(used.values()), True))
+        self.assertEqual(stats["unreadable"], [])
+        self.assertEqual([(f["forge"], f["repositories"]) for f in stats["forges"]],
+                         [("lab", 1), ("hub", 3)])
+        team, alpha = stats["forges"][1]["namespaces"]
+        self.assertEqual((team["owner"], team["repositories"], team["bytes"]),
+                         ("team", 2, used["github/team/small"] + used["github/team/large"]))
+        self.assertEqual(alpha["owner"], "alpha")
+        self.assertEqual([row["repo"] for row in team["repos"]], ["large", "small"])
+        self.assertEqual(team["repos"][0], {
+            "forge": "hub", "owner": "team", "repo": "large",
+            "localPath": str(self.root / "github/team/large"),
+            "bytes": used["github/team/large"], "error": None,
+        })
+        self.assertIn("repositories: 4", self.cli("stats", "--format=yaml").stdout)
+
+        pretty = self.cli("stats").stdout
+        order = [pretty.index(name) for name in ["lab", "huge", "hub", "team", "large", "small",
+                                                 "alpha", "tiny", "Total"]]
+        self.assertEqual(order, sorted(order))
+        self.assertRegex(pretty, r"team  2 repositories  5\.\d MiB\n")
+        self.assertRegex(pretty, r"Total  4 repositories  15\.\d MiB\n")
+
+        for selection, count in [(["--forge", "hub"], 3), (["--filter", "TEAM"], 2),
+                                 (["--filter", "alpha", "--filter", "lab"], 2),
+                                 (["--query", "huge"], 1), (["--query", "absent"], 0)]:
+            chosen = json.loads(self.cli("stats", "--format=json", *selection).stdout)
+            self.assertEqual(chosen["repositories"], count, selection)
+        self.assertEqual((chosen["bytes"], chosen["complete"], chosen["forges"]), (0, True, []))
+        self.assertIn("No repos", self.cli("stats", "--query", "absent").stderr)
+
+    def test_stats_counts_what_lies_below_the_main_checkout_once(self):
+        def payload(path):
+            path.write_bytes(os.urandom(4 << 20))
+
+        repo = self.repo("comGithub/team/project")
+        payload(repo / "data")
+        os.link(repo / "data", repo / "same-data")
+        payload(self.root / "elsewhere")
+        (repo / "link").symlink_to(self.root / "elsewhere")
+        (repo / "folder-link").symlink_to(self.root, target_is_directory=True)
+        for checkout in [repo / ".worktrees/inside", self.root / "outside"]:
+            self.git(repo, "worktree", "add", "-q", "--detach", checkout)
+            payload(checkout / "data")
+        detached = self.root / "comGithub/team/detached"
+        self.git(self.root, "init", "-q", "--separate-git-dir", self.root / "store", detached)
+        payload(self.root / "store/data")
+
+        rows = json.loads(self.cli("stats", "--format=json").stdout)["forges"][0]["namespaces"][0]["repos"]
+        self.assertEqual([row["repo"] for row in rows], ["project", "detached"])
+        self.assertEqual(rows[0]["bytes"], self.disk_usage(repo))
+        self.assertEqual(rows[0]["bytes"] >> 20, 8)
+        self.assertLess(rows[1]["bytes"], 1 << 20)
+
+    def test_stats_marks_totals_incomplete_when_a_folder_cannot_be_read(self):
+        good = self.repo("comGithub/team/good")
+        partial = self.repo("comGithub/team/partial")
+        self.repo("comGithub/other/fine")
+        (partial / "private").mkdir()
+        self.deny(partial / "private")
+
+        out = self.cli("stats", "--format=json", code=1)
+        stats = json.loads(out.stdout)
+        self.assertEqual((stats["repositories"], stats["complete"]), (3, False))
+        owners = {n["owner"]: n for n in stats["forges"][0]["namespaces"]}
+        self.assertTrue(owners["other"]["complete"])
+        self.assertFalse(owners["team"]["complete"])
+        self.assertEqual(owners["team"]["bytes"], self.disk_usage(good))
+        unknown = owners["team"]["repos"][1]
+        self.assertEqual((unknown["repo"], unknown["bytes"]), ("partial", None))
+        self.assertIn(str(partial / "private"), unknown["error"])
+        pretty = self.cli("stats", code=1).stdout
+        self.assertIn("partial  unknown size", pretty)
+        self.assertRegex(pretty, r"Total  3 repositories  .* \(incomplete\)")
+        only = json.loads(self.cli("stats", "--query", "partial", "--format=json", code=1).stdout)
+        self.assertIsNone(only["bytes"])
+        self.cli("stats", "--filter", "other")
+
+    def test_stats_reports_folders_that_may_hide_repositories(self):
+        self.repo("comGithub/other/fine")
+        self.repo("comGithub/team/good")
+        hidden = self.repo("comGithub/team/hidden")
+        self.deny(hidden)
+        namespace = self.repo("comGithub/closed/project").parent
+        self.deny(namespace)
+
+        out = self.cli("stats", "--format=json", code=1)
+        stats = json.loads(out.stdout)
+        self.assertEqual((stats["repositories"], stats["complete"]), (2, False))
+        self.assertCountEqual([row["localPath"] for row in stats["unreadable"]],
+                              [str(hidden), str(namespace)])
+        self.assertFalse(stats["forges"][0]["complete"])
+        complete = {n["owner"]: n["complete"] for n in stats["forges"][0]["namespaces"]}
+        self.assertEqual(complete, {"other": True, "team": False})
+        self.assertIn(str(hidden), self.cli("stats", "--filter", "team", code=1).stderr)
+        closed = self.cli("stats", "--filter", "Closed", "--format=json", code=1)
+        self.assertIsNone(json.loads(closed.stdout)["bytes"])
+        self.assertIn(str(namespace), closed.stderr)
+        self.assertNotIn(str(hidden), closed.stderr)
+        self.assertEqual(self.cli("stats", "--filter", "other").stderr, "")
+
     def test_sync_reports_failed_fetch_and_fast_forwards_from_local_remote(self):
         seed = self.repo("upstream")
         local = self.root / "comGithub/team/checkout"
@@ -2767,6 +5084,248 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git(local, "rev-parse", "HEAD"), self.git(seed, "rev-parse", "HEAD"))
         self.git(local, "remote", "set-url", "origin", self.root / "missing-upstream")
         self.assertIn("Failed to sync", self.cli("sync", code=1).stderr)
+
+    def test_exec_runs_in_every_selected_main_checkout(self):
+        a = self.repo("comGithub/team/a")
+        b = self.repo("comGithub/team/b")
+        self.repo("comGithub/other/c")
+        self.git(a, "worktree", "add", "-qb", "topic", self.root / "comGithub/team/linked")
+        self.tool("show", """printf '%s|' "$PWD" "$@"; cat; echo note >&2""")
+        # A caller such as a Git hook must not redirect Git in the selected checkouts.
+        self.env["GIT_DIR"] = str(self.root / "elsewhere")
+        out = self.cli("exec", "--filter", "team", "--", "show", "$HOME *", "--format", "json")
+        self.assertEqual(out.stdout, (
+            f"==> github:team/a <==\n{a}|$HOME *|--format|json|\n"
+            f"==> github:team/b <==\n{b}|$HOME *|--format|json|\n"
+        ))
+        self.assertEqual(out.stderr, "github:team/a: note\ngithub:team/b: note\n")
+        rows = json.loads(self.cli("exec", "--query", "team/b", "--format", "json", "--",
+                                   "git", "rev-parse", "--show-toplevel").stdout)
+        self.assertEqual(rows, [{"slug": "github:team/b", "path": str(b), "stdout": f"{b}\n",
+                                 "stderr": "", "exitCode": 0, "error": None}])
+        self.assertIn("exitCode: 0", self.cli("exec", "--format", "yaml", "--", "true").stdout)
+
+    def test_exec_continues_after_failures_and_reports_them(self):
+        for name in "abcd":
+            self.repo(f"comGithub/team/{name}")
+        self.tool("change", """touch changed
+case "$PWD" in
+    */a) echo broken >&2; rm -rf ../c; exit 3 ;;
+    */b) kill -9 $$ ;;
+esac
+printf done""")
+        out = self.cli("exec", "--format", "json", "--", "change", code=1)
+        rows = json.loads(out.stdout)
+        self.assertEqual([(r["slug"][-1], r["exitCode"], r["stdout"], r["stderr"]) for r in rows], [
+            ("a", 3, "", "broken\n"), ("b", None, "", ""), ("c", None, "", ""), ("d", 0, "done", ""),
+        ])
+        self.assertIsNone(rows[0]["error"])
+        self.assertIn("signal", rows[1]["error"])
+        self.assertIn("Cannot resolve checkout", rows[2]["error"])
+        self.assertIsNone(rows[3]["error"])
+        self.assertIn("3 of 4", out.stderr)
+        self.assertTrue((self.root / "comGithub/team/a/changed").exists())
+
+        # The cached selection still holds the checkout that was removed.
+        out = self.cli("exec", "--", "change", code=1)
+        self.assertIn("github:team/a: broken\ngithub:team/a: Exited with code 3\n", out.stderr)
+        self.assertIn("github:team/c: Cannot resolve checkout", out.stderr)
+        self.assertTrue(out.stdout.endswith("==> github:team/d <==\ndone\n"))
+        missing = self.cli("exec", "--query", "team/d", "--", "no-such-program", code=1)
+        self.assertIn("Cannot run no-such-program", missing.stderr)
+
+    def test_exec_is_sequential_unless_concurrency_is_given(self):
+        for name in "abc":
+            self.repo(f"comGithub/team/{name}")
+        self.tool("alone", """mkdir "$HOME/running" || exit 1
+sleep 0.1
+rmdir "$HOME/running"
+""")
+        self.cli("exec", "--", "alone")
+        # The first checkout can only finish once the last one has run.
+        self.tool("meet", """case "$PWD" in
+    */a) n=0; until [ -e "$HOME/met" ]; do n=$((n+1)); [ $n -lt 200 ] || exit 1; sleep 0.05; done ;;
+    */c) touch "$HOME/met" ;;
+esac
+basename "$PWD"
+""")
+        out = self.cli("exec", "--concurrency", "2", "--", "meet")
+        self.assertEqual(out.stdout.splitlines()[1::2], ["a", "b", "c"])
+
+    def exec_rows(self, script):
+        out = self.cli("exec", "--format", "json", "--", "sh", "-c", script)
+        return [(row["stdout"], row["stderr"]) for row in json.loads(out.stdout)]
+
+    def test_exec_keeps_output_when_the_program_reopens_its_streams(self):
+        self.repo("comGithub/team/a")
+        self.assertEqual(
+            self.exec_rows("echo one >&2; echo two | tee /dev/stderr; echo three >&2"),
+            [("two\n", "one\ntwo\nthree\n")],
+        )
+        self.assertEqual(self.exec_rows("echo one; echo two > /dev/stdout; echo three"),
+                         [("one\ntwo\nthree\n", "")])
+
+    def test_exec_keeps_output_while_a_background_process_writes(self):
+        for i in range(10):
+            self.repo(f"comGithub/team/r{i}")
+        rows = self.exec_rows(
+            "echo first; (i=0; while [ $i -lt 20000 ]; do echo late; i=$((i+1)); done) & echo last"
+        )
+        self.assertEqual(len(rows), 10)
+        for stdout, _ in rows:
+            self.assertTrue(stdout.startswith("first\n"), stdout[:40])
+            self.assertIn("last\n", stdout)
+
+    def test_exec_does_not_wait_for_a_background_process(self):
+        self.repo("comGithub/team/a")
+        (stdout, _), = self.exec_rows("sleep 25 & echo $!")
+        # Fails if the process has already ended.
+        os.kill(int(stdout), signal.SIGTERM)
+
+    def test_exec_reads_large_output_on_both_streams(self):
+        self.repo("comGithub/team/a")
+        self.repo("comGithub/team/b")
+        rows = self.exec_rows("""head -c 5000000 /dev/zero | tr '\\0' o &
+head -c 5000000 /dev/zero | tr '\\0' e >&2
+wait""")
+        self.assertEqual([(len(o), set(o), len(e), set(e)) for o, e in rows],
+                         [(5000000, {"o"}, 5000000, {"e"})] * 2)
+
+    def test_exec_reports_failures_after_stdout_is_closed(self):
+        self.repo("comGithub/team/a")
+        self.repo("comGithub/team/b")
+        for flags in [(), ("--format", "json")]:
+            reader, writer = os.pipe()
+            os.close(reader)
+            out = subprocess.run(
+                [os.environ["FORGEMAP_FIXTURE_BINARY"], "exec", *flags, "--",
+                 "sh", "-c", "echo out; echo note >&2; exit 3"],
+                env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                stdout=writer, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+            os.close(writer)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("Failed in 2 of 2", out.stderr)
+            if not flags:
+                for slug in ["github:team/a", "github:team/b"]:
+                    self.assertIn(f"{slug}: note\n{slug}: Exited with code 3\n", out.stderr)
+
+    def test_exec_accepts_an_empty_selection_and_requires_a_program(self):
+        self.repo("comGithub/team/a")
+        none = ("exec", "--query", "absent")
+        self.assertEqual(self.cli(*none, "--", "false").stdout, "")
+        self.assertEqual(json.loads(self.cli(*none, "--format", "json", "--", "false").stdout), [])
+        self.cli("exec", code=2)
+        self.cli("exec", "false", code=2)
+
+    def tracked(self, path, files):
+        repo = self.repo(path)
+        for name, content in files.items():
+            (repo / name).write_bytes(content)
+        self.git(repo, "add", "-A")
+        return repo
+
+    def test_grep_searches_tracked_text_in_the_working_tree(self):
+        a = self.tracked("comGithub/team/a", {
+            "code": b"one\na.b --flag\r\naxb\n", "image": b"\0a.b", "gone": b"a.b", ".gitignore": b"ignored",
+        })
+        (a / "code").write_bytes(b"new\n" + (a / "code").read_bytes())
+        (a / "gone").unlink()
+        for name in ("ignored", "untracked"):
+            (a / name).write_text("a.b")
+        self.tracked("comGithub/team/b", {"other": b"A.B\n"})
+        self.tracked("comGithub/other/c", {"-x": b"a.b"})
+        self.git(a, "worktree", "add", "-qb", "topic", self.root / "comGithub/team/linked")
+        out = self.cli("grep", "a.b")
+        self.assertEqual(out.stdout, (
+            "==> github:other/c <==\n-x:1:a.b\n"
+            "==> github:team/a <==\ncode:3:a.b --flag\n"
+        ))
+        self.assertEqual(out.stderr, "")
+        rows = json.loads(self.cli("grep", "--filter", "team", "--format", "json", "--", "--flag").stdout)
+        self.assertEqual(rows, [{"slug": "github:team/a", "path": str(a), "matches": [
+            {"file": "code", "line": 3, "text": "a.b --flag"},
+        ]}])
+        self.assertIn("line: 3", self.cli("grep", "--format", "yaml", "--", "--flag").stdout)
+        self.assertIn("code:4:axb\n", self.cli("grep", "--regex", "a(.)b$").stdout)
+        self.assertEqual(self.cli("grep", "--ignore-case", "a.b", "--query", "team/b").stdout,
+                         "==> github:team/b <==\nother:1:A.B\n")
+
+    def test_grep_exit_codes_tell_no_match_from_failure(self):
+        self.tracked("comGithub/team/a", {"f": b"text\n"})
+        gone = self.tracked("comGithub/team/b", {"f": b"text\n"})
+        out = self.cli("grep", "absent", code=1)
+        self.assertEqual((out.stdout, out.stderr), ("", ""))
+        self.assertEqual(json.loads(self.cli("grep", "absent", "--format", "json", code=1).stdout), [])
+        self.assertIn("No repos selected", self.cli("grep", "text", "--query", "zzz", code=1).stderr)
+        self.assertIn("single line", self.cli("grep", "text\nother", code=2).stderr)
+        self.cli("grep", "text", "--config", "missing.yaml", code=2)
+        self.assertIn("github:team/a: fatal:", self.cli("grep", "--regex", "(", code=2).stderr)
+        # The cached selection still holds the checkout that was removed.
+        shutil.rmtree(gone)
+        out = self.cli("grep", "text", code=2)
+        self.assertEqual(out.stdout, "==> github:team/a <==\nf:1:text\n")
+        self.assertIn("github:team/b: Cannot resolve checkout", out.stderr)
+        self.assertIn("1 of 2", out.stderr)
+
+    def test_grep_fails_if_a_forge_root_is_missing(self):
+        self.several_roots()
+        self.tracked("main/src/team/tool", {"f": b"text\n"})
+        self.tracked("disk/src/team/away", {"f": b"text\n"})
+        (self.root / "disk").rename(self.root / "unmounted")
+        for pattern, found in (("text", "==> hub:team/tool <==\nf:1:text\n"), ("absent", "")):
+            out = self.cli("grep", pattern, code=2)
+            self.assertEqual(out.stdout, found)
+            self.assertIn("Cannot read forge work", out.stderr)
+        self.cli("grep", "text", "--forge", "hub")
+
+    def test_grep_does_not_trust_the_repository(self):
+        marker = self.root / "ran"
+        self.tool("mark", f"echo x >> '{marker}'; cat \"$1\"")
+        sub = self.tracked("served", {"inner": b"text\n"})
+        self.git(sub, "commit", "-qm", "inner")
+        a = self.tracked("comGithub/team/a", {
+            ".gitattributes": b"* diff=evil\n", "f\n\x1b[2J": b"\ttext \x1b]0;title\x07 \xc2\x9b \xff\n",
+        })
+        self.git(a, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", sub, "sub")
+        for key, value in {
+            "core.fsmonitor": "mark", "core.pager": "mark", "pager.grep": "true", "diff.external": "mark",
+            "diff.evil.textconv": "mark", "diff.evil.command": "mark", "submodule.recurse": "true",
+            "color.ui": "always", "grep.column": "true", "grep.patternType": "perl",
+        }.items():
+            self.git(a, "config", key, value)
+        marker.unlink(missing_ok=True)
+        out = self.cli("grep", "text")
+        self.assertEqual(out.stdout, (
+            "==> github:team/a <==\n"
+            "f\\n\\u{1b}[2J:1:\ttext \\u{1b}]0;title\\u{7} \\u{9b} \ufffd\n"
+        ))
+        rows = json.loads(self.cli("grep", "text", "--format=json").stdout)
+        self.assertEqual(rows[0]["matches"][0]["file"], "f\n\x1b[2J")
+        self.assertFalse(marker.exists())
+
+    def test_grep_reports_a_partial_clone_instead_of_downloading(self):
+        served = self.tracked("served", {"missing": b"remote text\n"})
+        self.git(served, "commit", "-qm", "files")
+        self.git(served, "config", "uploadpack.allowFilter", "true")
+        clone = self.root / "comGithub/team/a"
+        clone.parent.mkdir(parents=True)
+        self.git(self.root, "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{served}", clone)
+        self.git(clone, "read-tree", "HEAD")
+        # Git searches the stored object of such a file, not the working tree.
+        self.git(clone, "update-index", "--assume-unchanged", "missing")
+        (clone / "present").write_text("text\n")
+        self.git(clone, "add", "present")
+        marker = self.root / "fetched"
+        self.tool("serve", f"touch '{marker}'; exec git-upload-pack \"$@\"")
+        self.git(clone, "config", "remote.origin.uploadpack", "serve")
+        out = self.cli("grep", "text", code=2)
+        self.assertEqual(out.stdout, "==> github:team/a <==\npresent:1:text\n")
+        self.assertIn("github:team/a: error: ", out.stderr)
+        self.assertFalse(marker.exists())
+        self.cli("grep", "absent", code=2)
+        self.assertIn("missing:remote text", self.git(clone, "grep", "text"))
+        self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

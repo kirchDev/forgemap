@@ -13,14 +13,15 @@ FORGEMAP_WRAPPER() {
   done
   if [ "$1" = "cd" ]; then
     shift
-    local target
+    local target code=0
     if [ "$#" -eq 0 ]; then
-      target=$(command forgemap pick --worktrees) || return $?
+      target=$(command forgemap pick --worktrees) || code=$?
     else
-      target=$(command forgemap path --cloned "$1") || return $?
+      target=$(command forgemap path --cloned "$1") || code=$?
     fi
-    [ -n "$target" ] && builtin cd "$target"
-    return
+    # A missing root makes the search exit 1, but the other roots can have a match.
+    [ -z "$target" ] || builtin cd "$target" || return $?
+    return "$code"
   fi
   if [ "$1" = "wt" ] || [ "$1" = "worktree" ]; then
     local arg target

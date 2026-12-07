@@ -33,7 +33,7 @@ fn candidates(kind: &str) -> anyhow::Result<Vec<CompletionCandidate>> {
         "profile" => values.extend(ctx.cfg.profiles.into_keys()),
         _ => {
             let selected = option_value("--forge");
-            for repo in layout::scan(&ctx)?.repos {
+            for repo in layout::scan_quietly(&ctx)?.repos {
                 if selected.as_ref().is_some_and(|f| f != repo.forge.as_str()) {
                     continue;
                 }
@@ -75,7 +75,14 @@ fn decorate(cmd: Command, parent: &str) -> Command {
         let fixed: &[&'static str] = match (parent, name.as_str(), id) {
             (_, _, "shell") => &SHELLS,
             ("forge", _, "protocol") => &["ssh", "https"],
-            ("forge", _, "type") => &["github", "gitlab", "git", "gitea", "codeberg"],
+            ("forge", _, "type") => &[
+                "github",
+                "gitlab",
+                "git",
+                "azure-devops",
+                "gitea",
+                "codeberg",
+            ],
             (_, "import", "type") => &["forgemap"],
             (_, "list", "format") => &["auto", "pretty", "path", "slug", "json", "yaml"],
             ("config", "migrate", "format") => &["yaml", "json"],
@@ -89,7 +96,7 @@ fn decorate(cmd: Command, parent: &str) -> Command {
         }
         match id {
             "out" | "path" | "dir" => arg.value_hint(ValueHint::DirPath),
-            "config" => arg.value_hint(ValueHint::FilePath),
+            "config" | "file" => arg.value_hint(ValueHint::FilePath),
             _ => arg,
         }
     })

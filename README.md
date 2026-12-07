@@ -27,7 +27,7 @@ That's it. Every repo lands at a predictable `<root>/<forge.dir>/<namespace…>/
 - **🗂️ Predictable layout** — every clone goes to `<root>/<forge.dir>/<namespace…>/<repo>`, configured once. GitLab and Git forges support nested namespaces within the scan depth limit.
 - **🚪 Flexible slug syntax** — `owner/repo`, `forge:group/sub/repo`, full HTTPS URLs (a pasted GitLab `…/repo/-/merge_requests/1` still resolves to the repo), or SSH (`git@…:…`, `ssh://…`).
 - **🔍 List & fuzzy search** — `forgemap list` shows every local repo, `forgemap list <term>` filters by owner or repo name; `cd`, `path` and `open` take the same fuzzy terms.
-- **🤖 Forge-aware** — `type: 'github'` shells out to `gh`, `type: 'gitlab'` to `glab` (subgroups included); `type: 'git'` uses plain `git clone` with no extra dependencies.
+- **🤖 Forge-aware** — `type: 'github'` shells out to `gh`, `type: 'gitlab'` to `glab` (subgroups included); `type: 'git'` and `type: 'azure-devops'` use plain `git clone` with no extra dependencies.
 - **🔁 Mass sync + status** — `forgemap sync` fetches every clone in parallel, `forgemap status` shows branch / dirty / ahead / behind per repo — narrow either to given owners or forges with a repeatable `--filter`.
 - **📥 Import existing trees** — `forgemap import <path>` adopts a folder already laid out as `<server>/<owner>/<repo>`, reconciles each repo against its git remote (spotting moved or deleted remotes), and derives a config.
 - **🧹 Safe cleanup** — `forgemap cleanup` deletes long-idle clones, `forgemap delete <slug>` drops a single one — both only when it is clean, fully pushed, free of stashed work, and still on its remote, so nothing unbacked-up is ever lost.
@@ -89,7 +89,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, clone, cd, path, list, pick, open, sync/status, import, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, grep, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
 
 ### Create a repository
 
@@ -99,6 +99,14 @@ forgemap create lab:team/sub/tool --template builtin:rails --internal
 ```
 
 Create defaults to private and clones into the configured layout. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#create-a-repository) for templates and remote-only creation.
+
+### Fork a repository
+
+```sh
+forgemap fork github:team/tool           # clones your fork, adds the original as `upstream`
+```
+
+An existing fork is reused. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#fork-a-repository).
 
 ### Clone & jump
 
@@ -113,12 +121,18 @@ forgemap clone https://github.com/foo/bar --ssh   # SSH remote, whatever form th
 forgemap clone owner/a https://github.com/owner/b git@gitlab.com:group/c.git   # several at once, 4 in parallel
 forgemap clone owner/a owner/b --sequential   # one at a time, prompts allowed
 forgemap clone owner/a --branch next   # check out another branch, one repo only
+forgemap clone owner/a --submodules     # also fetch submodules, recursively
+forgemap clone owner/a --shallow        # only the latest commit, to read the current files
+forgemap clone owner/a --partial        # full history, file contents on demand, to work in a large repo
+forgemap clone owner/a --no-hooks       # skip the hooks of your user-level config
 
 forgemap cd kirchDev/laravel-pbac        # exact slug → direct cd
 forgemap cd laravel                      # fuzzy single match → direct cd
 forgemap cd kirch                        # multiple matches → interactive picker
 forgemap cd                              # no arg → picker over every clone
 ```
+
+When nothing matches, the error names every searched root and the config file. Without a config, forgemap searches only the current directory, and the error gives the path of the global config file in which to set `root`.
 
 ### Print a path — `path`
 
@@ -130,6 +144,8 @@ code "$(forgemap path forgemap)"         # feed any tool that takes a directory
 ```
 
 Prints where a repo lives — or *would* live, if it isn't cloned yet, which makes it useful for scripting a clone target. An exact `owner/repo` never touches the disk, so a strict slug always wins over a fuzzy match; ambiguous fuzzy terms error with the candidate list rather than guessing.
+
+`cd`, `path`, `open`, `pick` and `profile show` prefer an exact repository name: `forgemap cd skills` goes to the only repo called `skills`, whatever else matches fuzzily. If several repos have that name, only those are offered. Upper and lower case are ignored on GitHub and GitLab, but not on plain Git forges.
 
 ### List, search and pick on demand
 
@@ -148,12 +164,13 @@ Install the repository's `skills/forgemap` directory in your agent's skill direc
 
 Every command accepts `--format json` and `--format yaml`. For example, `forgemap list --worktrees --format json` reports registered checkouts, and `forgemap clone --list --forge github --format yaml` lists uncloned repositories. Existing scripts can keep using `forgemap path --cloned <slug>` for plain path output. Use stderr for diagnostics and check the exit code even when stdout contains a structured report.
 
-### Open a repository folder or web page
+### Open a repository folder, web page or editor
 
 ```bash
 forgemap open kirchDev/laravel-pbac      # exact slug
 forgemap open laravel                    # fuzzy single match → same folder
 forgemap open                            # current checkout, including a linked worktree
+forgemap open --editor laravel           # open the checkout in $VISUAL or $EDITOR
 forgemap open --web                      # open the current repository’s forge page
 forgemap open --print gitlab:org/app      # print the URL, even before cloning
 ```
@@ -161,6 +178,7 @@ forgemap open --print gitlab:org/app      # print the URL, even before cloning
 - **WSL** → launches `explorer.exe` against `\\wsl$\<distro>\…`, Explorer opens the folder
 - **macOS** → `open <path>` (Finder)
 - **Linux** → `xdg-open <path>`
+- **`--editor`** → runs `$VISUAL`, then `$EDITOR`, with the checkout path and waits for it
 
 ### Mass operations across every clone
 
@@ -179,13 +197,53 @@ forgemap status --format json        # structured for jq + scripts
 forgemap status --format json --filter kirchDev --filter TitusKirch
 
 forgemap status --no-cache           # rescan the disk instead of using the cached tree
+
+forgemap exec -- git log -1 --oneline   # run a program in every repo, one after the other
+forgemap exec --filter kirchDev --concurrency 4 -- pnpm test   # exit 1 if any repo fails
+
+forgemap grep 'old-api.example.com'  # find text in the tracked files of every repo
+forgemap grep --regex --ignore-case 'todo|fixme' --filter kirchDev
 ```
 
-`--filter` works on `status`, `sync` and `list`. It matches an **owner** or a **forge name** exactly (case-insensitive) — unlike `--query`, which is fuzzy.
+`--filter` works on `status`, `sync`, `exec`, `grep`, `stats` and `list`. It matches an **owner** or a **forge name** exactly (case-insensitive) — unlike `--query`, which is fuzzy.
 
-`status`, `sync` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
+`status`, `sync`, `exec`, `grep` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
 
-All tree output (`status`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
+All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
+
+### Tag and freeze repos
+
+```bash
+forgemap tag add work kirchDev/forgemap   # without a slug: the current repo
+forgemap tag remove work kirchDev/forgemap
+forgemap tag show kirchDev/forgemap       # tags and frozen state
+forgemap status --tag work --tag oss      # repos with any of these tags
+
+forgemap freeze kirchDev/forgemap         # leave this repo as it is
+forgemap unfreeze kirchDev/forgemap
+```
+
+`--tag` works on `list`, `status`, `sync`, `exec`, `grep`, `stats` and `cleanup`. Tags are exact and case-sensitive. `sync --pull`, `cleanup`, `move --all` and `validate --fix` skip a frozen repo and say so. Both are stored in the local Git config of the clone, so they are not shared between machines. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#tag-and-freeze-repositories).
+
+### See what uses the disk — `stats`
+
+```bash
+forgemap stats                       # repos and disk usage per forge and owner, largest first
+forgemap stats --filter kirchDev     # one owner; --forge and --query work too
+forgemap stats --format json         # sizes as whole bytes
+```
+
+The size is the disk space used below the main checkout, with `.git`, ignored files and worktrees inside it. If a folder cannot be read, its size is unknown, the totals are marked incomplete and the command exits 1. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#see-what-uses-the-disk).
+
+### Back up and restore the list — `backup`, `restore`
+
+```bash
+forgemap backup ~/dotfiles/repos.json    # record host, namespace and name of every clone
+forgemap restore ~/dotfiles/repos.json   # clone what is missing, after one confirmation
+forgemap restore repos.json --yes        # unattended
+```
+
+The file holds no URLs, credentials or local paths, so it works on a machine with another root. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#move-the-collection-to-another-machine).
 
 ### Adopt an existing layout — `import`
 
@@ -210,7 +268,7 @@ forgemap cleanup --days 540          # idle threshold in days (default 365)
 forgemap cleanup --include-dirty --include-unpushed --include-stashed   # also delete repos with local-only work (lost!)
 ```
 
-A repo is only deleted when it is idle for `--days`+ days (by last **local** commit), has a clean working tree, has nothing unpushed, has no stashed work, **and** its remote still exists — so everything removed is provably backed up. Repos without a remote (or with a gone/unreachable one) are never touched; empty owner directories left behind are pruned automatically. Both deletion commands inspect linked worktrees for uncommitted changes and detached HEADs for unpushed commits. External worktrees require `--include-worktrees`, which removes them through Git. Dirty or unpushed work still requires its own override. An unreadable worktree blocks deletion. Deletion needs an explicit typed `yes` (or `--yes`).
+A repo is only deleted when it is idle for `--days`+ days (by last **local** commit), has a clean working tree, has nothing unpushed, has no stashed work, **and** its remote still exists — so everything removed is provably backed up. Repos without a remote (or with a gone/unreachable one) are never touched; empty owner directories left behind are pruned automatically. Both deletion commands inspect linked worktrees for uncommitted changes and detached HEADs for unpushed commits. External worktrees require `--include-worktrees`, which removes them through Git. Dirty or unpushed work still requires its own override. An unreadable worktree blocks deletion. So does submodule data or another checkout inside the repo, which no flag overrides. Deletion needs an explicit typed `yes` (or `--yes`).
 
 ### Drop one repo — `delete`
 
@@ -254,7 +312,7 @@ forgemap validate --fix              # confirm local origin-to-layout moves
 forgemap validate --fix --agents --yes  # carry sessions and skip the prompt
 ```
 
-Validates the schema, required CLI tools (`git` always, `gh` when a `type: 'github'` forge is configured, `glab` when a `type: 'gitlab'` one is), each CLI's auth status, that the configured root exists, and that no directory under a forge dir is sitting there without a git repo in it.
+Validates the schema, required CLI tools (`git` always, `gh` when a `type: 'github'` forge is configured, `glab` when a `type: 'gitlab'` one is), each CLI's auth status, that every configured root exists, and that no directory under a forge dir is sitting there without a git repo in it.
 
 ### Shell integration & completion
 
@@ -336,13 +394,15 @@ The config is discovered by walking **up** from your current directory (so `forg
 
 | Key                  | What it controls                                                                                          |
 | :------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `root`               | Base directory for all clones. Relative paths resolve against the config file's directory.                |
+| `root`               | Base directory for all clones of forges without a `root` of their own. Relative paths resolve against the config file's directory. |
 | `defaultForge`       | Forge alias used when a slug is just `owner/repo` (no host or forge prefix).                              |
-| `protocol`           | Optional. `'ssh'` or `'https'` — the clone protocol for every forge without a `protocol` of its own. Unset, `git` forges clone over SSH and `github` / `gitlab` leave it to `gh` / `glab`. |
-| `forges.<name>.type` | `'github'` (shells out to `gh`), `'gitlab'` (shells out to `glab`, namespaces may nest) or `'git'` (plain `git clone`). `gitea` / `codeberg` reserved. |
+| `protocol`           | Optional. `'ssh'` or `'https'` — the clone protocol for every forge without a `protocol` of its own. Unset, `git` and `azure-devops` forges clone over SSH and `github` / `gitlab` leave it to `gh` / `glab`. |
+| `forges.<name>.type` | `'github'` (shells out to `gh`), `'gitlab'` (shells out to `glab`, namespaces may nest), `'git'` (plain `git clone`) or `'azure-devops'` (plain `git clone`, layout `organization/project/repository`). `gitea` / `codeberg` reserved. |
 | `forges.<name>.host` | Hostname, optionally with the web/HTTPS port (`git.example.test:8443`), used to map full URLs and build the clone URL. The port goes into HTTPS URLs and `GITLAB_HOST`, never into an SSH target — set a non-standard SSH port in `~/.ssh/config`. |
-| `forges.<name>.dir`  | Subdirectory under `root` where this forge's clones live.                                                 |
-| `forges.<name>.protocol` | Optional. `'ssh'` or `'https'` for this forge (`git`, `github`, `gitlab`), overriding the top-level `protocol`. Whatever form the slug takes — `owner/repo`, HTTPS or SSH URL — the clone uses it. Override per call with `--ssh` / `--https`; precedence is flag → forge → top-level. |
+| `forges.<name>.root` | Optional. Base directory for this forge, for example on a second disk. Overrides the top-level `root`. See [several roots](docs/2.guides/1.configure-a-forge.md#keep-a-forge-in-another-root). |
+| `forges.<name>.dir`  | Subdirectory under the root where this forge's clones live. The directories of two forges should not be the same or nested. This is an error as soon as a forge sets its own `root`, and a warning of `validate` otherwise. |
+| `forges.<name>.protocol` | Optional. `'ssh'` or `'https'` for this forge (`git`, `azure-devops`, `github`, `gitlab`), overriding the top-level `protocol`. Whatever form the slug takes — `owner/repo`, HTTPS or SSH URL — the clone uses it. Override per call with `--ssh` / `--https`; precedence is flag → forge → top-level. |
+| `hooks`              | Optional. Programs to run in new checkouts, by host and namespace. Only read from your user-level config. See [the guide](docs/2.guides/1.configure-a-forge.md#run-hooks-after-cloning). |
 
 </details>
 
@@ -352,7 +412,7 @@ The config is discovered by walking **up** from your current directory (so `forg
 ```
 <root>/
 └── <forge.dir>/
-    └── <namespace…>/   # one level on GitHub, nested GitLab subgroups
+    └── <namespace…>/   # one level on GitHub, two on Azure DevOps, nested GitLab subgroups
         └── <repo>/
 ```
 

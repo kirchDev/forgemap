@@ -123,3 +123,48 @@ fn json_and_yaml_describe_the_same_results() {
         assert_eq!(actual, expected, "{args:?}");
     }
 }
+
+#[test]
+fn a_failed_lookup_names_the_searched_root_and_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let lookups = [
+        vec!["path", "absent"],
+        vec!["path", "--cloned", "absent"],
+        vec!["path", "--cloned", "team/absent"],
+        vec!["cd", "absent", "--format", "json"],
+        vec!["open", "absent"],
+        vec!["pick", "absent"],
+        vec!["pick", "--worktrees"],
+    ];
+    let check = |expected: &str| {
+        for args in &lookups {
+            let out = cli(&dir, args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), expected, "{args:?}");
+        }
+    };
+    let global = dir.join(".config/forgemap/forgemap.config.yaml");
+    check(&format!(
+        "No matching repos in {}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}\n",
+        dir.display(),
+        global.display()
+    ));
+
+    let root = dir.join("projects");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::write(&global, "root: ~/projects\n").unwrap();
+    check(&format!(
+        "No matching repos in {} (config: {})\n",
+        root.display(),
+        global.display()
+    ));
+
+    fs::create_dir_all(root.join("comGithub/team/tool/.git")).unwrap();
+    let found = cli(&dir, &["path", "tool"]);
+    assert!(found.status.success());
+    let out = cli(&dir, &["list", "absent"]);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+}

@@ -24,6 +24,11 @@
       "$ref": "#/$defs/profile",
       "description": "Exact Git key and value pairs authorized in the user-level forgemap config."
     },
+    "hooks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/hook" },
+      "description": "Programs to run in new checkouts, in this order. Only read from the user-level forgemap config."
+    },
     "forges": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/forge" }
@@ -41,6 +46,29 @@
       "additionalProperties": false,
       "properties": { "dir": { "type": "string", "minLength": 1 } }
     },
+    "hook": {
+      "type": "object",
+      "required": ["host", "run"],
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "pattern": "^[^/@]+$",
+          "description": "Real host of origin, not a forge or SSH alias."
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^[^/]+(/[^/]+)*$",
+          "description": "Limit the hook to this owner or group path and everything below it."
+        },
+        "run": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "description": "Program and its arguments, run without a shell in the new checkout."
+        }
+      }
+    },
     "namespace": {
       "type": "object",
       "additionalProperties": false,
@@ -54,7 +82,16 @@
       "required": ["type", "host", "dir"],
       "additionalProperties": false,
       "properties": {
-        "type": { "enum": ["github", "gitlab", "git", "gitea", "codeberg"] },
+        "type": {
+          "enum": [
+            "github",
+            "gitlab",
+            "git",
+            "azure-devops",
+            "gitea",
+            "codeberg"
+          ]
+        },
         "host": { "type": "string" },
         "webBase": {
           "type": "string",
@@ -69,6 +106,10 @@
             "pattern": "^[a-zA-Z0-9._][a-zA-Z0-9._-]*$"
           },
           "description": "Explicit SSH host aliases for this forge."
+        },
+        "root": {
+          "type": "string",
+          "description": "Base directory for this forge. Overrides the global root."
         },
         "dir": { "type": "string" },
         "profile": { "type": "string" },

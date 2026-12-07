@@ -1,10 +1,12 @@
 use crate::{
     config::{Loaded, flag, strarg},
-    git::{git, remote},
+    git::{checkout_path, git, remote},
     layout::{self, Repo},
+    tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
+use serde_json::json;
 use std::{
     ffi::OsStr,
     fs,
@@ -22,6 +24,7 @@ struct Tree {
     inspection_failed: bool,
     dirty: bool,
     detached: bool,
+    submodules: bool,
 }
 struct Evaluation {
     repo: Repo,
@@ -77,9 +80,37 @@ impl Tree {
                 &["log", "HEAD", "--not", "--remotes", "-1", "--format=%H"],
             )?
             .is_empty();
+        self.submodules = has_submodules(p)?;
         Ok(())
     }
 }
+
+/// Whether .git holds submodule data, also of a submodule that was deinitialized
+/// or belongs to another branch. It can hold commits that exist nowhere else.
+fn has_submodules(checkout: &Path) -> Result<bool> {
+    let modules = checkout_path(
+        checkout,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "modules",
+        ],
+    )?;
+    Ok(modules.try_exists()? && contains_file(&modules)?)
+}
+
+/// Removing submodule data by hand can leave empty folders, which hold no work.
+fn contains_file(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || contains_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn evaluate(repo: Repo, cutoff: Option<i64>) -> Result<Option<Evaluation>> {
     let p = &repo.path;
     if git(p, &["rev-parse", "--is-inside-work-tree"])
@@ -172,6 +203,12 @@ impl Evaluation {
                 tree.path.display()
             ));
         }
+        let submodules = paths(|t| t.submodules);
+        if !submodules.is_empty() {
+            return Some(format!(
+                "submodule data in {submodules}, which may hold commits that exist nowhere else"
+            ));
+        }
         if !flag(a, "include-worktrees") {
             let external = paths(|t| t.external);
             if !external.is_empty() {
@@ -196,6 +233,20 @@ impl Evaluation {
         }
         None
     }
+    /// Find checkouts that deletion would remove although none of the other checks
+    /// looked at them. Walks every folder, so it runs after the cheaper checks.
+    fn nested_gate(&self) -> Option<String> {
+        let inspected: Vec<_> = self.trees.iter().map(|t| t.path.clone()).collect();
+        let check = || -> Result<()> {
+            let root = self.repo.path.canonicalize()?;
+            let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
+            for dir in std::iter::once(&root).chain(external) {
+                crate::worktrees::ensure_no_nested_checkouts(dir, &inspected)?;
+            }
+            Ok(())
+        };
+        check().err().map(|e| e.to_string())
+    }
     fn check_remote(&self, ctx: &Loaded) -> Option<String> {
         let Ok(slug) = layout::parse_remote(&self.origin) else {
             return Some("remote unreachable".into());
@@ -207,18 +258,24 @@ impl Evaluation {
             .host
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
+            && !(f.is_azure() && slug.matches_host(f))
         {
             return Some("remote unreachable".into());
         }
-        match remote(f, &format!("{}/{}", slug.owner, slug.name), &self.origin) {
+        let Ok((owner, name)) = slug.address_for(f) else {
+            return Some("remote unreachable".into());
+        };
+        match remote(f, &format!("{owner}/{name}"), &self.origin) {
             Ok(Some(_)) => None,
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),
         }
     }
-    fn remove(&self, ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    /// Returns false if the repository stays because it is frozen. A `delete` names
+    /// one repository and ignores that state.
+    fn remove(&self, ctx: &Loaded, a: &ArgMatches, keep_frozen: bool) -> Result<bool> {
         // Re-evaluate after confirmation. A user may have changed a checkout while the prompt was open.
-        let current = layout::scan(ctx)?
+        let current = layout::scan_quietly(ctx)?
             .repos
             .into_iter()
             .find(|r| {
@@ -229,8 +286,15 @@ impl Evaluation {
             })
             .context("Repository moved or left the configured layout")?;
         let now = evaluate(current, None)?.context("Repository changed")?;
-        if let Some(reason) = now.local_gate(a).or_else(|| now.check_remote(ctx)) {
+        if let Some(reason) = now
+            .local_gate(a)
+            .or_else(|| now.check_remote(ctx))
+            .or_else(|| now.nested_gate())
+        {
             bail!("Kept {}: {reason}", self.repo.path.display())
+        }
+        if keep_frozen && tags::frozen(&self.repo.path)? {
+            return Ok(false);
         }
         for t in now.trees.iter().filter(|t| t.external) {
             remove_worktree(
@@ -240,7 +304,8 @@ impl Evaluation {
             )?;
         }
         fs::remove_dir_all(&self.repo.path)?;
-        layout::invalidate()
+        layout::invalidate()?;
+        Ok(true)
     }
 }
 fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
@@ -370,7 +435,7 @@ pub fn empties(ctx: &Loaded) -> Result<Vec<PathBuf>> {
     }
     let mut out = vec![];
     for f in ctx.cfg.forges.values() {
-        visit(&ctx.root()?.join(&f.dir), 0, &mut out)?;
+        visit(&ctx.forge_dir(f)?, 0, &mut out)?;
     }
     Ok(out)
 }
@@ -434,7 +499,10 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             if e.stashes == 1 { "" } else { "es" }
         ));
     }
-    let blocker = e.check_remote(ctx).or_else(|| e.local_gate(a));
+    let blocker = e
+        .check_remote(ctx)
+        .or_else(|| e.local_gate(a))
+        .or_else(|| e.nested_gate());
     details.retain(|d| {
         !blocker.as_ref().is_some_and(|b| {
             b == d
@@ -457,7 +525,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        e.remove(ctx, a)?;
+        e.remove(ctx, a, false)?;
         prune(ctx)?;
         deleted = true;
     }
@@ -473,14 +541,19 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .as_secs() as i64;
     let mut candidates = vec![];
     let mut kept = vec![];
-    let repos = layout::matches(layout::cached(ctx, !flag(a, "no-cache"))?, a, None);
+    let repos = tags::select(layout::cached(ctx, a)?, a, None)?;
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
-        Ok(
-            evaluate(r.clone(), Some(now - i64::from(days) * 86400))?.map(|e| {
-                let reason = e.local_gate(a).or_else(|| e.check_remote(ctx));
-                (e, reason)
-            }),
-        )
+        let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
+            return Ok(None);
+        };
+        let reason = if tags::frozen(&r.path)? {
+            Some("frozen".into())
+        } else {
+            e.local_gate(a)
+                .or_else(|| e.check_remote(ctx))
+                .or_else(|| e.nested_gate())
+        };
+        Ok(Some((e, reason)))
     });
     let mut failures = vec![];
     for (repo, result) in repos.iter().zip(results) {
@@ -532,7 +605,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !kept.is_empty() {
         writeln!(
             out,
-            "{} idle repo(s) kept (not safe to delete):",
+            "{} idle repo(s) kept (frozen or not safe to delete):",
             kept.len()
         )?;
         for (e, mut reason) in kept {
@@ -584,10 +657,18 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !candidates.is_empty() && !confirm(a, "Type \"yes\" to delete these repositories locally")? {
         return crate::output::result(a, report);
     }
+    let mut deleted = vec![];
     for e in candidates {
-        e.remove(ctx, a)?;
+        let path = e.repo.path.to_str();
+        if e.remove(ctx, a, true)? {
+            deleted.push(json!(path));
+        } else {
+            writeln!(out, "Kept {}: frozen", e.repo.path.display())?;
+            let kept = report["kept"].as_array_mut().unwrap();
+            kept.push(json!({"path":path,"reason":"frozen"}));
+        }
     }
     prune(ctx)?;
-    report["deleted"] = report["candidates"].clone();
+    report["deleted"] = json!(deleted);
     crate::output::result(a, report)
 }

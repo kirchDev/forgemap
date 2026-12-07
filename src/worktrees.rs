@@ -142,7 +142,7 @@ fn context(ctx: &Loaded) -> Result<Repo> {
 
 /// Match registered checkout paths to a configured forge, preferring the main checkout.
 pub fn layout_parent(ctx: &Loaded, trees: &[Checkout]) -> Result<Option<Repo>> {
-    let repos = layout::scan(ctx)?.repos;
+    let repos = layout::scan_quietly(ctx)?.repos;
     Ok(trees.iter().find_map(|tree| {
         repos
             .iter()
@@ -197,7 +197,8 @@ fn select<'a>(
 pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
     if Path::new(query).is_absolute() {
         let path = Path::new(query).canonicalize()?;
-        for repo in layout::scan(ctx)?.repos {
+        let layout = layout::scan_quietly(ctx)?;
+        for repo in &layout.repos {
             if let Ok(trees) = records(&repo.path)
                 && let Some(tree) = trees.iter().find(|t| t.path == path)
                 && tree.accessible(&git_common(&repo.path)?)
@@ -205,13 +206,28 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
                 return Ok(path);
             }
         }
+        layout.report_unavailable(None);
         bail!("Path is not a configured checkout");
     }
     if let Some((slug, branch)) = query.split_once('@')
         && slug.contains('/')
         && !slug.contains("://")
     {
-        let repo = layout::locate(ctx, slug, true)?;
+        // An Azure DevOps name may contain @ itself.
+        if let Ok(repo) = layout::locate(ctx, query, true) {
+            return Ok(repo.path);
+        }
+        let (repo, branch) = match layout::locate(ctx, slug, true) {
+            Ok(repo) => (repo, branch),
+            Err(error) => query
+                .match_indices('@')
+                .skip(1)
+                .find_map(|(i, _)| {
+                    let repo = layout::locate(ctx, &query[..i], true).ok()?;
+                    Some((repo, &query[i + 1..]))
+                })
+                .ok_or(error)?,
+        };
         let trees = records(&repo.path)?;
         let common = git_common(&repo.path)?;
         let tree = trees
@@ -221,7 +237,7 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
         ensure!(tree.accessible(&common), "Worktree is inaccessible");
         return Ok(tree.path.clone());
     }
-    Ok(layout::locate(ctx, query, true)?.path)
+    Ok(layout::locate_named(ctx, query, true)?.path)
 }
 
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -372,6 +388,7 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         None
     };
     let directory = worktree_dir(ctx, repo)?;
+    crate::config::check_placement(&directory.join(branch))?;
     let metadata = git_common(&repo.path)?;
     let ancestor = directory
         .ancestors()
@@ -451,7 +468,12 @@ impl Checkout {
 pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
-    let repos = layout::matches(layout::scan(ctx)?.repos, a, strarg(a, "query"));
+    let query = strarg(a, "query");
+    let repos = if command == "pick" {
+        layout::candidates(ctx, query)?
+    } else {
+        crate::tags::select(layout::scan_for(ctx, strarg(a, "forge"))?.repos, a, query)?
+    };
     let paths: HashMap<_, _> = repos
         .iter()
         .filter_map(|r| r.path.canonicalize().ok().map(|p| (p, r)))
@@ -491,6 +513,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     if command == "pick" {
         rows.retain(|(_, tree, common)| tree.accessible(common));
         let index = match rows.len() {
+            0 if repos.is_empty() => return Err(layout::no_match(ctx)?),
             0 => bail!("No matching worktrees"),
             1 => 0,
             _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
