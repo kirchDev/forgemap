@@ -562,6 +562,22 @@ fi""")
                     shutil.rmtree(name)
                 self.assertEqual(self.cli("pick", "--worktrees", "app-docs").stdout, docs + "\n")
 
+    def test_git_ignores_the_worktree_config_without_its_extension(self):
+        main, trees, other, stray = self.worktree_layout()
+        (main / ".git/config.worktree").write_text("[core]\n\tbare = true\n")
+        shown = [str(main), str(other), str(stray)]
+        for value, hides in ((None, True), ("false", True), ("true", False)):
+            if value:
+                self.git(main, "config", "extensions.worktreeConfig", value)
+            with self.subTest(extension=value):
+                usable = self.git(main, "rev-parse", "--is-bare-repository") == "false"
+                self.assertEqual(usable, hides)
+                self.assertEqual(self.cli("list").stdout.splitlines() == shown, hides)
+        # The value for this checkout wins over the shared one.
+        self.git(main, "config", "core.bare", "true")
+        (main / ".git/config.worktree").write_text("[core]\n\tbare = false\n")
+        self.assertEqual(self.cli("list").stdout.splitlines(), shown)
+
     def lines_of(self, text):
         rows = [re.match(r"([ │├└─]*)(.*)", line).groups() for line in text.splitlines() if line]
         return [(len(indent), text) for indent, text in rows]
@@ -720,6 +736,37 @@ fi""")
                         self.assertIn("error: Multiple matching worktrees", out.stderr)
                     else:
                         self.assertEqual(out.stderr, "")
+
+    def test_the_shell_function_works_with_set_u(self):
+        main, trees, *_ = self.worktree_layout()
+        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        for shell in ("bash", "zsh"):
+            exe = shutil.which(shell)
+            if not exe:
+                continue
+            wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
+            for line, cwd, error in [
+                ("fm", main, "Usage:"),
+                ("fm cd", main, "Multiple matching worktrees"),
+                ("fm cd --color", main, "a value is required"),
+                ("fm --color", main, "a value is required"),
+                ("fm --color=never", main, "Usage:"),
+                ("fm --color never cd", main, "Multiple matching worktrees"),
+                ("fm wt", main, "Multiple matching worktrees"),
+                ("fm clone", main, ""),
+                ("fm cd app-docs", trees["docs"], None),
+                ("fm wt inner", trees["inner"], None),
+            ]:
+                with self.subTest(shell=shell, line=line):
+                    out = subprocess.run([exe, "-c", f"{wrapper}\nset -u\n{line}\npwd"], cwd=main, env=self.env,
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                    for text in ("unbound variable", "parameter not set"):
+                        self.assertNotIn(text, out.stderr)
+                    self.assertEqual(out.stdout.splitlines()[-1:], [str(cwd)], out.stderr)
+                    if error is None:
+                        self.assertEqual(out.stderr, "")
+                    else:
+                        self.assertIn(error, out.stdout + out.stderr)
 
     def test_listing_starts_no_git_process_for_a_repository(self):
         main, trees, *_ = self.worktree_layout()
@@ -1289,6 +1336,26 @@ echo "${{2#repos/}}" """)
         self.assertIn("— frozen", self.cli("cleanup", "--dry-run").stdout)
         self.cli("delete", "team/frozen", "--yes")
         self.assertFalse(frozen.exists())
+
+    def test_cleanup_reports_the_real_path_of_a_late_freeze(self):
+        late = self.repo("comGithub/team/la\x1b[2Jte", "https://github.com/team/late")
+        self.tool("gh", f"""
+test ! -e "$HOME/checked" || git -C "{late}" config forgemap.frozen true
+touch "$HOME/checked"
+echo "${{2#repos/}}" """)
+        for format in ("json", "yaml", None):
+            with self.subTest(format=format):
+                (self.home / "checked").unlink(missing_ok=True)
+                self.git(late, "config", "forgemap.frozen", "false")
+                out = self.cli("cleanup", "--yes", *(["--format", format] if format else []))
+                people = out.stderr if format else out.stdout
+                self.assertIn("la\\u{1b}[2Jte: frozen\n", people)
+                self.assertNotIn("\x1b", people)
+                if format == "json":
+                    self.assertEqual(json.loads(out.stdout)["kept"], [{"path": str(late), "reason": "frozen"}])
+                elif format == "yaml":
+                    self.assertNotIn("u{1b}", out.stdout)
+                self.assertTrue(late.exists())
 
     def test_cleanup_deletes_only_tagged_repositories(self):
         self.tool("gh", 'echo "${2#repos/}"')

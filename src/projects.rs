@@ -65,27 +65,35 @@ fn usable(checkout: &Path) -> bool {
         && !bare(&dir)
 }
 
-/// The last `core.bare` in the files that Git itself writes it to.
+/// Whether Git's own files make this a bare repository.
 fn bare(dir: &Path) -> bool {
-    let mut core = false;
-    let mut bare = false;
-    for file in ["config", "config.worktree"] {
-        let text = fs::read(dir.join(file)).unwrap_or_default();
-        for line in String::from_utf8_lossy(&text).lines() {
-            let mut line = line.trim();
-            if let Some((section, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
-                core = section.trim().eq_ignore_ascii_case("core");
-                line = rest.trim();
-            }
-            let line = line.split(['#', ';']).next().unwrap_or_default();
-            let (name, value) = line.split_once('=').unwrap_or((line, "true"));
-            if core && name.trim().eq_ignore_ascii_case("bare") {
-                let value = value.trim().trim_matches('"').to_ascii_lowercase();
-                bare = ["true", "yes", "on", "1"].contains(&value.as_str());
-            }
+    let config = dir.join("config");
+    let local = switch(&config, "extensions", "worktreeConfig")
+        .unwrap_or_default()
+        .then(|| switch(&dir.join("config.worktree"), "core", "bare"));
+    let bare = local.flatten().or_else(|| switch(&config, "core", "bare"));
+    bare.unwrap_or_default()
+}
+
+/// The last value of a setting that is on or off, without included files.
+fn switch(file: &Path, section: &str, name: &str) -> Option<bool> {
+    let text = fs::read(file).ok()?;
+    let mut inside = false;
+    let mut found = None;
+    for line in String::from_utf8_lossy(&text).lines() {
+        let mut line = line.trim();
+        if let Some((header, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            inside = header.trim().eq_ignore_ascii_case(section);
+            line = rest.trim();
+        }
+        let line = line.split(['#', ';']).next().unwrap_or_default();
+        let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+        if inside && key.trim().eq_ignore_ascii_case(name) {
+            let value = value.trim().trim_matches('"').to_ascii_lowercase();
+            found = Some(["true", "yes", "on", "1"].contains(&value.as_str()));
         }
     }
-    bare
+    found
 }
 
 pub fn same(a: &Path, b: &Path) -> bool {

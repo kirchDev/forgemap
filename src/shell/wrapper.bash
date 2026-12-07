@@ -12,22 +12,22 @@ FORGEMAP_WRAPPER() {
     esac
   done
   # Put the command first if --color is in front of it.
-  local color="" name="$1"
-  case "$1" in
-    --color) color="--color=$2" name="$3" ;;
-    --color=*) color="$1" name="$2" ;;
+  local color="" name="${1-}"
+  case "${1-}" in
+    --color) color="--color=${2-}" name="${3-}" ;;
+    --color=*) color="${1-}" name="${2-}" ;;
   esac
   case "$color:$name" in
     --color=*:cd|--color=*:wt|--color=*:worktree|--color=*:clone)
-      [ "$1" != "--color" ] || shift
+      [ "${1-}" != "--color" ] || shift
       shift 2
       set -- "$name" "$color" "$@"
       ;;
   esac
-  if [ "$1" = "cd" ]; then
+  if [ "${1-}" = "cd" ]; then
     shift
     local target code=0
-    case "$#:$1" in
+    case "$#:${1-}" in
       0:*|1:--color=*|2:--color) target=$(command forgemap pick --worktrees "$@") || code=$? ;;
       *) target=$(command forgemap path --cloned "$@") || code=$? ;;
     esac
@@ -35,7 +35,7 @@ FORGEMAP_WRAPPER() {
     [ -z "$target" ] || builtin cd "$target" || return $?
     return "$code"
   fi
-  if [ "$1" = "wt" ] || [ "$1" = "worktree" ]; then
+  if [ "${1-}" = "wt" ] || [ "${1-}" = "worktree" ]; then
     local arg target
     for arg in "$@"; do
       case "$arg" in -h|--help|add|remove) command forgemap "$@"; return $? ;; esac
@@ -44,7 +44,7 @@ FORGEMAP_WRAPPER() {
     [ -n "$target" ] && builtin cd "$target"
     return
   fi
-  if [ "$1" = "clone" ]; then
+  if [ "${1-}" = "clone" ]; then
     local target code=0
     target=$(command forgemap "$@") || code=$?
     if [[ $code == 0 && $target == /* && -e "$target/.git" ]]; then

@@ -675,8 +675,8 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if e.remove(ctx, a, true)? {
             deleted.push(json!(path));
         } else {
-            let path = printable(&e.repo.path.to_string_lossy());
-            writeln!(out, "Kept {path}: frozen")?;
+            let shown = printable(&e.repo.path.to_string_lossy());
+            writeln!(out, "Kept {shown}: frozen")?;
             let kept = report["kept"].as_array_mut().unwrap();
             kept.push(json!({"path":path,"reason":"frozen"}));
         }
