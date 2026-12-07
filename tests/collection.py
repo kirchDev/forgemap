@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 import subprocess
 import tempfile
@@ -1139,12 +1140,61 @@ Get-Content -LiteralPath $PROFILE
         for query in ["ORG/Größe/Tool", "https://dev.azure.com/Org/Größe/_git/tool"]:
             self.assertEqual(self.cli("path", "--cloned", query).stdout, f"{checkout}\n")
 
+    def test_azure_addresses_accept_names_of_every_script(self):
+        base = self.azure_config()
+        for name in ["กลุ่ม", "हिन्दी", "Gro\u0308ße", "A – B", "データ・分析", "it's", "a@b", "wow!", "~old",
+                     "a^b`c", "_x", "-x", "--upload-pack", "x.git"]:
+            part = quote(name)
+            with self.subTest(name=name):
+                for address in [f"https://dev.azure.com/org/{part}/_git/{part}", f"az:org/{name}/{name}",
+                                f"git@ssh.dev.azure.com:v3/org/{part}/{part}",
+                                f"ssh://git@ssh.dev.azure.com/v3/org/{part}/{part}"]:
+                    self.assertEqual(self.cli("path", address).stdout, f"{base}/org/{name}/{name}\n")
+                web = self.cli("open", "--print", f"az:org/{name}/{name}").stdout.strip()
+                self.assertEqual(unquote(web), f"https://dev.azure.com/org/{name}/_git/{name}")
+                self.assertEqual(self.cli("path", web).stdout, f"{base}/org/{name}/{name}\n")
+
+    def test_azure_names_with_an_at_sign_keep_worktree_addresses(self):
+        base = self.azure_config()
+        repo = self.repo(base / "org/R@D/a@b", "git@ssh.dev.azure.com:v3/org/R@D/a@b")
+        tree = self.root / "topic tree"
+        self.git(repo, "worktree", "add", "-qb", "agents/topic", str(tree))
+        for prefix in ["", "az:"]:
+            self.assertEqual(self.cli("path", "--cloned", prefix + "org/R@D/a@b").stdout, f"{repo}\n")
+            self.assertEqual(self.cli("path", "--cloned", prefix + "org/R@D/a@b@agents/topic").stdout, f"{tree}\n")
+        self.cli("path", "--cloned", "az:org/R@D/a@missing", code=1)
+
+    def test_azure_profiles_accept_namespaces_with_encoded_names(self):
+        names = {"My Project": "Space", "Größe": "Letter", "it's": "Quote"}
+        base = self.azure_config(profile="Base", namespaces={f"org/{n}": {"profile": p} for n, p in names.items()})
+        config = self.root / "forgemap.config.json"
+        data = json.loads(config.read_text())
+        data["profiles"] = {p: {"user.name": p} for p in ["Base", *names.values()]}
+        config.write_text(json.dumps(data))
+        checkouts = {}
+        for name, profile in names.items():
+            checkouts[self.repo(base / "org" / name / "app")] = profile
+            checkouts[self.repo(f"outside/{profile}", f"https://org@dev.azure.com/org/{quote(name, safe=chr(39))}/_git/app")] = profile
+        checkouts[self.repo(base / "org/Other/app")] = "Base"
+        self.cli("profile", "apply", "--yes")
+        for checkout, profile in checkouts.items():
+            with self.subTest(checkout=checkout):
+                self.assertEqual(self.git(checkout, "config", "user.name"), profile)
+                report = json.loads(self.cli("profile", "show", "--format=json", cwd=checkout).stdout)
+                self.assertEqual(report["identity"]["profiles"], [profile])
+        for bad in ["org/a*", "org/a[b]", "org/..", "org/a\nb", 'org/a"b']:
+            data["forges"]["az"]["namespaces"] = {bad: {"profile": "Base"}}
+            config.write_text(json.dumps(data))
+            self.assertIn("Invalid namespace prefix", self.cli("profile", "apply", "--yes", code=1).stderr)
+
     def test_azure_addresses_reject_hidden_paths(self):
         self.azure_config()
         names = ["..", ".", "%2e%2e", "%2E.", ".%2e", "%2e", "a%2Fb", "a%2f..%2fb", "a%5Cb", "a\\b",
                  "..\\b", "a%00b", "a%0Ab", "a\tb", ".\t.", "a%7Fb", "a%C2%85b", "a%E2%80%AEb", "%252e%252e",
                  "a%252Fb", "a%25b", "a%2", "a%zz", "a%+1", "a%FF", "", "%20", "%20a", "a%20", ".git", "%2egit",
-                 "a:b", "a%3Ab", "a%2Ab"]
+                 "a:b", "a%3Ab", "a%2Ab", "a.", "a%22b", "a%24b", "a%5Bb", "a%7Cb", "a%C2%A0b", "a%E3%80%80b",
+                 "a%C2%ADb", "a%E2%80%8Bb", "a%E2%80%8Db", "a%E2%81%A6b", "a%EF%B8%8Fb", "a%EF%BB%BFb",
+                 "%E3%85%A4", "a%F0%9F%98%80", "a%F3%A0%81%81"]
         for name in names:
             for address in [f"https://dev.azure.com/org/{name}/_git/app", f"https://dev.azure.com/org/app/_git/{name}/x",
                             f"https://dev.azure.com/org/x/{name}/app/_git/app",

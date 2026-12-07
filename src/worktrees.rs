@@ -213,7 +213,21 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
         && slug.contains('/')
         && !slug.contains("://")
     {
-        let repo = layout::locate(ctx, slug, true)?;
+        // An Azure DevOps name may contain @ itself.
+        if let Ok(repo) = layout::locate(ctx, query, true) {
+            return Ok(repo.path);
+        }
+        let (repo, branch) = match layout::locate(ctx, slug, true) {
+            Ok(repo) => (repo, branch),
+            Err(error) => query
+                .match_indices('@')
+                .skip(1)
+                .find_map(|(i, _)| {
+                    let repo = layout::locate(ctx, &query[..i], true).ok()?;
+                    Some((repo, &query[i + 1..]))
+                })
+                .ok_or(error)?,
+        };
         let trees = records(&repo.path)?;
         let common = git_common(&repo.path)?;
         let tree = trees

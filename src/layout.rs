@@ -46,14 +46,11 @@ impl Repo {
         if !forge.is_azure() {
             return format!("{}.git", self.slug());
         }
-        let mut url = url::Url::parse("https://localhost").unwrap();
-        url.path_segments_mut()
-            .unwrap()
-            .extend(ssh.then_some("v3"))
-            .extend(self.owner.split('/'))
-            .extend((!ssh).then_some("_git"))
-            .push(&self.name);
-        url.path().trim_start_matches('/').to_owned()
+        if ssh {
+            percent_encode(&format!("v3/{}", self.slug()))
+        } else {
+            percent_encode(&format!("{}/_git/{}", self.owner, self.name))
+        }
     }
     pub fn report(&self, path: &Path) -> serde_json::Value {
         serde_json::json!({
@@ -760,7 +757,14 @@ fn parse_address(input: &str, kind: AddressKind) -> Result<Slug> {
     })
 }
 
-fn percent_decode(part: &str) -> Option<String> {
+/// Encode the names in an Azure DevOps path and keep its slashes.
+pub fn percent_encode(path: &str) -> String {
+    let mut url = url::Url::parse("https://localhost").unwrap();
+    url.path_segments_mut().unwrap().extend(path.split('/'));
+    url.path().trim_start_matches('/').to_owned()
+}
+
+pub fn percent_decode(part: &str) -> Option<String> {
     let mut chunks = part.split('%');
     let mut bytes = chunks.next()?.as_bytes().to_vec();
     for chunk in chunks {
@@ -772,6 +776,29 @@ fn percent_decode(part: &str) -> Option<String> {
         bytes.extend(&chunk.as_bytes()[2..]);
     }
     String::from_utf8(bytes).ok()
+}
+
+/// Whether a decoded name is safe as a folder and possible on Azure DevOps.
+pub fn azure_name(name: &str) -> bool {
+    let refused = |c: char| {
+        c.is_control()
+            || (c.is_whitespace() && c != ' ')
+            // Without % a decoded name cannot hide a second encoding.
+            || "%\\/:*?\"<>|;#${},+=[]".contains(c)
+            // Azure DevOps refuses surrogates, so nothing above this plane.
+            || c > '\u{ffff}'
+            // Invisible characters and those that change the text direction.
+            || matches!(c,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{ffff}')
+    };
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name.trim() == name
+        && !name.contains(refused)
 }
 
 /// Read an Azure DevOps address as organization/project and repository.
@@ -796,16 +823,8 @@ fn azure_parts(input: &str, path: &str, scheme: Option<&str>) -> Option<(String,
         (None, [org, project, repo]) => [org, project, repo],
         _ => return None,
     };
-    // Without % a decoded name cannot hide a second encoding.
-    let valid = |name: &String| {
-        !name.is_empty()
-            && !name.starts_with('.')
-            && name.trim() == name
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || " -._&()".contains(c))
-    };
-    let [org, project, repo] = names.map(|part| percent_decode(part).filter(valid));
+    let [org, project, repo] =
+        names.map(|part| percent_decode(part).filter(|name| azure_name(name)));
     Some((format!("{}/{}", org?, project?), repo?))
 }
 

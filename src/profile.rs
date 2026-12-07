@@ -129,7 +129,12 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                 "Unknown profile {name}"
             );
             ensure!(
-                prefix.is_empty() || prefix.split('/').all(identifier),
+                prefix.is_empty()
+                    || prefix.split('/').all(if forge.is_azure() {
+                        layout::azure_name
+                    } else {
+                        identifier
+                    }),
                 "Invalid namespace prefix {prefix}"
             );
             ensure!(
@@ -181,6 +186,8 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
             let ssh = escape(endpoint.host_str().context("Missing forge hostname")?);
             let scope = if prefix.is_empty() {
                 "**".into()
+            } else if forge.is_azure() {
+                format!("{}/**", layout::percent_encode(prefix))
             } else {
                 format!("{prefix}/**")
             };
@@ -608,7 +615,11 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
                 if !matches {
                     continue;
                 }
-                if let Some(n) = selected(f, owner) {
+                let decoded = owner
+                    .to_str()
+                    .filter(|_| f.is_azure())
+                    .and_then(layout::percent_decode);
+                if let Some(n) = selected(f, decoded.as_deref().map_or(owner, Path::new)) {
                     names.insert(n);
                 }
             }
