@@ -85,6 +85,10 @@ jobs:
           code=0
           node node_modules/forgemap/bin/forgemap.mjs no-such-command || code=$?
           test "$code" = 2
+          # A release without the Windows package names another way to install.
+          rm -r "$package"
+          echo '{"name":"forgemap","version":"1.0.0","type":"module","optionalDependencies":{"@kirchdev/forgemap-linux-x64":"1.0.0"}}' > node_modules/forgemap/package.json
+          { node node_modules/forgemap/bin/forgemap.mjs --version 2>&1 || true; } | grep 'cargo install'
 
   node:
     name: Node

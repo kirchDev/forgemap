@@ -297,15 +297,15 @@ impl Install {
             return Some(format!("brew update && brew upgrade {FORMULA}"));
         }
         let manager = self.manager()?;
-        if !platform::REPLACES_RUNNING_PROGRAM && version.is_none() {
-            return Some(match self.kind {
-                Kind::Cargo => "cargo install --locked forgemap".into(),
-                _ => format!("{manager} {}", self.args("latest").join(" ")),
-            });
-        }
         // With no advertised version offline, delegate resolution to the same updater.
+        // Where it cannot run the manager, it names the command with the version.
+        let resolve = if platform::REPLACES_RUNNING_PROGRAM {
+            "forgemap self-update --yes"
+        } else {
+            "forgemap self-update --check"
+        };
         Some(version.map_or_else(
-            || "forgemap self-update --yes".into(),
+            || resolve.into(),
             |v| format!("{manager} {}", self.args(v).join(" ")),
         ))
     }

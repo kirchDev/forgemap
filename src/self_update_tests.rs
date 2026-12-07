@@ -169,7 +169,10 @@ impl Release {
         let digest = self.listed_digest.clone().unwrap_or_else(|| hex(&archive));
         let sums = format!("{digest}  {name}\n").into_bytes();
         let latest = json!({"tag_name": format!("v{LATEST}")});
-        let npm = json!({"version": LATEST});
+        let npm = json!({
+            "version": LATEST,
+            "optionalDependencies": {"@kirchdev/forgemap-win32-x64": LATEST},
+        });
         let (tag, file) = &self.signed_as;
         HashMap::from([
             (
@@ -616,19 +619,9 @@ fn a_managed_install_names_the_command_to_run() {
         "prefix/node_modules/forgemap/bin/forgemap.mjs",
     );
     npm.write("prefix/forgemap.cmd", "");
-    for (kind, fixture, command, offline) in [
-        (
-            "cargo",
-            cargo,
-            "cargo install --locked forgemap@1.1.0",
-            "cargo install --locked forgemap",
-        ),
-        (
-            "npm-global",
-            npm,
-            "npm install -g forgemap@1.1.0",
-            "npm install -g forgemap@latest",
-        ),
+    for (kind, fixture, command) in [
+        ("cargo", cargo, "cargo install --locked forgemap@1.1.0"),
+        ("npm-global", npm, "npm install -g forgemap@1.1.0"),
     ] {
         let release = Release::new();
         let (server, _) = serve(release.publish());
@@ -650,8 +643,45 @@ fn a_managed_install_names_the_command_to_run() {
         let _ = fs::remove_dir_all(fixture.root.join(".cache"));
         let output = fixture.run("--print", "http://127.0.0.1:9", &release.key);
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let offline = "forgemap self-update --check";
         assert!(text.lines().any(|line| line == offline), "{text}");
     }
+}
+
+/// An npm release that went out without the Windows package would not start here.
+#[cfg(windows)]
+#[test]
+fn an_npm_release_without_a_windows_package_is_not_offered() {
+    let npm = Fixture::npm(
+        "prefix/node_modules",
+        "prefix/node_modules/forgemap/bin/forgemap.mjs",
+    );
+    npm.write("prefix/forgemap.cmd", "");
+    let release = Release::new();
+    let mut replies = release.publish();
+    let latest = json!({
+        "version": LATEST,
+        "optionalDependencies": {"@kirchdev/forgemap-linux-x64": LATEST},
+    });
+    replies.insert(
+        "/forgemap/latest".into(),
+        Reply::Body(latest.to_string().into()),
+    );
+    let (server, _) = serve(replies);
+    let found = report(&npm.run("--json", &server, &release.key));
+    assert_eq!(found["outdated"], false);
+    assert!(
+        found["error"]
+            .as_str()
+            .unwrap()
+            .contains("no npm package for Windows")
+    );
+    let output = npm.run("--check", &server, &release.key);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("npm install"));
+    // Nothing is recorded, so no notice names that version either.
+    let output = npm.run("--print", "http://127.0.0.1:9", &release.key);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("npm install"));
 }
 
 // Uses a script that deletes itself. A Windows program cannot do that.

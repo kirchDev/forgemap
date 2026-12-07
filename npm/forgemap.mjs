@@ -30,6 +30,12 @@ let manifest;
 try {
   manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
 } catch {
+  // A release can go out without one platform. Installing it again changes nothing.
+  if (own.optionalDependencies && !own.optionalDependencies[name]) {
+    fail(
+      `forgemap ${own.version} has no npm package for ${platform}. Install it with \`cargo install --locked forgemap\` or from GitHub Releases.`
+    );
+  }
   fail(
     `Missing ${name}. Reinstall forgemap with optional dependencies enabled.`
   );
