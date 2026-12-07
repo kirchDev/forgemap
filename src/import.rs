@@ -184,17 +184,24 @@ pub fn run(a: &ArgMatches) -> Result<()> {
             .max_by_key(|(_, n)| *n)
             .map(|(h, _)| h)
             .unwrap_or_default();
-        let known = configured
+        let target = root.join(&name);
+        let mut known = configured
             .cfg
             .forges
             .iter()
             // A plain Git forge on an Azure DevOps host keeps its own layout.
-            .find(|(_, f)| {
+            .filter(|(_, f)| {
                 f.dir == name
                     && (!f.aliases.is_empty() || [AZURE_HOST, AZURE_SSH_HOST].contains(&&*f.host))
-            });
-        let (key, forge) = if let Some((key, f)) = known {
-            (key.clone(), f.clone())
+            })
+            .collect::<Vec<_>>();
+        // Forges in different roots can use the same directory name.
+        known.sort_by_key(|(_, f)| configured.forge_dir(f).ok().as_ref() != Some(&target));
+        let (key, forge) = if let Some((key, f)) = known.first() {
+            let mut forge = (*f).clone();
+            // The derived config has the imported directory as its root.
+            forge.root = None;
+            ((*key).clone(), forge)
         } else {
             (
                 name.clone(),

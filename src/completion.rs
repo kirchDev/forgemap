@@ -33,7 +33,7 @@ fn candidates(kind: &str) -> anyhow::Result<Vec<CompletionCandidate>> {
         "profile" => values.extend(ctx.cfg.profiles.into_keys()),
         _ => {
             let selected = option_value("--forge");
-            for repo in layout::scan(&ctx)?.repos {
+            for repo in layout::scan_quietly(&ctx)?.repos {
                 if selected.as_ref().is_some_and(|f| f != repo.forge.as_str()) {
                     continue;
                 }

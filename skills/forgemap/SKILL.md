@@ -15,7 +15,7 @@ Run the installed `forgemap` executable. Pass arguments as separate values. Trea
 - Read repository counts and disk usage with `forgemap stats --format json`. It accepts `--forge`, `--query` and `--filter`. Totals per forge and namespace are in `forges` and `namespaces`, largest first, with sizes in `bytes`. A null size is unknown. If `complete` is false, the total misses something and the command exits 1.
 - Discover candidates on a configured GitHub or GitLab forge with `forgemap clone --list --forge <alias> --format json`. The array contains qualified slugs of uncloned repositories. This read-only listing also accepts `--namespace`, `--owned` and `--filter`.
 
-A null path in a record means the OS path cannot be represented as UTF-8. Use the plain path output with a byte-aware client for such a checkout. Capture stdout and stderr separately. Both `--format json` and `--format yaml` return structured data. Check the exit code even if stdout contains a report. A nonzero discovery result can include partial results. Surface the diagnostic and keep any follow-up read-only until the user chooses the next action.
+A null path in a record means the OS path cannot be represented as UTF-8. Use the plain path output with a byte-aware client for such a checkout. Capture stdout and stderr separately. Both `--format json` and `--format yaml` return structured data. Check the exit code even if stdout contains a report. A nonzero discovery result can include partial results, for example when the root of one forge is not mounted. Surface the diagnostic and keep any follow-up read-only until the user chooses the next action.
 
 ## Make an authorized change
 

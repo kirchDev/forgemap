@@ -117,7 +117,8 @@ struct ForgeStats {
 }
 
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let mut scan = layout::scan(ctx)?;
+    // Reports unreadable folders itself, including the root of a forge.
+    let mut scan = layout::scan_quietly(ctx)?;
     scan.unreadable.retain(|folder| folder.may_match(a));
     let repos = layout::matches(scan.repos, a, strarg(a, "query"));
     let sizes = git::pool(&repos, 16, |repo| disk_usage(&repo.path));

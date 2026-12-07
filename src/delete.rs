@@ -281,7 +281,7 @@ impl Evaluation {
     }
     fn remove(&self, ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         // Re-evaluate after confirmation. A user may have changed a checkout while the prompt was open.
-        let current = layout::scan(ctx)?
+        let current = layout::scan_quietly(ctx)?
             .repos
             .into_iter()
             .find(|r| {
@@ -433,7 +433,7 @@ pub fn empties(ctx: &Loaded) -> Result<Vec<PathBuf>> {
     }
     let mut out = vec![];
     for f in ctx.cfg.forges.values() {
-        visit(&ctx.root()?.join(&f.dir), 0, &mut out)?;
+        visit(&ctx.forge_dir(f)?, 0, &mut out)?;
     }
     Ok(out)
 }
@@ -536,7 +536,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .as_secs() as i64;
     let mut candidates = vec![];
     let mut kept = vec![];
-    let repos = layout::matches(layout::cached(ctx, !flag(a, "no-cache"))?, a, None);
+    let repos = layout::matches(layout::cached(ctx, a)?, a, None);
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
         Ok(
             evaluate(r.clone(), Some(now - i64::from(days) * 86400))?.map(|e| {

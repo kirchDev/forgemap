@@ -131,7 +131,7 @@ forgemap cd kirch                        # multiple matches → interactive pick
 forgemap cd                              # no arg → picker over every clone
 ```
 
-When nothing matches, the error names the searched root and the config file. Without a config, forgemap searches only the current directory, and the error gives the path of the global config file in which to set `root`.
+When nothing matches, the error names every searched root and the config file. Without a config, forgemap searches only the current directory, and the error gives the path of the global config file in which to set `root`.
 
 ### Print a path — `path`
 
@@ -294,7 +294,7 @@ forgemap validate --fix              # confirm local origin-to-layout moves
 forgemap validate --fix --agents --yes  # carry sessions and skip the prompt
 ```
 
-Validates the schema, required CLI tools (`git` always, `gh` when a `type: 'github'` forge is configured, `glab` when a `type: 'gitlab'` one is), each CLI's auth status, that the configured root exists, and that no directory under a forge dir is sitting there without a git repo in it.
+Validates the schema, required CLI tools (`git` always, `gh` when a `type: 'github'` forge is configured, `glab` when a `type: 'gitlab'` one is), each CLI's auth status, that every configured root exists, and that no directory under a forge dir is sitting there without a git repo in it.
 
 ### Shell integration & completion
 
@@ -376,12 +376,13 @@ The config is discovered by walking **up** from your current directory (so `forg
 
 | Key                  | What it controls                                                                                          |
 | :------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `root`               | Base directory for all clones. Relative paths resolve against the config file's directory.                |
+| `root`               | Base directory for all clones of forges without a `root` of their own. Relative paths resolve against the config file's directory. |
 | `defaultForge`       | Forge alias used when a slug is just `owner/repo` (no host or forge prefix).                              |
 | `protocol`           | Optional. `'ssh'` or `'https'` — the clone protocol for every forge without a `protocol` of its own. Unset, `git` and `azure-devops` forges clone over SSH and `github` / `gitlab` leave it to `gh` / `glab`. |
 | `forges.<name>.type` | `'github'` (shells out to `gh`), `'gitlab'` (shells out to `glab`, namespaces may nest), `'git'` (plain `git clone`) or `'azure-devops'` (plain `git clone`, layout `organization/project/repository`). `gitea` / `codeberg` reserved. |
 | `forges.<name>.host` | Hostname, optionally with the web/HTTPS port (`git.example.test:8443`), used to map full URLs and build the clone URL. The port goes into HTTPS URLs and `GITLAB_HOST`, never into an SSH target — set a non-standard SSH port in `~/.ssh/config`. |
-| `forges.<name>.dir`  | Subdirectory under `root` where this forge's clones live.                                                 |
+| `forges.<name>.root` | Optional. Base directory for this forge, for example on a second disk. Overrides the top-level `root`. See [several roots](docs/2.guides/1.configure-a-forge.md#keep-a-forge-in-another-root). |
+| `forges.<name>.dir`  | Subdirectory under the root where this forge's clones live. The directories of two forges must not be the same or nested. |
 | `forges.<name>.protocol` | Optional. `'ssh'` or `'https'` for this forge (`git`, `azure-devops`, `github`, `gitlab`), overriding the top-level `protocol`. Whatever form the slug takes — `owner/repo`, HTTPS or SSH URL — the clone uses it. Override per call with `--ssh` / `--https`; precedence is flag → forge → top-level. |
 
 </details>

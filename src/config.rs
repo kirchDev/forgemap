@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
     io::{IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
@@ -39,6 +39,9 @@ pub struct Forge {
     pub host: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Overrides the global root for this forge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
     pub dir: String,
     #[serde(rename = "webBase", skip_serializing_if = "Option::is_none")]
     pub web_base: Option<String>,
@@ -124,8 +127,53 @@ impl Default for Config {
         }
     }
 }
+/// Resolve symbolic links in the part of a path that exists.
+fn physical(path: &Path) -> PathBuf {
+    for dir in path.ancestors() {
+        if let (Ok(mut real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
+            for part in rest.components() {
+                if part == Component::ParentDir {
+                    real.pop();
+                } else {
+                    real.push(part);
+                }
+            }
+            return real;
+        }
+    }
+    path.to_owned()
+}
+
 impl Config {
-    fn validate_forges(&self) -> Result<()> {
+    /// Relative roots start at `base`, the directory of the config file.
+    fn forge_root(&self, base: &Path, forge: &Forge) -> Result<PathBuf> {
+        expand(base, forge.root.as_deref().unwrap_or(&self.root))
+    }
+
+    fn forge_dirs(&self, base: &Path) -> Result<Vec<(&str, PathBuf)>> {
+        self.forges
+            .iter()
+            // `validate` reports an empty dir.
+            .filter(|(_, forge)| !forge.dir.trim().is_empty())
+            .map(|(key, forge)| {
+                let dir = self.forge_root(base, forge)?.join(&forge.dir);
+                Ok((key.as_str(), physical(&dir)))
+            })
+            .collect()
+    }
+
+    fn validate_forges(&self, base: &Path) -> Result<()> {
+        let dirs = self.forge_dirs(base)?;
+        for (i, (key, dir)) in dirs.iter().enumerate() {
+            for (other, taken) in &dirs[..i] {
+                ensure!(
+                    !dir.starts_with(taken) && !taken.starts_with(dir),
+                    "Directories of forges {other} and {key} overlap: {} and {}",
+                    taken.display(),
+                    dir.display()
+                );
+            }
+        }
         let mut aliases = BTreeMap::new();
         for (key, forge) in &self.forges {
             ensure!(
@@ -271,7 +319,7 @@ impl Loaded {
                 cfg.forges = Config::default().forges;
             }
         }
-        cfg.validate_forges()?;
+        cfg.validate_forges(&dir)?;
         Ok(Self {
             cfg,
             file,
@@ -279,15 +327,33 @@ impl Loaded {
             source,
         })
     }
+    /// The global root. A forge may override it, so use `forge_dir` to find repositories.
     pub fn root(&self) -> Result<PathBuf> {
-        let root = &self.cfg.root;
-        let p = if let Ok(r) = root.strip_prefix("~") {
-            home()?.join(r)
-        } else {
-            self.dir.join(root)
-        };
-        Ok(std::path::absolute(p)?)
+        expand(&self.dir, &self.cfg.root)
     }
+    pub fn forge_root(&self, forge: &Forge) -> Result<PathBuf> {
+        self.cfg.forge_root(&self.dir, forge)
+    }
+    /// The directory that holds the namespaces of a forge.
+    pub fn forge_dir(&self, forge: &Forge) -> Result<PathBuf> {
+        Ok(self.forge_root(forge)?.join(&forge.dir))
+    }
+    /// The distinct roots in use, in forge order.
+    pub fn roots(&self) -> Result<IndexSet<PathBuf>> {
+        self.cfg
+            .forges
+            .values()
+            .map(|forge| self.forge_root(forge))
+            .collect()
+    }
+}
+fn expand(base: &Path, root: &Path) -> Result<PathBuf> {
+    let path = if let Ok(rest) = root.strip_prefix("~") {
+        home()?.join(rest)
+    } else {
+        base.join(root)
+    };
+    Ok(std::path::absolute(path)?)
 }
 pub fn print_json(value: Value) -> Result<()> {
     let mut out = std::io::stdout().lock();
@@ -496,7 +562,8 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         }
         _ => unreachable!(),
     }
-    serde_json::from_value::<Config>(after.clone())?.validate_forges()?;
+    let base = p.parent().context("missing parent")?;
+    serde_json::from_value::<Config>(after.clone())?.validate_forges(base)?;
     if tty
         && !flag(a, "yes")
         && !dialoguer::Confirm::new()
@@ -533,8 +600,14 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
             let text = fs::read_to_string(&p)?;
             let before = read(&p, &text)?;
             let mut after = before.clone();
+            let existing = Config::deserialize(&before)?;
+            let base = std::path::absolute(dir)?;
+            let mut taken = existing.forge_dirs(&base)?;
+            // Without a forges mapping these are the defaults, which an added forge replaces.
+            taken.retain(|(key, _)| before["forges"].get(key).is_some());
             for (k, f) in &cfg.forges {
-                if after["forges"].get(k).is_none() {
+                let target = physical(&existing.forge_root(&base, f)?.join(&f.dir));
+                if after["forges"].get(k).is_none() && taken.iter().all(|(_, d)| *d != target) {
                     after["forges"][k] = json!(f);
                     for name in f.profile_names() {
                         if after["profiles"].get(name).is_none() {
@@ -547,7 +620,7 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
                     }
                 }
             }
-            Config::deserialize(&after)?.validate_forges()?;
+            Config::deserialize(&after)?.validate_forges(&base)?;
             return write_changes(&p, &text, &before, &after);
         }
         ensure!(
@@ -556,7 +629,7 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
             p.display()
         );
     }
-    cfg.validate_forges()?;
+    cfg.validate_forges(&std::path::absolute(dir)?)?;
     write_new(cfg, &target, force)
 }
 fn write_new(cfg: &Config, target: &Path, force: bool) -> Result<()> {

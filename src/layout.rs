@@ -1,4 +1,4 @@
-use crate::config::{Forge, Loaded, global_dir, home, strarg};
+use crate::config::{Forge, Loaded, flag, global_dir, home, strarg};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -8,10 +8,11 @@ use nucleo_matcher::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, HashMap, VecDeque},
     env, fs,
     io::{ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::SystemTime,
 };
 
@@ -96,7 +97,7 @@ impl Repo {
             return Ok(self);
         }
         let mut layout = Layout::default();
-        let base = ctx.root()?.join(&forge.dir);
+        let base = ctx.forge_dir(forge)?;
         walk(
             &mut layout,
             &self.forge,
@@ -114,6 +115,8 @@ pub struct Layout {
     pub repos: Vec<Repo>,
     pub hints: Vec<(PathBuf, String)>,
     pub unreadable: Vec<Unreadable>,
+    /// The forges whose root could not be read, with a message.
+    pub unavailable: Vec<(String, String)>,
 }
 /// A folder the scan could not look into. It may be a repo or hold some.
 pub struct Unreadable {
@@ -152,6 +155,42 @@ impl Unreadable {
 fn slashed(path: &Path) -> String {
     path.to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+impl Layout {
+    /// Name the forges that are missing from this result and make the command exit 1.
+    /// A command limited to one forge does not depend on the others.
+    pub fn report_unavailable(&self, only: Option<&str>) {
+        let mut reported = REPORTED.lock().unwrap();
+        for (forge, message) in &self.unavailable {
+            if only.is_none_or(|key| key == forge) && reported.insert(message.clone()) {
+                eprintln!("{message}");
+            }
+        }
+    }
+}
+
+/// Whether a scan of this process had to leave out a forge.
+pub fn incomplete() -> bool {
+    !REPORTED.lock().unwrap().is_empty()
+}
+
+/// With several roots, one of them may be on a disk that is not mounted. A forge
+/// directory that does not exist yet is an empty forge. A config with only the
+/// global root creates that root on demand.
+pub fn check_root(ctx: &Loaded, key: &str) -> Result<()> {
+    if ctx.cfg.forges.values().all(|f| f.root.is_none()) {
+        return Ok(());
+    }
+    let forge = &ctx.cfg.forges[key];
+    let root = ctx.forge_root(forge)?;
+    let result = match fs::read_dir(ctx.forge_dir(forge)?) {
+        Err(e) if e.kind() == ErrorKind::NotFound => fs::metadata(&root).map(drop),
+        other => other.map(drop),
+    };
+    result.with_context(|| format!("Cannot read forge {key} in root {}", root.display()))
 }
 fn inspect(
     out: &mut Layout,
@@ -284,7 +323,8 @@ fn walk(out: &mut Layout, alias: &str, base: &Path, target: Option<&Path>) {
 /// The scanner starts at the configured forge directory, skips symlink entries,
 /// and stops descending when it reaches a checkout.
 pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
-    let base = ctx.root()?.join(&ctx.cfg.forges[&repo.forge].dir);
+    check_root(ctx, &repo.forge)?;
+    let base = ctx.forge_dir(&ctx.cfg.forges[&repo.forge])?;
     for path in repo.path.ancestors().take_while(|p| p.starts_with(&base)) {
         if path != base && path.is_symlink() {
             bail!(
@@ -312,10 +352,32 @@ pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
 }
 
 pub fn scan(ctx: &Loaded) -> Result<Layout> {
+    scan_for(ctx, None)
+}
+
+/// Scan for a command with a `--forge` option.
+pub fn scan_for(ctx: &Loaded, forge: Option<&str>) -> Result<Layout> {
+    let layout = scan_quietly(ctx)?;
+    layout.report_unavailable(forge);
+    Ok(layout)
+}
+
+/// For lookups of one exact checkout, which do not depend on the other forges.
+pub fn scan_quietly(ctx: &Loaded) -> Result<Layout> {
     let mut out = Layout::default();
     for (alias, f) in &ctx.cfg.forges {
+        if let Err(error) = check_root(ctx, alias) {
+            out.unreadable.push(Unreadable {
+                forge: alias.clone(),
+                path: ctx.forge_root(f)?,
+                error: error.root_cause().to_string(),
+                folder: String::new(),
+            });
+            out.unavailable.push((alias.clone(), format!("{error:#}")));
+            continue;
+        }
         let first_hint = out.hints.len();
-        walk(&mut out, alias, &ctx.root()?.join(&f.dir), None);
+        walk(&mut out, alias, &ctx.forge_dir(f)?, None);
         // Validate previews the first few diagnostics in directory order.
         out.hints[first_hint..].sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -324,14 +386,16 @@ pub fn scan(ctx: &Loaded) -> Result<Layout> {
 #[derive(Serialize, Deserialize)]
 struct Cache {
     version: u32,
-    root: PathBuf,
+    dirs: Vec<PathBuf>,
     forges: String,
     written: u64,
     repos: Vec<Repo>,
 }
-pub fn cached(ctx: &Loaded, enabled: bool) -> Result<Vec<Repo>> {
-    if !enabled {
-        return Ok(scan(ctx)?.repos);
+pub fn cached(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
+    // A root can disappear while the cache is fresh, and a partial scan is never cached.
+    let mut keys = ctx.cfg.forges.keys();
+    if flag(a, "no-cache") || keys.any(|key| check_root(ctx, key).is_err()) {
+        return Ok(scan_for(ctx, strarg(a, "forge"))?.repos);
     }
     let ttl = env::var("FORGEMAP_CACHE_TTL_MS")
         .ok()
@@ -347,7 +411,12 @@ fn cache_home() -> Result<PathBuf> {
 }
 
 pub fn cached_in(ctx: &Loaded, base: &Path, ttl_ms: u64) -> Result<Vec<Repo>> {
-    let root = ctx.root()?;
+    let dirs = ctx
+        .cfg
+        .forges
+        .values()
+        .map(|forge| ctx.forge_dir(forge))
+        .collect::<Result<Vec<_>>>()?;
     let forges = serde_json::to_string(&ctx.cfg.forges)?;
     let dir = base.join("forgemap");
     let file = dir.join("scan-native-v1.json");
@@ -357,22 +426,23 @@ pub fn cached_in(ctx: &Loaded, base: &Path, ttl_ms: u64) -> Result<Vec<Repo>> {
     if let Some(c) = fs::read(&file)
         .ok()
         .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
-        && c.version == 2
-        && c.root == root
+        && c.version == 3
+        && c.dirs == dirs
         && c.forges == forges
         && now.checked_sub(c.written).is_some_and(|age| age < ttl_ms)
     {
         return Ok(c.repos);
     }
     let c = Cache {
-        version: 2,
-        root,
+        version: 3,
+        dirs,
         forges,
         written: now,
         repos: scan(ctx)?.repos,
     };
     // A JSON cache cannot round-trip native paths that are not UTF-8.
-    if c.root.to_str().is_none() || c.repos.iter().any(|repo| repo.path.to_str().is_none()) {
+    let mut paths = c.dirs.iter().chain(c.repos.iter().map(|repo| &repo.path));
+    if paths.any(|path| path.to_str().is_none()) {
         return Ok(c.repos);
     }
     fs::create_dir_all(&dir)?;
@@ -435,8 +505,17 @@ pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
     scored.into_iter().map(|(_, r)| r).collect()
 }
 pub fn no_match(ctx: &Loaded) -> Result<anyhow::Error> {
-    let root = ctx.root()?;
-    let root = root.display();
+    no_match_in(ctx, &ctx.roots()?)
+}
+fn no_match_in<'a>(
+    ctx: &Loaded,
+    roots: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<anyhow::Error> {
+    let root = roots
+        .into_iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     Ok(if let Some(file) = &ctx.file {
         anyhow!("No matching repos in {root} (config: {})", file.display())
     } else {
@@ -527,6 +606,10 @@ pub fn tree(items: &[(Repo, String)]) {
 }
 pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut rows = matches(scan(ctx)?.repos, a, strarg(a, "query"));
+    let mut slugs = HashMap::new();
+    for repo in &rows {
+        *slugs.entry(repo.slug()).or_insert(0) += 1;
+    }
     if let Some(n) = strarg(a, "limit") {
         rows.truncate(n.parse()?);
     }
@@ -537,7 +620,11 @@ pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
         "slug" => {
             for r in rows {
-                println!("{}", r.slug());
+                if slugs[&r.slug()] > 1 {
+                    println!("{}", r.qualified());
+                } else {
+                    println!("{}", r.slug());
+                }
             }
         }
         "path" => {
@@ -845,7 +932,7 @@ impl Slug {
             forge: alias.to_owned(),
             owner: owner.into(),
             name: name.into(),
-            path: ctx.root()?.join(&f.dir).join(owner).join(name),
+            path: ctx.forge_dir(f)?.join(owner).join(name),
         })
     }
 }
@@ -869,27 +956,29 @@ pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
         if !cloned {
             return result?.with_local_spelling(ctx);
         }
-        let repos = scan(ctx)?.repos;
+        let layout = scan_quietly(ctx)?;
         if let Ok(expected) = &result
-            && let Some(repo) = expected.find_in(ctx, &repos)?
+            && let Some(repo) = expected.find_in(ctx, &layout.repos)?
         {
             return Ok(repo);
         }
-        let expected = if slug.alias.is_some() || slug.host.is_some() {
-            Some(result?)
-        } else {
-            None
-        };
-        let requested = |r: &Repo| match &expected {
-            Some(repo) => (repo.forge == r.forge).then(|| repo.slug()),
-            None => slug
-                .address_for(&ctx.cfg.forges[&r.forge])
-                .ok()
-                .map(|(owner, name)| format!("{owner}/{name}")),
+        if slug.alias.is_some() || slug.host.is_some() {
+            let forge = result?.forge;
+            check_root(ctx, &forge)?;
+            return Err(no_match_in(
+                ctx,
+                [&ctx.forge_root(&ctx.cfg.forges[&forge])?],
+            )?);
+        }
+        layout.report_unavailable(None);
+        let requested = |r: &Repo| {
+            let (owner, name) = slug.address_for(&ctx.cfg.forges[&r.forge]).ok()?;
+            Some(format!("{owner}/{name}"))
         };
         return pick(
             ctx,
-            &repos
+            &layout
+                .repos
                 .into_iter()
                 .filter(|r| {
                     requested(r).is_some_and(|slug| {

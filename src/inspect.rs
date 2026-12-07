@@ -10,7 +10,7 @@ use std::{env, path::Path, process::Command};
 pub fn info(a: &ArgMatches) -> Result<()> {
     let config = match Loaded::load(a) {
         Ok(ctx) => {
-            json!({"source":ctx.source,"file":ctx.file.as_deref().and_then(Path::to_str),"root":ctx.root()?.to_str(),"forges":ctx.cfg.forges.iter().map(|(k,f)|json!({"name":k,"type":f.kind,"dir":f.dir})).collect::<Vec<_>>(),"error":null})
+            json!({"source":ctx.source,"file":ctx.file.as_deref().and_then(Path::to_str),"root":ctx.root()?.to_str(),"forges":ctx.cfg.forges.iter().map(|(k,f)|Ok(json!({"name":k,"type":f.kind,"dir":f.dir,"root":ctx.forge_root(f)?.to_str()}))).collect::<Result<Vec<_>>>()?,"error":null})
         }
         Err(e) => {
             json!({"source":"error","file":null,"root":null,"forges":[],"error":e.to_string()})
@@ -33,6 +33,15 @@ pub fn info(a: &ArgMatches) -> Result<()> {
             config["file"].as_str().unwrap_or("none"),
             config["root"].as_str().unwrap_or("unknown")
         );
+        for forge in config["forges"].as_array().into_iter().flatten() {
+            if forge["root"] != config["root"] {
+                println!(
+                    "  root      {} ({})",
+                    forge["root"].as_str().unwrap_or("unknown"),
+                    forge["name"].as_str().unwrap_or_default()
+                );
+            }
+        }
         if let Some(e) = config["error"].as_str() {
             eprintln!("{e}");
         }
@@ -75,15 +84,17 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             format!("\"{def}\" is not in forges"),
         )
     }
-    let root = ctx.root()?.display().to_string();
-    if ctx.root()?.exists() {
-        push("root directory", "ok", root)
-    } else {
-        push(
-            "root directory",
-            "fail",
-            format!("{root} does not exist (mkdir -p it or fix root in config)"),
-        )
+    for path in ctx.roots()? {
+        let root = path.display();
+        if path.exists() {
+            push("root directory", "ok", root.to_string())
+        } else {
+            push(
+                "root directory",
+                "fail",
+                format!("{root} does not exist (mkdir -p it or fix root in config)"),
+            )
+        }
     }
     for (cmd, kind, url) in [
         ("git", "", "https://git-scm.com/"),
@@ -143,7 +154,10 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
         }
     }
-    let layout = layout::scan(ctx)?;
+    let layout = layout::scan_quietly(ctx)?;
+    for (_, message) in &layout.unavailable {
+        push("layout", "fail", message.clone());
+    }
     for warning in crate::profile::validate(ctx, &layout.repos) {
         push("Git profiles", "warn", warning);
     }

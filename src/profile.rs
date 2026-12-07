@@ -147,7 +147,7 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                         .all(|c| c.is_ascii_alphanumeric() || b"-.:[]".contains(&c)),
                 "Invalid profile forge host"
             );
-            let root = ctx.root()?;
+            let root = ctx.forge_root(forge)?;
             let root = root.canonicalize().unwrap_or(root);
             let path = root.join(&forge.dir).join(prefix);
             let path = path
@@ -569,12 +569,12 @@ struct Description {
 
 fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
     let common = crate::worktrees::git_common(repo)?.canonicalize()?;
-    let root = ctx.root()?;
-    let root = root.canonicalize().unwrap_or(root);
     let mut warnings = Vec::new();
     let mut names = BTreeSet::new();
     let mut managed = false;
     for forge in ctx.cfg.forges.values() {
+        let root = ctx.forge_root(forge)?;
+        let root = root.canonicalize().unwrap_or(root);
         if let Some(owner) = common
             .strip_prefix(root.join(&forge.dir))
             .ok()

@@ -478,7 +478,7 @@ fn captured(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<(bool,
 
 /// Create the missing parents of a destination. Returns the folders this call
 /// made, deepest first, and leaves out any that another process made meanwhile.
-fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
     let parent = path.parent().unwrap();
     let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
     let mut created = Vec::new();
@@ -854,7 +854,7 @@ pub fn status(r: &Repo) -> Result<Value> {
 }
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
     Ok(layout::matches(
-        layout::cached(ctx, !flag(a, "no-cache"))?,
+        layout::cached(ctx, a)?,
         a,
         strarg(a, "query"),
     ))

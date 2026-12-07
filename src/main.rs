@@ -113,4 +113,7 @@ fn main() {
         eprintln!("{err:#}");
         std::process::exit(1)
     }
+    if layout::incomplete() {
+        std::process::exit(1)
+    }
 }

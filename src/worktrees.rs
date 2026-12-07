@@ -142,7 +142,7 @@ fn context(ctx: &Loaded) -> Result<Repo> {
 
 /// Match registered checkout paths to a configured forge, preferring the main checkout.
 pub fn layout_parent(ctx: &Loaded, trees: &[Checkout]) -> Result<Option<Repo>> {
-    let repos = layout::scan(ctx)?.repos;
+    let repos = layout::scan_quietly(ctx)?.repos;
     Ok(trees.iter().find_map(|tree| {
         repos
             .iter()
@@ -197,7 +197,8 @@ fn select<'a>(
 pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
     if Path::new(query).is_absolute() {
         let path = Path::new(query).canonicalize()?;
-        for repo in layout::scan(ctx)?.repos {
+        let layout = layout::scan_quietly(ctx)?;
+        for repo in &layout.repos {
             if let Ok(trees) = records(&repo.path)
                 && let Some(tree) = trees.iter().find(|t| t.path == path)
                 && tree.accessible(&git_common(&repo.path)?)
@@ -205,6 +206,7 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
                 return Ok(path);
             }
         }
+        layout.report_unavailable(None);
         bail!("Path is not a configured checkout");
     }
     if let Some((slug, branch)) = query.split_once('@')
@@ -455,7 +457,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     let repos = if command == "pick" {
         layout::candidates(ctx, query)?
     } else {
-        layout::matches(layout::scan(ctx)?.repos, a, query)
+        layout::matches(layout::scan_for(ctx, strarg(a, "forge"))?.repos, a, query)
     };
     let paths: HashMap<_, _> = repos
         .iter()

@@ -140,7 +140,7 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
         );
     }
 
-    let mut seen: HashSet<_> = layout::scan(ctx)?
+    let mut seen: HashSet<_> = layout::scan_for(ctx, selected)?
         .repos
         .into_iter()
         .map(|r| r.identity(ctx))

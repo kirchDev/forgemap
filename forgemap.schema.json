@@ -79,6 +79,10 @@
           },
           "description": "Explicit SSH host aliases for this forge."
         },
+        "root": {
+          "type": "string",
+          "description": "Base directory for this forge. Overrides the global root."
+        },
         "dir": { "type": "string" },
         "profile": { "type": "string" },
         "worktrees": { "$ref": "#/$defs/worktrees" },

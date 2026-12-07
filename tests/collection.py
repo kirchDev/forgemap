@@ -1180,6 +1180,187 @@ exec /usr/bin/git "$@\"""")
         self.cli("open", "--editor", "team/project")
         self.assertTrue((self.home / "edited").exists())
 
+    def several_roots(self, **extra):
+        (self.root / "disk").mkdir()
+        (self.root / "main").mkdir()
+        config = {"root": "main", "defaultForge": "hub", "forges": {
+            "hub": {"type": "git", "host": "git.example", "dir": "src"},
+            "work": {"type": "git", "host": "git.example", "dir": "src", "root": "disk"},
+            **extra,
+        }}
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        return config
+
+    def test_each_forge_uses_its_own_root(self):
+        self.several_roots()
+        origin = "git@git.example:team/tool.git"
+        ours = self.repo("main/src/team/tool", origin)
+        theirs = self.repo("disk/src/team/tool", origin)
+        only = self.repo("disk/src/team/only", "git@git.example:team/only.git")
+        # A forge is never looked up in the root of another one.
+        self.repo("main/other/team/stray")
+        self.assertEqual(
+            self.cli("list", "--format", "slug").stdout.splitlines(),
+            ["hub:team/tool", "team/only", "work:team/tool"],
+        )
+        rows = json.loads(self.cli("status", "--format", "json").stdout)
+        self.assertEqual({r["localPath"] for r in rows}, {str(ours), str(theirs), str(only)})
+        self.assertIn("Would fetch work:team/tool", self.cli("sync", "--dry-run").stdout)
+        for query, path in [("work:team/tool", theirs), ("team/tool", ours), ("only", only)]:
+            self.assertEqual(self.cli("path", "--cloned", query).stdout.strip(), str(path))
+        self.assertEqual(
+            self.cli("path", "work:team/new").stdout.strip(), str(self.root / "disk/src/team/new")
+        )
+        for args in [("path", "--cloned"), ("path",), ("clone",)]:
+            self.assertIn("Multiple forges match", self.cli(*args, origin, code=1).stderr)
+        report = json.loads(self.cli("validate", "--json").stdout)
+        self.assertEqual(
+            [c["message"] for c in report["checks"] if c["name"] == "root directory"],
+            [str(self.root / "main"), str(self.root / "disk")],
+        )
+        self.assertNotIn("origin layout", {c["name"] for c in report["checks"]})
+        self.assertIn(f"{self.root / 'disk'} (work)", self.cli("info").stdout)
+        missed = self.cli("path", "--cloned", "absent", code=1).stderr
+        self.assertIn(f"No matching repos in {self.root / 'main'}, {self.root / 'disk'} (", missed)
+        missed = self.cli("path", "--cloned", "work:team/absent", code=1).stderr
+        self.assertIn(f"No matching repos in {self.root / 'disk'} (", missed)
+
+        self.tool("git", 'for last; do :; done; echo "$last" > "$HOME/target"; exit 1')
+        self.cli("clone", "work:team/new", code=1)
+        self.assertEqual(
+            (self.home / "target").read_text().strip(), str(self.root / "disk/src/team/new")
+        )
+
+    def test_a_missing_root_is_reported_while_the_others_are_read(self):
+        self.several_roots()
+        kept = self.repo("main/src/team/tool", "git@git.example:team/tool.git")
+        self.repo("disk/src/team/away", "git@git.example:team/away.git")
+        self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 2)
+        (self.root / "disk").rename(self.root / "unmounted")
+        problem = f"Cannot read forge work in root {self.root / 'disk'}"
+        for broken in ("missing", "a file"):
+            with self.subTest(root=broken):
+                for args in [("list", "--format", "json"), ("status", "--format", "json"),
+                             ("status", "--worktrees", "--format", "json")]:
+                    out = self.cli(*args, code=1)
+                    self.assertEqual([r["repo"] for r in json.loads(out.stdout)], ["tool"], args)
+                    self.assertEqual(out.stderr.count(problem), 1, args)
+                out = self.cli("sync", "--dry-run", code=1)
+                self.assertIn("Would fetch team/tool", out.stdout)
+                self.assertIn(problem, out.stderr)
+                out = self.cli("exec", "--", "pwd", code=1)
+                self.assertIn(str(kept), out.stdout)
+                self.assertIn(problem, out.stderr)
+                fuzzy = self.cli("path", "--cloned", "too", code=1)
+                self.assertEqual(fuzzy.stdout.strip(), str(kept))
+                self.assertIn(problem, fuzzy.stderr)
+                self.assertIn(problem, self.cli("path", "--cloned", "work:team/away", code=1).stderr)
+                stats = self.cli("stats", "--format", "json", code=1)
+                self.assertFalse(json.loads(stats.stdout)["complete"])
+                self.assertIn(str(self.root / "disk"), stats.stderr)
+                for command in (("status",), ("status", "--no-cache"), ("stats",)):
+                    self.assertEqual(self.cli(*command, "--forge", "hub").stderr, "")
+                # An exact lookup does not depend on the other forge.
+                for query in ("team/tool", "hub:team/tool", str(kept)):
+                    self.assertEqual(self.cli("path", "--cloned", query).stderr, "")
+                self.assertIn(problem, self.cli("validate", "--json", code=1).stdout)
+                self.assertIn(problem, self.cli("clone", "work:team/new", code=1).stderr)
+                self.assertFalse((self.root / "disk").is_dir())
+            (self.root / "disk").write_text("")
+        (self.root / "disk").unlink()
+        (self.root / "unmounted").rename(self.root / "disk")
+        self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 2)
+
+    def test_cd_enters_a_match_while_another_root_is_missing(self):
+        self.several_roots()
+        kept = self.repo("main/src/team/tool")
+        (self.root / "disk").rmdir()
+        binary = Path(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        (self.tools / "forgemap").symlink_to(binary)
+        out = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c",
+             'eval "$(command forgemap shell-init bash)"; forgemap cd too; echo $?; pwd; '
+             'forgemap cd absent; echo $?; pwd'],
+            env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(out.stdout.splitlines(), ["1", str(kept)] * 2, out.stderr)
+
+    def test_overlapping_forge_directories_are_a_config_error(self):
+        (self.root / "link").symlink_to("main")
+        for extra in [{"root": "disk", "dir": "src"}, {"root": "disk", "dir": "src/nested"},
+                      {"root": ".", "dir": "disk"}, {"root": "link", "dir": "src"},
+                      {"root": "gone/../main", "dir": "src"}]:
+            with self.subTest(extra=extra):
+                self.several_roots(third={"type": "git", "host": "other.example", **extra})
+                error = self.cli("list", code=1).stderr
+                self.assertIn("overlap", error)
+                self.assertIn("third", error)
+                shutil.rmtree(self.root / "main")
+                shutil.rmtree(self.root / "disk")
+        self.several_roots()
+        config = self.root / "forgemap.config.json"
+        original = config.read_bytes()
+        self.assertIn("overlap", self.cli(
+            "forge", "add", "third", "--type", "github", "--dir", "src/more", code=1).stderr)
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_scan_cache_distinguishes_relative_forge_roots(self):
+        for name in ("one", "two"):
+            self.repo(f"{name}/disk/src/team/{name}")
+            (self.root / name / "forgemap.config.json").write_text(json.dumps({
+                "root": str(self.root), "defaultForge": "work", "forges": {
+                    "work": {"type": "git", "host": "git.example", "dir": "src", "root": "disk"}}}))
+            rows = json.loads(self.cli("status", "--format", "json", cwd=self.root / name).stdout)
+            self.assertEqual([r["repo"] for r in rows], [name])
+
+    def test_moves_respect_the_root_of_the_destination_forge(self):
+        self.several_roots(lab={"type": "git", "host": "lab.example", "dir": "lab", "root": "disk"})
+        repo = self.repo("main/src/team/tool", "git@lab.example:team/tool.git")
+        (self.root / "disk").rmdir()
+        error = self.cli("move", "hub:team/tool", "--no-remote-check", code=1).stderr
+        self.assertIn(f"Cannot read forge lab in root {self.root / 'disk'}", error)
+        self.assertTrue(repo.is_dir())
+        self.assertFalse((self.root / "disk").exists())
+        (self.root / "disk").mkdir()
+        self.cli("move", "hub:team/tool", "--no-remote-check")
+        self.assertTrue((self.root / "disk/lab/team/tool/.git").is_dir())
+        self.assertEqual(list((self.root / "main/src").iterdir()), [])
+
+    def test_profiles_and_cleanup_follow_the_forge_root(self):
+        config = self.several_roots()
+        config["profiles"] = {"office": {"user.name": "Office"}}
+        config["forges"]["work"]["profile"] = "office"
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        repo = self.repo("disk/src/team/tool")
+        self.cli("profile", "apply", "--yes")
+        self.assertEqual(self.git(repo, "config", "user.name"), "Office")
+        self.assertIn("office", self.cli("profile", "show", "work:team/tool").stdout)
+        empty = self.root / "disk/src/gone"
+        empty.mkdir()
+        self.cli("cleanup", "--yes")
+        self.assertFalse(empty.exists())
+        self.assertTrue(repo.is_dir())
+
+    def test_import_keeps_a_forge_that_already_owns_the_directory(self):
+        self.cli("config", "init")
+        self.repo("comGithub/team/tool", "git@github.com:team/tool.git")
+        self.repo("lab/team/tool", "git@lab.example:team/tool.git")
+        self.cli("import", self.root, "--no-remote-check")
+        state = json.loads(self.cli("config", "show").stdout)["config"]
+        self.assertEqual(list(state["forges"]), ["github", "lab"])
+
+    def test_import_drops_the_root_of_a_known_forge(self):
+        alias = {"type": "git", "host": "git.example", "dir": "src"}
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "first": {**alias, "root": "main", "aliases": ["git-first"]},
+            "second": {**alias, "root": "disk", "aliases": ["git-second"]},
+        }}))
+        repo = self.repo("disk/src/team/tool", "git@git-second:team/tool.git")
+        self.cli("import", self.root / "disk", "--no-remote-check")
+        state = json.loads(self.cli("config", "show", cwd=repo).stdout)["config"]
+        self.assertEqual(state["forges"], {"second": {**alias, "aliases": ["git-second"]}})
+        self.assertEqual(self.cli("list", cwd=repo).stdout.strip(), str(repo))
+
     def test_navigation_and_cache_invalidation(self):
         path = self.repo("comGithub/team/tool")
         self.assertEqual(self.cli("pick", "tool").stdout.strip(), str(path))
@@ -1575,8 +1756,9 @@ exec /usr/bin/git "$@\"""")
             err = self.cli("move", str(outside), "--no-remote-check", code=1).stderr
             self.assertIn(str(outside), err)
             self.assertIn(str(target), err)
+            self.assertIn("between file systems", err)
             self.assertTrue((outside / ".git").is_dir())
-            self.assertFalse(target.exists())
+            self.assertFalse((self.root / "comGithub").exists())
 
     def test_follow_forge_rename_from_inside_repo(self):
         self.cli("config", "init")

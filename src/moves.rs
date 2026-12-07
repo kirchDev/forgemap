@@ -1,7 +1,7 @@
 use crate::{
     agents,
     config::{Loaded, flag, strarg},
-    git::{checkout_command, checkout_git, remote},
+    git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +22,7 @@ pub struct Plan {
 pub fn plan(ctx: &Loaded, r: &Repo, check: bool) -> Result<Option<Plan>> {
     let origin =
         checkout_git(&r.path, &["remote", "get-url", "origin"]).context("no origin remote")?;
-    let forge_dir = ctx.root()?.join(&ctx.cfg.forges[&r.forge].dir);
+    let forge_dir = ctx.forge_dir(&ctx.cfg.forges[&r.forge])?;
     let preferred = r.path.starts_with(forge_dir).then_some(r.forge.as_str());
     let mut to = layout::resolve_remote(ctx, &origin, preferred)?;
     let mut new_url = None;
@@ -46,8 +46,9 @@ pub fn plan(ctx: &Loaded, r: &Repo, check: bool) -> Result<Option<Plan>> {
     if r.path == to.path && new_url.is_none() {
         return Ok(None);
     }
-    let base = ctx.root()?.join(&ctx.cfg.forges[&to.forge].dir);
+    let base = ctx.forge_dir(&ctx.cfg.forges[&to.forge])?;
     if r.path != to.path {
+        layout::check_root(ctx, &to.forge)?;
         check_destination(&base, &r.path, &to.path)?;
         crate::worktrees::nested_to_repair(&r.path)?;
     }
@@ -109,7 +110,11 @@ fn checkout_at(ctx: &Loaded, path: &Path, scanned: &[Repo]) -> Result<Repo> {
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let all = flag(a, "all");
     let dry = flag(a, "dry-run");
-    let repos = layout::scan(ctx)?.repos;
+    let layout = layout::scan_quietly(ctx)?;
+    if all {
+        layout.report_unavailable(None);
+    }
+    let repos = layout.repos;
     let selected = match (all, strarg(a, "repo")) {
         (true, Some(_)) => bail!("Pass either a repo or --all"),
         (true, None) => repos,
@@ -197,7 +202,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     for p in plans {
         p.apply(dry, flag(a, "agents"), &mut out)?;
         if !dry && p.from.path != p.to.path {
-            let base = ctx.root()?.join(&ctx.cfg.forges[&p.from.forge].dir);
+            let base = ctx.forge_dir(&ctx.cfg.forges[&p.from.forge])?;
             for dir in p
                 .from
                 .path
@@ -353,12 +358,34 @@ fn rename_unused(from: &Path, to: &Path) -> Result<()> {
         );
         fs::rename(from, to)
     };
-    result.with_context(|| format!("Could not rename {} to {}", from.display(), to.display()))
+    result.map_err(|error| {
+        let hint = if error.kind() == io::ErrorKind::CrossesDevices {
+            ". The checkout stays where it is, because forgemap does not move between file systems"
+        } else {
+            ""
+        };
+        anyhow::Error::new(error).context(format!(
+            "Could not rename {} to {}{hint}",
+            from.display(),
+            to.display()
+        ))
+    })
 }
 
 fn relocate(from: &Path, to: &Path) -> Result<()> {
+    let created = create_parents(to)?;
+    let moved = rename_checkout(from, to);
+    if moved.is_err() {
+        for dir in created {
+            // Fails on a folder with content, which stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    moved
+}
+
+fn rename_checkout(from: &Path, to: &Path) -> Result<()> {
     let parent = to.parent().context("missing target parent")?;
-    fs::create_dir_all(parent)?;
     // A case-insensitive filesystem resolves either spelling to the same entry.
     // Recase a namespace only if this checkout is its sole occupant. Moving the
     // directory itself preserves its permissions and other metadata.
