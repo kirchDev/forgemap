@@ -9,6 +9,7 @@ mod discovery;
 mod exec;
 mod fork;
 mod git;
+mod grep;
 mod import;
 mod inspect;
 mod install;
@@ -55,6 +56,11 @@ fn run() -> Result<()> {
         "status" => git::statuses(&profile::load(a)?, a),
         "stats" => stats::run(&profile::load(a)?, a),
         "exec" => exec::exec(&profile::load(a)?, a),
+        "grep" => {
+            let code = grep::run(a);
+            update_check::after_run();
+            std::process::exit(code)
+        }
         "sync" => git::sync(&profile::load(a)?, a),
         "validate" => inspect::validate(&Loaded::load(a)?, a),
         "info" => inspect::info(a),

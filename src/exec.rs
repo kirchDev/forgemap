@@ -23,12 +23,12 @@ pub struct Run {
 }
 
 impl Run {
-    fn exit_code(&self) -> Option<i32> {
+    pub fn exit_code(&self) -> Option<i32> {
         self.outcome.as_ref().ok()?.status.code()
     }
 
     /// Why there is no exit code.
-    fn error(&self) -> Option<String> {
+    pub fn error(&self) -> Option<String> {
         match &self.outcome {
             Ok(out) => out
                 .status
@@ -46,12 +46,13 @@ pub fn run(
     repos: &[Repo],
     workers: usize,
     command: &[OsString],
+    env: &[(&str, &str)],
     done: impl FnMut(&Run) + Send,
 ) -> Vec<Run> {
     let indexes: Vec<_> = (0..repos.len()).collect();
     let progress = Mutex::new((0, BTreeMap::new(), Vec::new(), done));
     git::pool(&indexes, workers, |&i| {
-        let outcome = run_one(&repos[i], command).transpose();
+        let outcome = run_one(&repos[i], command, env).transpose();
         let (next, waiting, runs, done) = &mut *progress.lock().unwrap();
         waiting.insert(i, outcome);
         while let Some(outcome) = waiting.remove(next) {
@@ -67,12 +68,15 @@ pub fn run(
     progress.into_inner().unwrap().2
 }
 
-fn run_one(repo: &Repo, command: &[OsString]) -> Result<Option<Output>> {
+fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, &str)]) -> Result<Option<Output>> {
     if git::is_linked(&repo.path)? {
         return Ok(None);
     }
     let mut program = Command::new(&command[0]);
-    program.args(&command[1..]).current_dir(&repo.path);
+    program
+        .args(&command[1..])
+        .current_dir(&repo.path)
+        .envs(env.iter().copied());
     // Set inside a Git hook, these would point every checkout at the hook's repository.
     for key in [
         "GIT_DIR",
@@ -129,7 +133,7 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let repos = git::rows(ctx, a)?;
     // A closed pipe must not decide which repositories the program reaches.
     let mut printed = Ok(());
-    let runs = run(&repos, workers, &command, |run| {
+    let runs = run(&repos, workers, &command, &[], |run| {
         if !structured(a) && printed.is_ok() {
             printed = print(run);
         }

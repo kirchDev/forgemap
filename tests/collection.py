@@ -4101,6 +4101,115 @@ basename "$PWD"
         self.cli("exec", code=2)
         self.cli("exec", "false", code=2)
 
+    def tracked(self, path, files):
+        repo = self.repo(path)
+        for name, content in files.items():
+            (repo / name).write_bytes(content)
+        self.git(repo, "add", "-A")
+        return repo
+
+    def test_grep_searches_tracked_text_in_the_working_tree(self):
+        a = self.tracked("comGithub/team/a", {
+            "code": b"one\na.b --flag\r\naxb\n", "image": b"\0a.b", "gone": b"a.b", ".gitignore": b"ignored",
+        })
+        (a / "code").write_bytes(b"new\n" + (a / "code").read_bytes())
+        (a / "gone").unlink()
+        for name in ("ignored", "untracked"):
+            (a / name).write_text("a.b")
+        self.tracked("comGithub/team/b", {"other": b"A.B\n"})
+        self.tracked("comGithub/other/c", {"-x": b"a.b"})
+        self.git(a, "worktree", "add", "-qb", "topic", self.root / "comGithub/team/linked")
+        out = self.cli("grep", "a.b")
+        self.assertEqual(out.stdout, (
+            "==> github:other/c <==\n-x:1:a.b\n"
+            "==> github:team/a <==\ncode:3:a.b --flag\n"
+        ))
+        self.assertEqual(out.stderr, "")
+        rows = json.loads(self.cli("grep", "--filter", "team", "--format", "json", "--", "--flag").stdout)
+        self.assertEqual(rows, [{"slug": "github:team/a", "path": str(a), "matches": [
+            {"file": "code", "line": 3, "text": "a.b --flag"},
+        ]}])
+        self.assertIn("line: 3", self.cli("grep", "--format", "yaml", "--", "--flag").stdout)
+        self.assertIn("code:4:axb\n", self.cli("grep", "--regex", "a(.)b$").stdout)
+        self.assertEqual(self.cli("grep", "--ignore-case", "a.b", "--query", "team/b").stdout,
+                         "==> github:team/b <==\nother:1:A.B\n")
+
+    def test_grep_exit_codes_tell_no_match_from_failure(self):
+        self.tracked("comGithub/team/a", {"f": b"text\n"})
+        gone = self.tracked("comGithub/team/b", {"f": b"text\n"})
+        out = self.cli("grep", "absent", code=1)
+        self.assertEqual((out.stdout, out.stderr), ("", ""))
+        self.assertEqual(json.loads(self.cli("grep", "absent", "--format", "json", code=1).stdout), [])
+        self.assertIn("No repos selected", self.cli("grep", "text", "--query", "zzz", code=1).stderr)
+        self.assertIn("single line", self.cli("grep", "text\nother", code=2).stderr)
+        self.cli("grep", "text", "--config", "missing.yaml", code=2)
+        self.assertIn("github:team/a: fatal:", self.cli("grep", "--regex", "(", code=2).stderr)
+        # The cached selection still holds the checkout that was removed.
+        shutil.rmtree(gone)
+        out = self.cli("grep", "text", code=2)
+        self.assertEqual(out.stdout, "==> github:team/a <==\nf:1:text\n")
+        self.assertIn("github:team/b: Cannot resolve checkout", out.stderr)
+        self.assertIn("1 of 2", out.stderr)
+
+    def test_grep_fails_if_a_forge_root_is_missing(self):
+        self.several_roots()
+        self.tracked("main/src/team/tool", {"f": b"text\n"})
+        self.tracked("disk/src/team/away", {"f": b"text\n"})
+        (self.root / "disk").rename(self.root / "unmounted")
+        for pattern, found in (("text", "==> hub:team/tool <==\nf:1:text\n"), ("absent", "")):
+            out = self.cli("grep", pattern, code=2)
+            self.assertEqual(out.stdout, found)
+            self.assertIn("Cannot read forge work", out.stderr)
+        self.cli("grep", "text", "--forge", "hub")
+
+    def test_grep_does_not_trust_the_repository(self):
+        marker = self.root / "ran"
+        self.tool("mark", f"echo x >> '{marker}'; cat \"$1\"")
+        sub = self.tracked("served", {"inner": b"text\n"})
+        self.git(sub, "commit", "-qm", "inner")
+        a = self.tracked("comGithub/team/a", {
+            ".gitattributes": b"* diff=evil\n", "f\n\x1b[2J": b"\ttext \x1b]0;title\x07 \xc2\x9b \xff\n",
+        })
+        self.git(a, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", sub, "sub")
+        for key, value in {
+            "core.fsmonitor": "mark", "core.pager": "mark", "pager.grep": "true", "diff.external": "mark",
+            "diff.evil.textconv": "mark", "diff.evil.command": "mark", "submodule.recurse": "true",
+            "color.ui": "always", "grep.column": "true", "grep.patternType": "perl",
+        }.items():
+            self.git(a, "config", key, value)
+        marker.unlink(missing_ok=True)
+        out = self.cli("grep", "text")
+        self.assertEqual(out.stdout, (
+            "==> github:team/a <==\n"
+            "f\\n\\u{1b}[2J:1:\ttext \\u{1b}]0;title\\u{7} \\u{9b} \ufffd\n"
+        ))
+        rows = json.loads(self.cli("grep", "text", "--format=json").stdout)
+        self.assertEqual(rows[0]["matches"][0]["file"], "f\n\x1b[2J")
+        self.assertFalse(marker.exists())
+
+    def test_grep_reports_a_partial_clone_instead_of_downloading(self):
+        served = self.tracked("served", {"missing": b"remote text\n"})
+        self.git(served, "commit", "-qm", "files")
+        self.git(served, "config", "uploadpack.allowFilter", "true")
+        clone = self.root / "comGithub/team/a"
+        clone.parent.mkdir(parents=True)
+        self.git(self.root, "clone", "-q", "--filter=blob:none", "--no-checkout", f"file://{served}", clone)
+        self.git(clone, "read-tree", "HEAD")
+        # Git searches the stored object of such a file, not the working tree.
+        self.git(clone, "update-index", "--assume-unchanged", "missing")
+        (clone / "present").write_text("text\n")
+        self.git(clone, "add", "present")
+        marker = self.root / "fetched"
+        self.tool("serve", f"touch '{marker}'; exec git-upload-pack \"$@\"")
+        self.git(clone, "config", "remote.origin.uploadpack", "serve")
+        out = self.cli("grep", "text", code=2)
+        self.assertEqual(out.stdout, "==> github:team/a <==\npresent:1:text\n")
+        self.assertIn("github:team/a: error: ", out.stderr)
+        self.assertFalse(marker.exists())
+        self.cli("grep", "absent", code=2)
+        self.assertIn("missing:remote text", self.git(clone, "grep", "text"))
+        self.assertTrue(marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

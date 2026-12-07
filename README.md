@@ -89,7 +89,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, grep, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
 
 ### Create a repository
 
@@ -199,11 +199,14 @@ forgemap status --no-cache           # rescan the disk instead of using the cach
 
 forgemap exec -- git log -1 --oneline   # run a program in every repo, one after the other
 forgemap exec --filter kirchDev --concurrency 4 -- pnpm test   # exit 1 if any repo fails
+
+forgemap grep 'old-api.example.com'  # find text in the tracked files of every repo
+forgemap grep --regex --ignore-case 'todo|fixme' --filter kirchDev
 ```
 
-`--filter` works on `status`, `sync`, `exec`, `stats` and `list`. It matches an **owner** or a **forge name** exactly (case-insensitive) — unlike `--query`, which is fuzzy.
+`--filter` works on `status`, `sync`, `exec`, `grep`, `stats` and `list`. It matches an **owner** or a **forge name** exactly (case-insensitive) — unlike `--query`, which is fuzzy.
 
-`status`, `sync`, `exec` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
+`status`, `sync`, `exec`, `grep` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
 
 All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
 

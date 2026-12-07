@@ -27,6 +27,7 @@ pub fn command() -> Command {
         .subcommand(delete())
         .subcommand(exec())
         .subcommand(fork())
+        .subcommand(grep())
         .subcommand(import())
         .subcommand(info())
         .subcommand(list())
@@ -342,6 +343,39 @@ fn exec() -> Command {
                 .value_parser(value_parser!(OsString)),
         )
         .arg(option("concurrency", "Number of repos to run in at once").default_value("1"))
+        .arg(option("forge", "Restrict to a single forge alias"))
+        .arg(
+            option("filter", "Restrict to an owner or forge (repeatable)")
+                .action(ArgAction::Append),
+        )
+        .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(flag("cache", "Use the scanned-repos cache"))
+        .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
+
+fn grep() -> Command {
+    Command::new("grep")
+        .about("Search the tracked text files of every cloned repo")
+        .after_help("Exit codes: 0 for any match, 1 for none, 2 if a search failed")
+        .arg(
+            Arg::new("pattern")
+                .help("Text to find. Put -- before a pattern that starts with a dash")
+                .required(true)
+                .value_parser(value_parser!(OsString)),
+        )
+        .arg(flag(
+            "regex",
+            "Read the pattern as an extended regular expression",
+        ))
+        .arg(flag("ignore-case", "Match upper and lower case alike"))
+        .arg(option("concurrency", "Number of repos to search at once").default_value("16"))
         .arg(option("forge", "Restrict to a single forge alias"))
         .arg(
             option("filter", "Restrict to an owner or forge (repeatable)")
