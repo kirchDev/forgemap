@@ -30,13 +30,11 @@ impl Hooks {
         // For the user-level config itself, `read` has given the reason.
         if ctx.source != "global" && !ctx.cfg.hooks.is_empty() && ctx.cfg.hooks != user.hooks {
             let file = ctx.file.as_deref().unwrap_or(&ctx.dir);
-            ignored(
-                file,
-                &format!(
-                    "Only a config in {} can define hooks",
-                    profile::user_dir()?.display()
-                ),
+            let own = config::global_dir().map_or_else(
+                |_| "your home directory".to_owned(),
+                |dir| dir.display().to_string(),
             );
+            ignored(file, &format!("Only a config in {own} can define hooks"));
         }
         Ok(Self(user))
     }
@@ -48,25 +46,41 @@ impl Hooks {
             return Ok(());
         }
         let repo = &checkout.repo;
+        let label = repo.qualified();
         let origin = git::checkout_git(&repo.path, &["remote", "get-url", "origin"])?;
-        let Ok(origin) = layout::parse_remote(&origin) else {
+        let Ok(address) = layout::parse_remote(&origin) else {
             return Ok(());
         };
         let hooks: Vec<_> = self
             .0
             .hooks
             .iter()
-            .filter(|hook| self.applies(hook, &origin))
+            .filter(|hook| self.applies(hook, &origin, &address))
             .collect();
+        if let Some(alias) = &checkout.ssh_alias {
+            let host = &ctx.cfg.forges[&repo.forge].host;
+            let same_host = |other: &str| other.eq_ignore_ascii_case(host);
+            let listed = self.0.forges.values().any(|forge| {
+                same_host(&forge.host)
+                    && forge.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias))
+            });
+            if !listed {
+                if !hooks.is_empty() || self.0.hooks.iter().any(|hook| same_host(&hook.host)) {
+                    eprintln!(
+                        "{label}: Skipped the hooks. Your user-level config does not list the SSH alias {alias} for {host}"
+                    );
+                }
+                return Ok(());
+            }
+        }
         if hooks.is_empty() {
             return Ok(());
         }
         git::verify_clone_path(ctx, repo)?;
-        let label = repo.qualified();
         for hook in hooks {
             eprintln!("{label}: Running {}", hook.run.join(" "));
             let mut program = exec::program(&repo.path, &hook.run);
-            program.env("PATH", git::search_path());
+            git::own_environment(&mut program);
             let problem = match exec::collect(&mut program) {
                 Ok(out) => {
                     let mut lines = exec::labelled(&label, &out.stdout);
@@ -86,7 +100,7 @@ impl Hooks {
     }
 
     /// Only the user-level forges may say which host an SSH alias stands for.
-    fn applies(&self, hook: &Hook, origin: &Slug) -> bool {
+    fn applies(&self, hook: &Hook, text: &str, origin: &Slug) -> bool {
         let azure = hook.host.eq_ignore_ascii_case(AZURE_HOST);
         let unlisted = Forge {
             kind: if azure { "azure-devops" } else { "git" }.into(),
@@ -99,8 +113,9 @@ impl Hooks {
             .filter(|forge| forge.host.eq_ignore_ascii_case(&hook.host))
             .chain([&unlisted])
             .filter(|forge| origin.matches_host(forge))
-            .filter_map(|forge| Some((forge, origin.address_for(forge).ok()?.0)))
-            .any(|(forge, owner)| {
+            .filter_map(|forge| Some((forge, origin.address_for(forge).ok()?)))
+            .filter(|(forge, (owner, name))| forge.is_azure() || literal(text, owner, name))
+            .any(|(forge, (owner, _))| {
                 let mut parts = owner.split('/');
                 hook.namespace.iter().flat_map(|n| n.split('/')).all(|n| {
                     parts.next().is_some_and(|part| {
@@ -111,12 +126,28 @@ impl Hooks {
     }
 }
 
+/// Whether an origin names the repository as it is written. A server may read an
+/// address differently if a parser had to change it.
+fn literal(origin: &str, owner: &str, name: &str) -> bool {
+    let path = match origin.split_once("://") {
+        Some((_, rest)) => rest.split_once('/'),
+        None => origin.split_once(':'),
+    };
+    path.is_some_and(|(authority, path)| {
+        let path = path.trim_matches('/');
+        !authority.contains(['\\', '?', '#'])
+            && path.strip_suffix(".git").unwrap_or(path) == format!("{owner}/{name}")
+    })
+}
+
 fn ignored(file: &Path, reason: &str) {
     eprintln!("Ignored the hooks in {}. {reason}", file.display());
 }
 
 fn read() -> Result<Config> {
-    let dir = profile::user_dir()?;
+    let Ok(dir) = config::global_dir() else {
+        return Ok(Config::default());
+    };
     // A project config works without a usable user-level config, so this is no error.
     let path = match config::discover(&dir) {
         Ok(Some(path)) => path,

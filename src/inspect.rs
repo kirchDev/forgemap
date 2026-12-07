@@ -116,10 +116,8 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if targets.peek().is_none() {
             continue;
         }
-        let present = env::var_os("PATH")
-            .is_some_and(|p| env::split_paths(&p).any(|p| p.join(cmd).is_file()));
         let name = format!("{cmd} CLI");
-        if !present {
+        if !git::installed(cmd) {
             push(&name, "fail", format!("install from {url}"));
             continue;
         }

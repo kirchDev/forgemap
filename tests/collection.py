@@ -4442,11 +4442,18 @@ exec git-upload-pack "{served}" """)
             ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/Team/API.git", True),
             ("git@hub-ssh:team/api.git", "hub/team/api", "git@github.com:team/api.git", True),
             ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "ssh://lab-ssh/team/sub/api.git", True),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/team/api", True),
             ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/team/renamed.git", False),
             ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/other/api.git", False),
             ("git@hub-ssh:team/api.git", "hub/team/api", "https://other.example/team/api.git", False),
             # Git did not use the alias for this address.
             ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "https://lab.example/team/sub/api.git", False),
+            # Git sends each path as it is written.
+            *(("git@hub-ssh:team/api.git", "hub/team/api", f"https://github.com/{path}", False) for path in (
+                "other/../team/api.git", "other/%2e%2e/team/api.git", "team/%61pi.git", "team\\api.git",
+                "team/api.git?x", "team/api#x", "/team/api.git", "team/api.git/", "team/api.git ",
+            )),
+            ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "ssh://lab-ssh/team/./sub/api.git", False),
         ):
             for batch in ([], ["hub:team/present"]):
                 with self.subTest(stored=stored, batch=batch):
@@ -4455,12 +4462,63 @@ exec git-upload-pack "{served}" """)
                         self.repo("hub/team/present", "https://github.com/team/present.git")
                     out = self.cli("clone", address, *batch, code=0 if accepted else 1)
                     origin = self.git(self.root / path, "config", "remote.origin.url")
-                    self.assertEqual(origin, address if accepted else stored)
+                    self.assertEqual(origin, address if accepted else stored.strip())
                     self.assertEqual(self.noted(), ["api ran"] if accepted else [])
                     if not accepted:
                         self.assertIn(f"Origin at {self.root / path} does not match", out.stderr)
                     for forge in ("hub", "lab"):
                         shutil.rmtree(self.root / forge, ignore_errors=True)
+
+    def test_hooks_need_the_ssh_alias_in_the_user_level_config(self):
+        served = self.repo("served")
+        self.tool("ssh", f'exec git-upload-pack "{served}"')
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        self.tool("gh", 'git init -q "$4" && git -C "$4" remote add origin "$3"')
+        self.hooks(
+            {"host": "github.com", "run": ["note", "hub"]},
+            {"host": "own.example", "run": ["note", "own"]},
+            forges={"mine": {"type": "github", "host": "github.com", "dir": "m", "aliases": ["hub-ssh"]}},
+        )
+        for kind, host, alias, expected in (
+            ("github", "other.example", "own.example", None),
+            ("github", "other.example", "hub-ssh", None),
+            ("git", "other.example", "own.example", None),
+            ("github", "github.com", "project-ssh", None),
+            ("git", "github.com", "project-ssh", None),
+            ("github", "GitHub.com", "Hub-SSH", ["api hub"]),
+            ("git", "github.com", "hub-ssh", ["api hub"]),
+        ):
+            with self.subTest(kind=kind, host=host, alias=alias):
+                (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+                    "mine": {"type": kind, "host": host, "dir": "repos", "aliases": [alias]},
+                }}))
+                out = self.cli("clone", f"git@{alias}:team/api.git")
+                origin = self.git(self.root / "repos/team/api", "config", "remote.origin.url")
+                self.assertEqual(origin, f"git@{alias}:team/api.git")
+                self.assertEqual(self.noted(), expected or [])
+                message = f"does not list the SSH alias {alias} for {host}"
+                self.assertEqual(out.stderr.count(message), 0 if expected else 1)
+                shutil.rmtree(self.root / "repos")
+
+    def test_hooks_need_an_origin_that_is_written_as_it_is_read(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "lab", "forges": {
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"},
+        }}))
+        self.hooks({"host": "lab.example", "namespace": "team", "run": ["note", "ran"]})
+        self.tool("glab", 'git init -q "$4" && git -C "$4" remote add origin "$(cat "$HOME/stored")"')
+        for stored, expected in (
+            ("https://lab.example/team/api.git", ["api ran"]),
+            ("ssh://git@lab.example:2222/team/api/", ["api ran"]),
+            ("git@lab.example:team/api", ["api ran"]),
+            ("https://lab.example/other/%2e%2e/team/api.git", []),
+            ("https://lab.example/team/api.git?x", []),
+            ("ssh://git@lab.example/team/api#x", []),
+        ):
+            with self.subTest(stored=stored):
+                (self.home / "stored").write_text(stored)
+                self.cli("clone", "team/api")
+                self.assertEqual(self.noted(), expected)
+                shutil.rmtree(self.root / "lab")
 
     def test_no_repository_is_placed_over_the_user_level_config(self):
         self.tool("gh", """echo "$*" >> "$HOME/calls"
@@ -4499,6 +4557,39 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertEqual(Path(self.cli("clone", ".config/forgemap").stdout.strip()), config)
         listed = self.cli("list", "--format", "path").stdout.splitlines()
         self.assertIn(config, map(Path, listed))
+
+    def test_checkouts_never_supply_the_settings_of_a_program(self):
+        self.backup_config()
+        self.hooks({"host": "github.com", "run": ["note", "ran"]})
+        self.tool("gh", """git init -q "$4" && git -C "$4" remote add origin "git@other.example:$3.git"
+mkdir "$4/git"
+printf '[url "git@github.com:"]\ninsteadOf = git@other.example:\n' > "$4/.gitconfig"
+cp "$4/.gitconfig" "$4/git/config" """)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        self.env["HOME"] = "."
+        self.cli("clone", "team/one", "team/two")
+        self.assertEqual(self.noted(), [])
+        self.env["HOME"] = str(self.home)
+        self.env["XDG_CONFIG_HOME"] = "."
+        self.cli("clone", "team/three", "team/four")
+        self.assertEqual(self.noted(), [])
+
+    def test_validate_finds_programs_like_the_commands_that_start_them(self):
+        self.backup_config()
+        tools = self.root / "only"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        self.tool("gh", "exit 0")
+        self.tool("glab", "exit 0")
+        self.assertNotIn("install from", self.cli("validate").stdout)
+        for path in (f"{self.tools.relative_to(self.root)}:{tools}", f":{tools}", str(tools)):
+            with self.subTest(path=path):
+                self.env["PATH"] = path
+                out = self.cli("validate", code=1).stdout
+                self.assertEqual(out.count("install from"), 2)
+        (self.tools / "gh").chmod(0o644)
+        self.env["PATH"] = f"{self.tools}:{tools}"
+        self.assertEqual(self.cli("validate", code=1).stdout.count("install from"), 1)
 
     def test_programs_come_only_from_absolute_path_entries(self):
         self.backup_config()

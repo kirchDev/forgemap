@@ -94,11 +94,32 @@ pub fn search_path() -> OsString {
         .unwrap_or_else(|| "/usr/bin:/bin".into())
 }
 
+/// Keep a program that runs in a checkout from finding programs or the user's
+/// settings in there.
+pub fn own_environment(command: &mut Command) {
+    command.env("PATH", search_path());
+    for name in ["HOME", "XDG_CONFIG_HOME"] {
+        if std::env::var_os(name).is_some_and(|dir| !Path::new(&dir).is_absolute()) {
+            command.env_remove(name);
+        }
+    }
+}
+
 /// Git or a forge client. All of them start here.
 pub fn tool(name: &str) -> Command {
     let mut command = Command::new(name);
-    command.env("PATH", search_path());
+    own_environment(&mut command);
     command
+}
+
+/// Whether `tool` finds the program.
+pub fn installed(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&search_path()).any(|dir| {
+        dir.join(name)
+            .metadata()
+            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
@@ -362,23 +383,29 @@ fn alias_clone_target(
 }
 
 /// Before origin gets the SSH alias: the client must have cloned the requested
-/// repository, from an address that Git replaced with the alias.
+/// repository, from an address that Git replaced with the alias. Git sends the
+/// path as it is written, so this compares the text and parses nothing.
 fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<()> {
     // The stored value, since get-url expands insteadOf rules.
-    let origin = checkout_git(&repo.path, &["config", "--get", "remote.origin.url"])?;
-    let requested = sources.iter().any(|source| origin.starts_with(source))
-        && layout::parse_remote(&origin).is_ok_and(|remote| {
-            remote
-                .address_for(&ctx.cfg.forges[&repo.forge])
-                .is_ok_and(|(owner, name)| {
-                    let cloned = Repo {
-                        owner: owner.into(),
-                        name: name.into(),
-                        ..repo.clone()
-                    };
-                    cloned.identity(ctx) == repo.identity(ctx)
+    let origin = checkout_bytes(
+        &repo.path,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+    )?;
+    let forge = &ctx.cfg.forges[&repo.forge];
+    let expected = repo.remote_path(forge, true);
+    let bare = expected.strip_suffix(".git").unwrap_or(&expected);
+    let requested = sources.iter().any(|source| {
+        origin
+            .strip_suffix(b"\n")
+            .and_then(|origin| origin.strip_prefix(source.as_bytes()))
+            .is_some_and(|path| {
+                [&expected, bare].iter().any(|wanted| {
+                    path == wanted.as_bytes()
+                        || forge.case_insensitive_slugs()
+                            && path.eq_ignore_ascii_case(wanted.as_bytes())
                 })
-        });
+            })
+    });
     ensure!(
         requested,
         "Origin at {} does not match {}. The forge may have renamed the repository. \
@@ -418,6 +445,8 @@ pub struct Checkout {
     pub repo: Repo,
     /// False if the checkout was already there.
     pub created: bool,
+    /// The SSH alias it was cloned through.
+    pub ssh_alias: Option<String>,
 }
 
 /// How a clone shares the terminal with the rest of its batch.
@@ -642,6 +671,7 @@ pub fn clone_one(
         return Ok(Checkout {
             repo: r,
             created: false,
+            ssh_alias: None,
         });
     }
     let protocol = protocol
@@ -710,6 +740,7 @@ pub fn clone_one(
     Ok(Checkout {
         repo: r,
         created: true,
+        ssh_alias: ssh_alias.map(str::to_owned),
     })
 }
 
