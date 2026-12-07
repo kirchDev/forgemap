@@ -27,7 +27,7 @@ PWD=$(pwd)"#;
 /// What a process needs from the environment of the tests. Nothing on Unix, except that
 /// coverage builds write each process's profile where the parent's goes.
 pub fn environment() -> impl Iterator<Item = (OsString, OsString)> {
-    const KEPT: [&str; 4] = ["LLVM_PROFILE_FILE", "SystemRoot", "TEMP", "TMP"];
+    const KEPT: [&str; 5] = ["LLVM_PROFILE_FILE", "SystemRoot", "TEMP", "TMP", "PATHEXT"];
     let kept = if cfg!(windows) { &KEPT } else { &KEPT[..1] };
     std::env::vars_os().filter(move |(key, _)| kept.iter().any(|k| key.eq_ignore_ascii_case(k)))
 }

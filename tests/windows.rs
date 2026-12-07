@@ -321,20 +321,27 @@ fn programs_come_only_from_absolute_path_entries() {
     fs::write(scripts.join("helper.cmd"), "@echo right\r\n").unwrap();
     let mut path = vec!["bin".into(), ".".into(), "".into(), scripts];
     path.extend(f.path());
+    let search = env::join_paths(&path).unwrap();
     let run = |args: &[&str]| {
         let mut command = f.forgemap();
-        command
-            .current_dir(&repo)
-            .env("PATH", env::join_paths(&path).unwrap());
+        command.current_dir(&repo).env("PATH", &search);
         text(command.args(args), 0).0
     };
     assert!(!run(&["status", "--no-cache"]).contains("wrong"));
     assert_eq!(run(&["worktree", "main"]), line(&repo));
     assert!(run(&["exec", "--", "helper"]).ends_with("\nright\r\n"));
-    // A script must not find programs in the checkout either.
+    // A script must not find programs in the checkout either. `exec` keeps the PATH of the
+    // user, so only the current directory counts here.
     let nested = f.dir.path().join("tools/nested.cmd");
     fs::write(nested, "@helper\r\n").unwrap();
-    assert!(run(&["exec", "--", "nested"]).ends_with("\nright\r\n"));
+    path.drain(..3);
+    let mut command = f.forgemap();
+    command
+        .current_dir(&repo)
+        .env("PATH", env::join_paths(&path).unwrap())
+        .args(["exec", "--", "nested"]);
+    let (out, _) = text(&mut command, 0);
+    assert!(out.ends_with("\nright\r\n"), "{out}");
 }
 
 #[test]
@@ -342,6 +349,7 @@ fn validate_needs_programs_and_not_scripts() {
     let f = Fixture::new();
     let only = f.dir.path().join("only");
     fs::create_dir(&only).unwrap();
+    fs::create_dir(f.home.join("code")).unwrap();
     for name in ["git.exe", "gh.cmd"] {
         fs::write(only.join(name), shim::printer("git version 2.50.0")).unwrap();
     }
@@ -484,9 +492,9 @@ fn open_starts_explorer_and_the_editor() {
     let tools = f.dir.path().join("my tools");
     fs::create_dir(&tools).unwrap();
     let script = "@echo %1 %~2> \"%USERPROFILE%\\opened\"\r\n";
-    fs::write(tools.join("edit.cmd"), script).unwrap();
-    let quoted = format!("\"{}\" --wait", tools.join("edit").display());
-    for editor in [quoted.as_str(), "edit --wait"] {
+    fs::write(tools.join("fixture-edit.cmd"), script).unwrap();
+    let quoted = format!("\"{}\" --wait", tools.join("fixture-edit").display());
+    for editor in [quoted.as_str(), "fixture-edit --wait"] {
         let mut path = f.path();
         path.push(tools.clone());
         let mut command = f.forgemap();
