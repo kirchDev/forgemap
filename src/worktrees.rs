@@ -127,6 +127,26 @@ fn is_bare(dir: &Path) -> bool {
     !dir.join("HEAD").is_dir() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
+/// Whether there is a link at `path` or below it. Git records a junction as a folder.
+fn has_links(path: &Path) -> Result<bool> {
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            meta => meta?,
+        };
+        if meta.is_symlink() {
+            return Ok(true);
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a bare repository consists only of unchanged files of the current commit,
 /// like the test data of a Git tool. The checkout around it then covers its content.
 fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
@@ -138,8 +158,16 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
     };
     let mut specs = vec![std::ffi::OsString::from("--")];
     for part in parts {
+        // A link can lead to data that is not committed.
+        if has_links(&dir.join(part))? {
+            return Ok(false);
+        }
         let mut spec = std::ffi::OsString::from(":(literal)");
-        spec.push(dir.strip_prefix(checkout)?.join(part));
+        let path = dir.strip_prefix(checkout)?.join(part);
+        match path.to_str() {
+            Some(text) => spec.push(platform::git_text(text)),
+            None => spec.push(path),
+        }
         specs.push(spec);
     }
     let run = |args: &[&str]| {
@@ -148,7 +176,7 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
         checkout_git(checkout, &args)
     };
     let files = run(&["ls-files", "--stage"])?;
-    // A symbolic link can lead to data that is not committed.
+    // Where links are not enabled, Git writes a committed one as a file.
     let complete = !files.is_empty() && !files.lines().any(|file| file.starts_with("120000 "));
     Ok(complete
         && run(&[

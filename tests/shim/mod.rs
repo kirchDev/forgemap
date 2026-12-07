@@ -65,6 +65,29 @@ pub fn launcher() -> &'static [u8] {
     })
 }
 
+/// Link to a folder. On Windows this is a junction.
+pub fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let mut mklink = std::process::Command::new("cmd");
+        mklink.args(["/c", "mklink", "/J"]);
+        for path in [link, target] {
+            mklink.arg(forgemap::platform::native(path.to_owned()));
+        }
+        let out = mklink.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+pub fn unlink_dir(link: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(link).unwrap();
+}
+
 /// A temporary directory under its physical path, which is the one forgemap prints.
 pub fn tempdir() -> tempfile::TempDir {
     let parent = canonicalize(&std::env::temp_dir()).unwrap();
