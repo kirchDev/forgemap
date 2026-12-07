@@ -31,6 +31,40 @@ pub fn parallel<T: Sync, U: Send>(
     })
 }
 
+/// Hand out one item at a time, so a slow repository occupies a single worker.
+/// Results keep the order of the items.
+fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let queue = std::sync::Mutex::new(items.iter().enumerate());
+    let results = std::sync::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let Some((i, item)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = f(item);
+                    results.lock().unwrap().push((i, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// The worker limit shared by `sync` and batch clones.
+fn worker_limit(a: &ArgMatches) -> Result<usize> {
+    if flag(a, "sequential") {
+        return Ok(1);
+    }
+    Ok(strarg(a, "concurrency")
+        .unwrap_or("4")
+        .parse::<usize>()?
+        .max(1))
+}
+
 pub fn current_checkout() -> Result<PathBuf> {
     let mut path = std::env::current_dir()?;
     let ascent = git(&path, &["rev-parse", "--show-cdup"])?;
@@ -309,7 +343,85 @@ pub enum CloneMode {
     Discovery,
 }
 
-pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Result<Repo> {
+/// How a clone shares the terminal with the rest of its batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CloneIo {
+    /// The only clone running: progress and questions go to the terminal.
+    Terminal,
+    /// One of several: output is held until the clone ends, questions fail it.
+    Captured,
+}
+
+/// Make every question fail. Parallel clones cannot share one terminal.
+fn refuse_prompts(cmd: &mut Command) {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GH_PROMPT_DISABLED", "1")
+        // glab renamed the variable; older versions only read the short one.
+        .env("GLAB_NO_PROMPT", "1")
+        .env("NO_PROMPT", "1")
+        // SSH opens /dev/tty itself. A failing askpass also stops a custom
+        // GIT_SSH_COMMAND, which may not accept OpenSSH options.
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "force");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none_or(|v| v.is_empty()) {
+        cmd.env("GIT_SSH_COMMAND", BATCH_SSH);
+    }
+}
+
+/// Messages of Git and OpenSSH when a prompt was needed but not allowed.
+fn needed_prompt(output: &str) -> bool {
+    let output = output.to_lowercase();
+    [
+        "terminal prompts disabled",
+        "unable to read askpass response",
+        "host key verification failed",
+        // With the list of methods: a file system error has none.
+        "permission denied (",
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+}
+
+/// Run a clone without letting its output mix with the other workers'.
+fn captured_clone(cmd: &mut Command, label: &str) -> Result<()> {
+    use std::io::{Read, Seek, Write};
+    refuse_prompts(cmd);
+    eprintln!("Cloning {label}");
+    // A file instead of a pipe: an SSH connection kept open in the background
+    // would hold the pipe and block the worker after the clone is done.
+    let mut file = tempfile::tempfile()?;
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file.try_clone()?)
+        .status()?;
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let output = String::from_utf8_lossy(&bytes);
+    let block: String = output
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("Cloning into '"))
+        .map(|line| format!("{label}: {line}\n"))
+        .collect();
+    std::io::stderr().lock().write_all(block.as_bytes())?;
+    ensure!(
+        status.success() || !needed_prompt(&output),
+        "Clone failed. It may need a password, passphrase or host key confirmation: \
+         run it again with --sequential to answer prompts"
+    );
+    ensure!(status.success(), "Clone failed");
+    Ok(())
+}
+
+pub fn clone_one(
+    ctx: &Loaded,
+    s: &str,
+    a: &ArgMatches,
+    mode: CloneMode,
+    io: CloneIo,
+) -> Result<Repo> {
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
     let verify_path = mode == CloneMode::Single || crate::output::structured(a);
     let parsed = layout::parse(s)?;
@@ -365,15 +477,14 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
     if f.kind != "git" {
         c.arg("repo");
     }
-    ensure!(
-        c.arg("clone")
-            .arg(&target)
-            .arg(&r.path)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()?
-            .success(),
-        "Clone failed"
-    );
+    c.arg("clone").arg(&target).arg(&r.path);
+    match io {
+        CloneIo::Terminal => ensure!(
+            c.stdout(Stdio::from(std::io::stderr())).status()?.success(),
+            "Clone failed"
+        ),
+        CloneIo::Captured => captured_clone(&mut c, &r.qualified())?,
+    }
     if let Some(url) = alias_url
         && url != target
     {
@@ -387,7 +498,40 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
     Ok(r)
 }
 
+/// Group the clones that may run at the same time. Equal and nested destinations
+/// share a group and keep their input order, because the outcome of one decides
+/// the other. Casing is ignored, as some forges and filesystems do.
+fn clone_groups(targets: &[Option<Repo>]) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut paths = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        match target {
+            Some(repo) => {
+                paths.push((PathBuf::from(repo.path.to_string_lossy().to_lowercase()), i))
+            }
+            None => groups.push(vec![i]),
+        }
+    }
+    // Paths order by component, so everything below a destination follows it directly.
+    paths.sort();
+    let mut top: Option<PathBuf> = None;
+    for (path, i) in paths {
+        if top.as_ref().is_some_and(|top| path.starts_with(top)) {
+            groups.last_mut().unwrap().push(i);
+        } else {
+            groups.push(vec![i]);
+            top = Some(path);
+        }
+    }
+    for group in &mut groups {
+        group.sort_unstable();
+    }
+    groups.sort_unstable();
+    groups
+}
+
 pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let workers = worker_limit(a)?;
     let mut failed = 0;
     let mut results = Vec::new();
     let (slugs, mode, incomplete) = match a.get_many::<String>("slug") {
@@ -397,7 +541,7 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             } else {
                 CloneMode::Batch
             };
-            (slugs.cloned().collect(), mode, false)
+            (slugs.cloned().collect::<Vec<_>>(), mode, false)
         }
         None => {
             let (slugs, incomplete) = crate::discovery::select(ctx, a)?;
@@ -415,9 +559,44 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             (slugs, CloneMode::Discovery, incomplete)
         }
     };
-    for (index, s) in slugs.iter().enumerate() {
-        let res = clone_one(ctx, s, a, mode);
-        match res {
+    let io = if slugs.len() == 1 || flag(a, "sequential") {
+        CloneIo::Terminal
+    } else {
+        CloneIo::Captured
+    };
+    let targets: Vec<_> = slugs
+        .iter()
+        .map(|s| layout::parse(s).and_then(|slug| slug.resolve(ctx)).ok())
+        .collect();
+    let groups = if flag(a, "sequential") {
+        (0..slugs.len()).map(|i| vec![i]).collect()
+    } else {
+        clone_groups(&targets)
+    };
+    let mut clones: Vec<_> = pool(&groups, workers, |group| {
+        group
+            .iter()
+            .map(|&i| {
+                let result = clone_one(ctx, &slugs[i], a, mode, io);
+                if let Err(e) = &result {
+                    // Name the resolved repository: the input may carry credentials.
+                    match &targets[i] {
+                        Some(repo) if mode != CloneMode::Single => {
+                            eprintln!("{}: {e}", repo.qualified())
+                        }
+                        _ => eprintln!("{e}"),
+                    }
+                }
+                (i, result)
+            })
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    clones.sort_by_key(|(i, _)| *i);
+    for (index, result) in clones {
+        match result {
             Ok(repo) if crate::output::structured(a) => {
                 results.push(json!({"slug":repo.qualified(),"path":repo.path.to_str()}))
             }
@@ -425,11 +604,6 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             Ok(_) => (),
             Err(e) => {
                 results.push(json!({"index":index,"error":e.to_string()}));
-                if mode == CloneMode::Discovery {
-                    eprintln!("{s}: {e}");
-                } else {
-                    eprintln!("{e}");
-                }
                 failed += 1
             }
         }
@@ -579,46 +753,25 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let repos = rows(ctx, a)?;
     let pull = flag(a, "pull");
     let dry_run = flag(a, "dry-run");
-    let workers = if flag(a, "sequential") {
-        1
-    } else {
-        strarg(a, "concurrency")
-            .unwrap_or("4")
-            .parse::<usize>()?
-            .max(1)
-    };
-    let workers = workers.min(repos.len());
+    let workers = worker_limit(a)?;
     let mut slug_counts = HashMap::new();
     for repo in &repos {
         *slug_counts
             .entry((&repo.owner, &repo.name))
             .or_insert(0usize) += 1;
     }
-    let queue = std::sync::Mutex::new(repos.iter().enumerate());
-    let results = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let Some((i, r)) = queue.lock().unwrap().next() else {
-                        break;
-                    };
-                    let slug = if slug_counts[&(&r.owner, &r.name)] > 1 {
-                        r.qualified()
-                    } else {
-                        r.slug()
-                    };
-                    let result = sync_repo(r, &slug, pull, dry_run);
-                    results.lock().unwrap().push((i, slug, result));
-                }
-            });
-        }
+    let results = pool(&repos, workers, |r| {
+        let slug = if slug_counts[&(&r.owner, &r.name)] > 1 {
+            r.qualified()
+        } else {
+            r.slug()
+        };
+        let result = sync_repo(r, &slug, pull, dry_run);
+        (slug, result)
     });
-    let mut results = results.into_inner().unwrap();
-    results.sort_by_key(|r| r.0);
     let mut report = vec![];
     let mut failed = false;
-    for (_, slug, result) in results {
+    for (slug, result) in results {
         match result {
             Ok(action) => {
                 if crate::output::structured(a) {
