@@ -1,6 +1,4 @@
-use crate::config::{
-    BITBUCKET_SSH_HOST, Forge, Loaded, check_placement, flag, global_dir, home, strarg,
-};
+use crate::config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -357,7 +355,7 @@ pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
     }
     // An existing repository is not cloned again, so it stays usable.
     if !repo.path.exists() {
-        check_placement(&repo.path)?;
+        ctx.check_placement(&repo.path)?;
     }
     Ok(())
 }
