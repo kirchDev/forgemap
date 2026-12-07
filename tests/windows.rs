@@ -1003,8 +1003,10 @@ fn project_configs_keep_checkouts_out_of_powershell_folders() {
     assert!(error.contains("the PowerShell folders"), "{error}");
     fs::create_dir(&documents).unwrap();
 
-    // This changes a setting of the user, so it runs only on a machine for tests.
-    if env::var_os("GITHUB_ACTIONS").is_some() {
+    // This changes a setting of the user, so it runs only on a machine that GitHub discards.
+    if env::var_os("GITHUB_ACTIONS").is_some()
+        && env::var_os("RUNNER_ENVIRONMENT").is_some_and(|kind| kind == "github-hosted")
+    {
         let _moved = MovedDocuments::new(&elsewhere);
         let share = through_share(&elsewhere);
         for name in ["PowerShell", "WindowsPowerShell"] {
