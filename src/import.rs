@@ -130,9 +130,10 @@ impl Fix<'_> {
                 ensure!(
                     !config::enters_settings(to, root),
                     "Cannot put a checkout at {}: the path leaves {} for a hidden folder of your home directory \
-                     or your config directory. Move the repository yourself, or import without --fix",
+                     or your config directory{}. Move the repository yourself, or import without --fix",
                     to.display(),
-                    root.display()
+                    root.display(),
+                    platform::MORE_SETTINGS
                 );
                 fs::create_dir_all(to.parent().context("missing parent")?)?;
                 fs::rename(from, to)?;

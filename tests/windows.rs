@@ -873,6 +873,155 @@ fn a_silent_ssh_server_does_not_hang_parallel_clones() {
     assert_eq!(timeouts, 2, "{errors}");
 }
 
+/// Write a config that is found by walking up from `dir`.
+fn project_config(dir: &Path, root: &str) -> PathBuf {
+    let root = serde_json::to_string(root).unwrap();
+    let text = format!(
+        r#"{{"root":{root},"forges":{{"github":{{"type":"github","host":"github.com","dir":"hub"}}}}}}"#
+    );
+    let file = dir.join("forgemap.config.json");
+    fs::write(&file, text).unwrap();
+    file
+}
+
+/// Run a PowerShell command. It gets `value` as `$env:VALUE`.
+fn powershell(script: &str, value: &str) -> String {
+    let mut shell = Command::new("powershell");
+    shell.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    let out = text(shell.env("VALUE", value), 0).0;
+    out.trim_end().to_owned()
+}
+
+/// Moves the Documents folder of the user, as OneDrive does, and moves it back at the end.
+struct MovedDocuments(String);
+
+impl MovedDocuments {
+    const KEY: &str =
+        r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+
+    fn new(target: &Path) -> Self {
+        let read = format!(
+            "(Get-Item '{}').GetValue('Personal', '', 'DoNotExpandEnvironmentNames')",
+            Self::KEY
+        );
+        let moved = Self(powershell(&read, ""));
+        assert!(!moved.0.is_empty());
+        Self::set(target.to_str().unwrap());
+        // The place from which PowerShell loads its profiles.
+        let found = powershell(
+            "[Environment]::GetFolderPath('MyDocuments', 'DoNotVerify')",
+            "",
+        );
+        assert_eq!(Path::new(&found), target);
+        moved
+    }
+
+    fn set(value: &str) {
+        let key = Self::KEY;
+        powershell(
+            &format!("Set-ItemProperty '{key}' Personal $env:VALUE -Type ExpandString"),
+            value,
+        );
+    }
+}
+
+impl Drop for MovedDocuments {
+    fn drop(&mut self) {
+        Self::set(&self.0);
+    }
+}
+
+/// PowerShell runs the profile scripts in these folders.
+#[test]
+fn project_configs_keep_checkouts_out_of_powershell_folders() {
+    let f = Fixture::new();
+    let project = native(f.home.join("work"));
+    let documents = native(f.home.join("Documents"));
+    let elsewhere = native(f.dir.path().join("elsewhere/Documents"));
+    for dir in [&project, &documents, &elsewhere] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    shim::link_dir(&documents, &project.join("link"));
+    let clone = |dir: &Path, code: i32| {
+        let mut clone = f.forgemap();
+        text(clone.current_dir(dir).args(["clone", "team/api"]), code)
+    };
+    let refused = |dir: &Path, root: &str| {
+        project_config(dir, root);
+        let (_, error) = clone(dir, 1);
+        assert!(error.contains("the PowerShell folders"), "{root}: {error}");
+    };
+    let share = through_share(&documents);
+    for name in [
+        "PowerShell",
+        "WindowsPowerShell",
+        "powershell",
+        "PowerShell/Modules",
+    ] {
+        for root in ["~/Documents", "../documents", "link", "new/../link", &share] {
+            refused(&project, &format!("{root}/{name}"));
+        }
+        // A config in Documents does not cover these folders.
+        refused(&documents, &format!("./{name}"));
+        fs::remove_file(documents.join("forgemap.config.json")).unwrap();
+    }
+    // A linked folder is protected at both places.
+    let dotfiles = f.home.join("dotfiles");
+    fs::create_dir(&dotfiles).unwrap();
+    shim::link_dir(&dotfiles, &documents.join("PowerShell"));
+    refused(&project, "~/Documents/PowerShell");
+    refused(&project, "~/dotfiles");
+    shim::unlink_dir(&documents.join("PowerShell"));
+    // So is the place of a missing Documents folder.
+    fs::remove_dir(&documents).unwrap();
+    let text_of =
+        r#"{"root":"~/..","forges":{"github":{"type":"github","host":"github.com","dir":"."}}}"#;
+    fs::write(project.join("forgemap.config.json"), text_of).unwrap();
+    let mut whole = f.forgemap();
+    whole
+        .current_dir(&project)
+        .args(["clone", "home/Documents"]);
+    let (_, error) = text(&mut whole, 1);
+    assert!(error.contains("the PowerShell folders"), "{error}");
+    fs::create_dir(&documents).unwrap();
+
+    // This changes a setting of the user, so it runs only on a machine for tests.
+    if env::var_os("GITHUB_ACTIONS").is_some() {
+        let _moved = MovedDocuments::new(&elsewhere);
+        let share = through_share(&elsewhere);
+        for name in ["PowerShell", "WindowsPowerShell"] {
+            refused(&project, &format!("{}/{name}", elsewhere.display()));
+            refused(&project, &format!("{share}/{name}"));
+            refused(&elsewhere, &format!("./{name}"));
+            fs::remove_file(elsewhere.join("forgemap.config.json")).unwrap();
+            // Other programs can still use the default place.
+            refused(&project, &format!("~/Documents/{name}"));
+        }
+        project_config(&project, &format!("{}/code", elsewhere.display()));
+        clone(&project, 0);
+        assert!(elsewhere.join("code/hub/team/api/.git").is_dir());
+    }
+    assert!(!documents.join("PowerShell").exists());
+
+    // The rest of Documents stays usable, and a config of the user can use every folder.
+    for (dir, root, place) in [
+        (&project, "~/Documents/code", "code"),
+        (&project, "~/Documents/PowerShell-tools", "PowerShell-tools"),
+        (&documents, "./repos", "repos"),
+    ] {
+        project_config(dir, root);
+        clone(dir, 0);
+        assert!(documents.join(place).join("hub/team/api/.git").is_dir());
+    }
+    for name in ["PowerShell", "WindowsPowerShell"] {
+        let file = project_config(&project, &format!("~/Documents/{name}"));
+        let mut own = f.forgemap();
+        own.args(["clone", "team/api", "--config"]).arg(file);
+        text(&mut own, 0);
+        assert!(documents.join(name).join("hub/team/api/.git").is_dir());
+    }
+}
+
 /// Programs also read settings from AppData and from the profile of the user.
 #[test]
 fn project_configs_keep_checkouts_out_of_settings_folders() {
@@ -885,15 +1034,7 @@ fn project_configs_keep_checkouts_out_of_settings_folders() {
     }
     shim::link_dir(&f.home.join("AppData"), &project.join("settings"));
     shim::link_dir(&deep, &project.join("deep"));
-    let write = |dir: &Path, root: &str| {
-        let root = serde_json::to_string(root).unwrap();
-        let text = format!(
-            r#"{{"root":{root},"forges":{{"github":{{"type":"github","host":"github.com","dir":"hub"}}}}}}"#
-        );
-        let file = dir.join("forgemap.config.json");
-        fs::write(&file, text).unwrap();
-        file
-    };
+    let write = project_config;
     let clone = |dir: &Path, code: i32| {
         let mut clone = f.forgemap();
         clone.current_dir(dir).env("APPDATA", &moved);

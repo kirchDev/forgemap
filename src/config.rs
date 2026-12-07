@@ -369,12 +369,18 @@ fn steps(path: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
 /// for user-level settings. Places below `from` and on the way to it are fine.
 pub fn enters_settings(path: &Path, from: &Path) -> bool {
     let homes: Vec<_> = platform::homes().iter().map(|dir| folded(dir)).collect();
+    // A home directory inside it holds more than settings.
+    let only_settings = |dir: &PathBuf| homes.first().is_none_or(|home| !home.starts_with(dir));
+    let system: Vec<_> = platform::settings_dirs()
+        .iter()
+        .map(|dir| folded(dir))
+        .filter(only_settings)
+        .collect();
     let configs: Vec<_> = config_home()
-        .into_iter()
-        .chain(platform::settings_dirs())
-        .map(|dir| folded(&dir))
-        // A home directory inside it holds more than settings.
-        .filter(|dir| homes.first().is_none_or(|home| !home.starts_with(dir)))
+        .iter()
+        .map(|dir| folded(dir))
+        .filter(only_settings)
+        .chain(system.iter().cloned())
         .collect();
     let settings = |place: &Path| {
         let place = PathBuf::from(place.to_string_lossy().to_lowercase());
@@ -389,17 +395,30 @@ pub fn enters_settings(path: &Path, from: &Path) -> bool {
     // A `from` above one of these directories does not cover it. The home directory
     // and the folders in it cover what is below them.
     let source = folded(from);
-    let known: Vec<_> = homes.iter().chain(&configs).cloned().collect();
-    let covers = known.iter().any(|dir| source.starts_with(dir))
+    let mut known: Vec<_> = homes.iter().chain(&configs).cloned().collect();
+    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
+    let covers = system.iter().any(|dir| source.starts_with(dir))
+        || known.iter().any(|dir| source.starts_with(dir))
+            // A config in Documents does not cover the settings there.
+            && (homes.contains(&source) || !around(&source))
         || !known.iter().any(|dir| dir.starts_with(&source));
     let base = platform::folded(&physical(from));
     if covers && platform::folded(&physical(path)).starts_with(&base) {
         return false;
     }
+    // The folder for settings may not exist yet, but the one around it can be recognised.
+    known.extend(
+        system
+            .iter()
+            .filter_map(|dir| Some(dir.parent()?.to_owned())),
+    );
     let way = steps(from, &known);
-    steps(path, &known).iter().any(|place| {
-        settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
-    })
+    let places = steps(path, &known);
+    // A checkout in place of a missing Documents folder would supply the settings in it.
+    places.last().is_some_and(|place| around(&folded(place)))
+        || places.iter().any(|place| {
+            settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
+        })
 }
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
@@ -544,13 +563,14 @@ impl Loaded {
         ensure!(
             self.is_own() || !enters_settings(path, &self.dir),
             "Cannot put a checkout at {}: {} cannot use hidden folders of your home directory \
-             or your config directory. Use your user-level config, or name a config with \
+             or your config directory{}. Use your user-level config, or name a config with \
              --config or FORGEMAP_CONFIG",
             path.display(),
             self.file.as_ref().map_or_else(
                 || "the default config".into(),
                 |file| format!("the config {}", file.display())
-            )
+            ),
+            platform::MORE_SETTINGS
         );
         Ok(())
     }

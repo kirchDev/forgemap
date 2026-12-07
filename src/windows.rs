@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
@@ -36,6 +36,7 @@ use windows_sys::Win32::{
         READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::{
+        Com::CoTaskMemFree,
         Console::{
             GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
             SetConsoleCtrlHandler,
@@ -52,6 +53,7 @@ use windows_sys::Win32::{
             OpenProcessToken, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
         },
     },
+    UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
 
 pub const NO_HOME: &str = "Neither HOME nor USERPROFILE is an absolute path";
@@ -86,14 +88,43 @@ pub fn homes() -> Vec<PathBuf> {
         .collect()
 }
 
+/// What a message about hidden folders has to add on this system.
+pub const MORE_SETTINGS: &str = " (including AppData and the PowerShell folders in Documents)";
+
 /// Directories for settings whose name does not start with a dot. APPDATA and LOCALAPPDATA
-/// can lie outside the profile.
+/// can lie outside the profile, and so can Documents, where PowerShell keeps its profiles.
 pub fn settings_dirs() -> Vec<PathBuf> {
-    homes()
+    let homes = homes();
+    let documents = homes.iter().map(|home| home.join("Documents"));
+    let powershell = documents
+        .chain(known_documents())
+        .flat_map(|dir| ["PowerShell", "WindowsPowerShell"].map(|name| dir.join(name)));
+    homes
         .iter()
         .map(|home| home.join("AppData"))
         .chain(["APPDATA", "LOCALAPPDATA"].into_iter().filter_map(absolute))
+        .chain(powershell)
         .collect()
+}
+
+/// The Documents folder, which OneDrive or a policy can move.
+fn known_documents() -> Option<PathBuf> {
+    let mut text = null_mut();
+    // SAFETY: the function sets the pointer to a text that ends with a null character, or to
+    // null. The caller frees it in both cases.
+    let path = unsafe {
+        let flags = KF_FLAG_DONT_VERIFY as u32;
+        let result = SHGetKnownFolderPath(&FOLDERID_Documents, flags, null_mut(), &mut text);
+        let path = (result >= 0 && !text.is_null()).then(|| {
+            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+            OsString::from_wide(std::slice::from_raw_parts(text, length))
+        });
+        CoTaskMemFree(text.cast());
+        path
+    };
+    path.map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(native)
 }
 
 /// `path` without each `..` that the system removes before it follows links.
@@ -104,15 +135,23 @@ pub fn without_parents(path: &Path) -> PathBuf {
 /// The name in `known` of the same folder, if `path` is another name for it. A share can
 /// lead to a folder on this computer.
 pub fn known_name(path: PathBuf, known: &[PathBuf]) -> PathBuf {
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && matches!(prefix.kind(), Prefix::Disk(_))
-    {
+    let on_disk = |path: &Path| {
+        matches!(path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+    };
+    // Two paths with drive letters are the same folder only if they are equal.
+    let local = on_disk(&path);
+    let mut others = known
+        .iter()
+        .filter(|dir| !local || !on_disk(dir))
+        .peekable();
+    if others.peek().is_none() {
         return path;
     }
     let Some(id) = folder_id(&path) else {
         return path;
     };
-    let same = known.iter().find(|dir| folder_id(dir) == Some(id));
+    let same = others.find(|dir| folder_id(dir) == Some(id));
     same.cloned().unwrap_or(path)
 }
 

@@ -37,6 +37,9 @@ pub fn homes() -> Vec<PathBuf> {
     home().into_iter().collect()
 }
 
+/// What a message about hidden folders has to add on this system.
+pub const MORE_SETTINGS: &str = "";
+
 /// Directories for settings whose name does not start with a dot.
 pub fn settings_dirs() -> Vec<PathBuf> {
     Vec::new()
