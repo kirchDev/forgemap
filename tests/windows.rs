@@ -791,6 +791,11 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:team/${4##*[/\
     for name in ["GIT_SSH_COMMAND", "GIT_SSH"] {
         assert_eq!(warnings("ssh", ssh, &[(name, "ssh")]), 0, "{name}");
     }
+    // A repository in the temporary folder has no influence.
+    let other = temp.join("forgemap-no-repository");
+    f.git(&temp, &["init", "-q", "--bare", "forgemap-no-repository"]);
+    f.git(&other, &["config", "core.sshCommand", "ssh -4"]);
+    assert_eq!(warnings("https", ssh, &[]), 1);
     // Git can replace the address.
     let git_config = f.home.join(".gitconfig");
     for (text, protocol, expected) in [
