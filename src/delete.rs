@@ -1,6 +1,6 @@
 use crate::{
     config::{Loaded, flag, strarg},
-    git::{checkout_bytes, checkout_path, git, remote},
+    git::{checkout_path, git, remote},
     layout::{self, Repo},
     tags,
 };
@@ -10,8 +10,7 @@ use serde_json::json;
 use std::{
     ffi::OsStr,
     fs,
-    io::{ErrorKind, IsTerminal, Write},
-    os::unix::ffi::OsStrExt,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -86,9 +85,8 @@ impl Tree {
     }
 }
 
-/// Whether a checkout has a populated submodule, or Git data of one that was
-/// deinitialized or belongs to another branch. Both can hold commits that exist
-/// nowhere else.
+/// Whether .git holds submodule data, also of a submodule that was deinitialized
+/// or belongs to another branch. It can hold commits that exist nowhere else.
 fn has_submodules(checkout: &Path) -> Result<bool> {
     let modules = checkout_path(
         checkout,
@@ -99,29 +97,7 @@ fn has_submodules(checkout: &Path) -> Result<bool> {
             "modules",
         ],
     )?;
-    if exists(&modules)? && contains_file(&modules)? {
-        return Ok(true);
-    }
-    // A submodule can also keep its Git directory in the working tree.
-    let index = checkout_bytes(checkout, &["ls-files", "--stage", "-z"])?;
-    for entry in index.split(|byte| *byte == 0) {
-        if entry.starts_with(b"160000 ") {
-            let tab = entry.iter().position(|byte| *byte == b'\t');
-            let path = &entry[tab.context("Invalid index entry")? + 1..];
-            if exists(&checkout.join(OsStr::from_bytes(path)).join(".git"))? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn exists(path: &Path) -> Result<bool> {
-    match path.symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    Ok(modules.try_exists()? && contains_file(&modules)?)
 }
 
 /// Removing submodule data by hand can leave empty folders, which hold no work.
@@ -257,6 +233,20 @@ impl Evaluation {
         }
         None
     }
+    /// Find checkouts that deletion would remove although none of the other checks
+    /// looked at them. Walks every folder, so it runs after the cheaper checks.
+    fn nested_gate(&self) -> Option<String> {
+        let inspected: Vec<_> = self.trees.iter().map(|t| t.path.clone()).collect();
+        let check = || -> Result<()> {
+            let root = self.repo.path.canonicalize()?;
+            let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
+            for dir in std::iter::once(&root).chain(external) {
+                crate::worktrees::ensure_no_nested_checkouts(dir, &inspected)?;
+            }
+            Ok(())
+        };
+        check().err().map(|e| e.to_string())
+    }
     fn check_remote(&self, ctx: &Loaded) -> Option<String> {
         let Ok(slug) = layout::parse_remote(&self.origin) else {
             return Some("remote unreachable".into());
@@ -296,7 +286,11 @@ impl Evaluation {
             })
             .context("Repository moved or left the configured layout")?;
         let now = evaluate(current, None)?.context("Repository changed")?;
-        if let Some(reason) = now.local_gate(a).or_else(|| now.check_remote(ctx)) {
+        if let Some(reason) = now
+            .local_gate(a)
+            .or_else(|| now.check_remote(ctx))
+            .or_else(|| now.nested_gate())
+        {
             bail!("Kept {}: {reason}", self.repo.path.display())
         }
         if keep_frozen && tags::frozen(&self.repo.path)? {
@@ -505,7 +499,10 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             if e.stashes == 1 { "" } else { "es" }
         ));
     }
-    let blocker = e.check_remote(ctx).or_else(|| e.local_gate(a));
+    let blocker = e
+        .check_remote(ctx)
+        .or_else(|| e.local_gate(a))
+        .or_else(|| e.nested_gate());
     details.retain(|d| {
         !blocker.as_ref().is_some_and(|b| {
             b == d
@@ -552,7 +549,9 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         let reason = if tags::frozen(&r.path)? {
             Some("frozen".into())
         } else {
-            e.local_gate(a).or_else(|| e.check_remote(ctx))
+            e.local_gate(a)
+                .or_else(|| e.check_remote(ctx))
+                .or_else(|| e.nested_gate())
         };
         Ok(Some((e, reason)))
     });

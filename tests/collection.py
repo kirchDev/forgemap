@@ -2602,6 +2602,16 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
         self.assertEqual(list((path / "lib").iterdir()), [])
         self.assertFalse((path / ".git/modules").exists())
 
+    def test_move_refuses_a_repository_with_checked_out_submodules(self):
+        repos, _ = self.submodule_forges()
+        path = repos / "hub/team/app"
+        self.cli("clone", "hub:team/app", "--submodules")
+        self.git(path, "remote", "set-url", "origin", "https://github.com/team/renamed.git")
+        out = self.cli("move", "hub:team/app", "--no-remote-check", code=1)
+        self.assertIn(f"{path} contains nested checkout {path}/lib", out.stderr)
+        self.assertTrue((path / "lib/inner/.git").is_file())
+        self.assertFalse((repos / "hub/team/renamed").exists())
+
     def test_failed_submodule_keeps_the_checkout_and_names_the_git_command(self):
         repos, commits = self.submodule_forges()
         path = repos / "lab/team/broken"
