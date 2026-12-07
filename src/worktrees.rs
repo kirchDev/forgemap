@@ -104,7 +104,17 @@ fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
                 .filter(|tree| dir.starts_with(tree))
                 .max_by_key(|tree| tree.components().count())
                 .unwrap_or(root);
-            ensure!(is_committed(owner, &dir)?, nested(&dir));
+            ensure!(
+                is_committed(owner, &dir)?,
+                if known(&dir) {
+                    format!(
+                        "{} also contains the files of a bare repository (HEAD, objects, refs and others). Move them out first",
+                        dir.display()
+                    )
+                } else {
+                    nested(&dir)
+                }
+            );
         }
     }
     Ok(())

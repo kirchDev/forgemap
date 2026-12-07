@@ -521,7 +521,11 @@ fn a_bare_repository_in_the_root_of_a_checkout_blocks_deletion() {
             fs::rename(fresh.join(part), root.join(part)).unwrap();
         }
         fs::remove_dir_all(fresh).unwrap();
-        f.assert_kept(&nested(&repo, root), &INCLUDE_ALL);
+        let reason = format!(
+            "{} also contains the files of a bare repository (HEAD, objects, refs and others). Move them out first",
+            root.display()
+        );
+        f.assert_kept(&reason, &INCLUDE_ALL);
         for part in ["objects", "refs"] {
             fs::remove_dir_all(root.join(part)).unwrap();
         }
