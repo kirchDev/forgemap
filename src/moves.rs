@@ -1,6 +1,6 @@
 use crate::{
     agents,
-    config::{Loaded, flag, strarg},
+    config::{Loaded, check_placement, flag, strarg},
     git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
     tags,
@@ -335,6 +335,7 @@ fn repair(root: &Path, nested: &[std::path::PathBuf]) -> Result<()> {
 }
 
 fn check_destination(base: &Path, from: &Path, to: &Path) -> Result<()> {
+    check_placement(to)?;
     ensure!(
         !to.strip_prefix(base)?
             .components()

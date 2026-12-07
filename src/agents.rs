@@ -56,7 +56,7 @@ impl Migration<'_> {
         let custom = env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
         let dir = custom
             .clone()
-            .unwrap_or(home()?.join(".claude"))
+            .map_or_else(|| Ok(home()?.join(".claude")), anyhow::Ok)?
             .join("projects");
         let encode = |s: &str| {
             s.chars()
@@ -133,7 +133,7 @@ impl Migration<'_> {
                 }
             }
         }
-        let file = custom.unwrap_or(home()?).join(".claude.json");
+        let file = custom.map_or_else(home, Ok)?.join(".claude.json");
         if !file.is_file() {
             return Ok(());
         }
@@ -179,7 +179,7 @@ impl Migration<'_> {
     fn codex(&self, changes: &mut Vec<String>) -> Result<()> {
         let dir = env::var_os("CODEX_HOME")
             .map(PathBuf::from)
-            .unwrap_or(home()?.join(".codex"));
+            .map_or_else(|| Ok(home()?.join(".codex")), anyhow::Ok)?;
         let file = dir.join("config.toml");
         if file.is_file() {
             let old = fs::read_to_string(&file)?;

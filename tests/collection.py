@@ -4372,12 +4372,11 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         for value in ("", ".", "../work"):
             with self.subTest(home=value):
                 self.env["HOME"] = value
-                out = self.cli("clone", "team/api", cwd=work, code=1)
-                self.assertIn("HOME is unset or not an absolute path", out.stderr)
                 info = json.loads(self.cli("info", "--json", cwd=work).stdout)
-                self.assertIsNone(info["config"]["file"])
+                self.assertEqual(info["config"]["source"], "default")
+                self.cli("clone", "team/api", cwd=work)
                 self.assertEqual(self.noted(), [])
-                self.assertFalse((work / "comGithub").exists())
+                shutil.rmtree(work / "comGithub")
 
     def test_hooks_match_the_real_host_and_whole_namespace_parts(self):
         served = self.repo("served")
@@ -4520,43 +4519,128 @@ exec git-upload-pack "{served}" """)
                 self.assertEqual(self.noted(), expected)
                 shutil.rmtree(self.root / "lab")
 
+    def placement(self, root, dir, **extra):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(root), "forges": {
+            "github": {"type": "github", "host": "github.com", "dir": dir},
+        }, **extra}))
+
     def test_no_repository_is_placed_over_the_user_level_config(self):
         self.tool("gh", """echo "$*" >> "$HOME/calls"
 git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         config = self.home / ".config/forgemap"
         link = self.root / "link"
         link.symlink_to(self.home, target_is_directory=True)
-
-        def layout(root, dir):
-            (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(root), "forges": {
-                "github": {"type": "github", "host": "github.com", "dir": dir},
-            }}))
-
         for root, dir, slug in (
             (self.home, ".", ".config/forgemap"),
             (self.home, ".", ".config/Forgemap"),
             (link, ".", ".config/forgemap"),
             (self.root, ".", "home/.config"),
             (config, ".", "git/current"),
-            (config, "comGithub", "team/api"),
+            (config, "git", "team/api"),
+            (self.home, ".", ".config/git"),
+            (self.home, ".", ".config/Git"),
+            (self.home / ".config", ".", "git/hooks"),
         ):
             with self.subTest(root=root, slug=slug):
-                layout(root, dir)
+                self.placement(root, dir)
                 owner, name = slug.split("/")
                 file = self.backup_file(("github.com", owner, name))
                 for args in (["clone", slug], ["create", slug], ["restore", str(file), "--yes"]):
                     out = self.cli(*args, code=1)
-                    self.assertIn("overlaps your user-level config directory", out.stderr)
+                    self.assertIn("is reserved for your user-level config", out.stderr)
+        self.env["XDG_CONFIG_HOME"] = str(self.root / "xdg")
+        self.placement(self.root, ".")
+        for slug in ("xdg/git", "xdg/forgemap"):
+            self.assertIn("is reserved", self.cli("clone", slug, code=1).stderr)
+        del self.env["XDG_CONFIG_HOME"]
         self.assertFalse((self.home / "calls").exists())
         self.assertFalse((self.home / ".config").exists())
 
         # A neighbour is no overlap, and a config repository stays usable.
-        layout(self.home, ".")
+        self.placement(self.home, ".")
         self.cli("clone", ".config/forgemap-notes")
         self.repo("home/.config/forgemap", "git@github.com:.config/forgemap.git")
         self.assertEqual(Path(self.cli("clone", ".config/forgemap").stdout.strip()), config)
         listed = self.cli("list", "--format", "path").stdout.splitlines()
         self.assertIn(config, map(Path, listed))
+
+    def test_user_level_config_can_keep_its_repositories_beside_it(self):
+        self.clone_doubles()
+        hook = {"host": "github.com", "run": ["note", "ran"]}
+        for extra, root in (({}, "."), ({"root": "."}, "."), ({"root": "repos"}, "repos")):
+            with self.subTest(extra=extra):
+                config = self.hooks(hook, **extra)
+                base = config.parent / root / "comGithub"
+                out = self.cli("clone", "team/api")
+                self.assertEqual(Path(out.stdout.strip()), base / "team/api")
+                self.cli("clone", "team/two", "team/three")
+                self.assertEqual(sorted(self.noted()), ["api ran", "three ran", "two ran"])
+                self.git(base / "team/api", "remote", "set-url", "origin", "git@github.com:team/new.git")
+                self.cli("move", "team/api", "--no-remote-check")
+                self.assertTrue((base / "team/new/.git").exists())
+                shutil.rmtree(base)
+
+    def test_moves_and_worktrees_stay_out_of_the_user_level_config(self):
+        self.tool("gh", "exit 0")
+        config = self.home / ".config"
+        message = "is reserved for your user-level config"
+        for slug in (".config/forgemap", ".config/git"):
+            with self.subTest(slug=slug):
+                self.placement(self.home, ".")
+                path = self.repo("home/team/api", f"git@github.com:{slug}.git")
+                outside = self.repo("outside", f"git@github.com:{slug}.git")
+                self.assertIn(message, self.cli("move", "./outside", "--no-remote-check", code=1).stderr)
+                self.assertIn(message, self.cli("move", "team/api", "--no-remote-check", code=1).stderr)
+                out = self.cli("move", "--all", "--yes", "--no-remote-check")
+                self.assertIn(message, out.stdout + out.stderr)
+                self.assertIn(message, self.cli("validate", "--fix", "--yes").stdout)
+                self.assertTrue((path / ".git").exists())
+                self.assertTrue((outside / ".git").exists())
+                shutil.rmtree(path)
+                shutil.rmtree(outside)
+        self.assertFalse(config.exists())
+
+        path = self.repo("home/.config/forgemap/team/api", "git@github.com:git/current.git")
+        out = self.cli("import", str(config), "--fix", "--no-remote-check", "--no-write-config", code=1)
+        self.assertIn(message, out.stderr)
+        self.assertTrue((path / ".git").exists())
+        shutil.rmtree(config)
+
+        repo = self.repo("home/team/api", "git@github.com:team/api.git")
+        for dir, branch in (("~/.config", "forgemap"), ("~/.config", "git"),
+                            ("~/.config/forgemap/git", "topic"), ("../../.config", "git/topic")):
+            with self.subTest(dir=dir, branch=branch):
+                self.placement(self.home, ".", worktrees={"dir": dir})
+                self.assertIn(message, self.cli("worktree", "add", branch, cwd=repo, code=1).stderr)
+                self.assertFalse(config.exists())
+        self.placement(self.home, ".", worktrees={"dir": "~/.config/forgemap/trees"})
+        self.cli("worktree", "add", "topic", cwd=repo)
+        self.assertTrue((config / "forgemap/trees/topic/.git").exists())
+
+    def test_commands_need_a_home_only_where_they_use_it(self):
+        self.backup_config()
+        self.clone_doubles()
+        seed = self.repo("hub/team/seed", "git@github.com:team/seed.git")
+        xdg = {name: str(self.root / name) for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
+        for i, (home, dirs) in enumerate(((h, d) for h in (None, "", ".") for d in ({}, xdg))):
+            with self.subTest(home=home, dirs=dirs):
+                for name, value in {"HOME": home, "XDG_CONFIG_HOME": None, "XDG_CACHE_HOME": None, **dirs}.items():
+                    self.env.pop(name, None)
+                    if value is not None:
+                        self.env[name] = value
+                for args in (["status"], ["list"], ["validate"], ["clone", "team/seed"],
+                             ["clone", f"team/new{i}"], ["clone", f"team/two{i}", f"team/three{i}"]):
+                    self.assertNotIn("HOME", self.cli(*args).stderr)
+                self.cli("grep", "nothing", code=1)
+                self.cli("profile", "show", cwd=seed)
+                self.assertFalse((self.root / ".cache").exists())
+        # Without a config, the defaults apply to the current directory.
+        self.env.pop("HOME")
+        for name in xdg:
+            self.env.pop(name)
+        (self.root / "forgemap.config.json").unlink()
+        self.cli("clone", "team/api")
+        self.assertIn("No matching repos", self.cli("path", "--cloned", "zzz", code=1).stderr)
 
     def test_checkouts_never_supply_the_settings_of_a_program(self):
         self.backup_config()

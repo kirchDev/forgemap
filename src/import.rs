@@ -124,6 +124,7 @@ impl Fix<'_> {
                 if to.exists() {
                     return Ok(false);
                 }
+                config::check_placement(to)?;
                 fs::create_dir_all(to.parent().context("missing parent")?)?;
                 fs::rename(from, to)?;
             }

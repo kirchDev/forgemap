@@ -1,4 +1,4 @@
-use crate::config::{Forge, Loaded, flag, global_dir, home, physical, strarg};
+use crate::config::{Forge, Loaded, check_placement, flag, global_dir, home, strarg};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -353,19 +353,9 @@ pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
             }
         }
     }
-    // The files in there decide which programs run, so no repository may supply
-    // them. A repository the user already keeps there is not cloned again.
+    // An existing repository is not cloned again, so it stays usable.
     if !repo.path.exists() {
-        let dir = global_dir()?;
-        // Some filesystems ignore case, also in names that do not exist yet.
-        let [new, own] = [&repo.path, &dir]
-            .map(|path| PathBuf::from(physical(path).to_string_lossy().to_lowercase()));
-        ensure!(
-            !new.starts_with(&own) && !own.starts_with(&new),
-            "Cannot clone to {}: it overlaps your user-level config directory {}. Set another root",
-            repo.path.display(),
-            dir.display()
-        );
+        check_placement(&repo.path)?;
     }
     Ok(())
 }
@@ -420,13 +410,17 @@ pub fn cached(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(60000);
-    cached_in(ctx, &cache_home()?, ttl)
+    match cache_home() {
+        Some(base) => cached_in(ctx, &base, ttl),
+        None => Ok(scan(ctx)?.repos),
+    }
 }
 
-fn cache_home() -> Result<PathBuf> {
-    Ok(env::var_os("XDG_CACHE_HOME")
+/// There is no cache without a home directory.
+fn cache_home() -> Option<PathBuf> {
+    env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .unwrap_or(home()?.join(".cache")))
+        .or_else(|| Some(home().ok()?.join(".cache")))
 }
 
 pub fn cached_in(ctx: &Loaded, base: &Path, ttl_ms: u64) -> Result<Vec<Repo>> {
@@ -471,7 +465,9 @@ pub fn cached_in(ctx: &Loaded, base: &Path, ttl_ms: u64) -> Result<Vec<Repo>> {
     Ok(c.repos)
 }
 pub fn invalidate() -> Result<()> {
-    let base = cache_home()?;
+    let Some(base) = cache_home() else {
+        return Ok(());
+    };
     match fs::remove_file(base.join("forgemap/scan-native-v1.json")) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -539,10 +535,17 @@ fn no_match_in<'a>(
     Ok(if let Some(file) = &ctx.file {
         anyhow!("No matching repos in {root} (config: {})", file.display())
     } else {
-        let global = std::path::absolute(global_dir()?.join("forgemap.config.yaml"))?;
+        let hint = global_dir().map_or_else(
+            |_| String::new(),
+            |dir| {
+                format!(
+                    ". To search the same root from anywhere, set `root` in {}",
+                    dir.join("forgemap.config.yaml").display()
+                )
+            },
+        );
         anyhow!(
-            "No matching repos in {root}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}",
-            global.display()
+            "No matching repos in {root}\nNo config file was found, so only the current directory was searched{hint}"
         )
     })
 }

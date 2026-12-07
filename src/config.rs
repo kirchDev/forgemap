@@ -285,12 +285,39 @@ pub fn home() -> Result<PathBuf> {
 }
 /// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
 /// the global config, so it is ignored.
-pub fn global_dir() -> Result<PathBuf> {
-    let base = env::var_os("XDG_CONFIG_HOME")
+fn config_home() -> Result<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or(home()?.join(".config"));
-    Ok(base.join("forgemap"))
+        .map_or_else(|| Ok(home()?.join(".config")), Ok)
+}
+/// The user-level config directory. Fails without a home directory.
+pub fn global_dir() -> Result<PathBuf> {
+    Ok(config_home()?.join("forgemap"))
+}
+/// Call this before a checkout gets a new place. The user-level files of forgemap
+/// and Git decide which programs run, so no repository may supply them.
+pub fn check_placement(path: &Path) -> Result<()> {
+    let Ok(base) = config_home() else {
+        return Ok(());
+    };
+    // Some filesystems ignore case, also in names that do not exist yet.
+    let real = |path: &Path| PathBuf::from(physical(path).to_string_lossy().to_lowercase());
+    let new = real(path);
+    let own = base.join("forgemap");
+    for (dir, reserved) in [
+        (&own, real(&own).starts_with(&new)),
+        (&own.join("git"), overlap(&real(&own.join("git")), &new)),
+        (&base.join("git"), overlap(&real(&base.join("git")), &new)),
+    ] {
+        ensure!(
+            !reserved,
+            "Cannot put a checkout at {}: {} is reserved for your user-level config",
+            path.display(),
+            dir.display()
+        );
+    }
+    Ok(())
 }
 pub fn discover(dir: &Path) -> Result<Option<PathBuf>> {
     let mut found = vec![];
@@ -356,7 +383,10 @@ impl Loaded {
             if found.is_some() {
                 (found, "walk-up")
             } else {
-                let p = discover(&global_dir()?)?;
+                let p = match global_dir() {
+                    Ok(dir) => discover(&dir)?,
+                    Err(_) => None,
+                };
                 let s = if p.is_some() { "global" } else { "default" };
                 (p, s)
             }
