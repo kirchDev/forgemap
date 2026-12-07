@@ -1,6 +1,7 @@
 mod agents;
 mod backup;
 mod cli;
+mod color;
 mod completion;
 mod create;
 use forgemap::config;
@@ -39,7 +40,11 @@ const VERSION: &str = "1.0.0";
 use anyhow::{Result, bail};
 use config::{Loaded, flag, strarg};
 fn run() -> Result<()> {
-    let m = cli::command().get_matches_from(std::env::args_os());
+    let args: Vec<_> = std::env::args_os().collect();
+    let m = cli::command()
+        .try_get_matches_from(&args)
+        .unwrap_or_else(|error| color::exit(&error, &args));
+    color::choose(strarg(&m, "color"));
     let (cmd, a) = m.subcommand().unwrap();
     match cmd {
         "profile" => profile::run(&Loaded::load(a)?, a),
@@ -120,7 +125,7 @@ fn main() {
     let result = run();
     update_check::after_run();
     if let Err(err) = result {
-        eprintln!("{err:#}");
+        eprintln!("{} {err:#}", color::err(color::BAD, "error:"));
         std::process::exit(1)
     }
     if layout::incomplete() {

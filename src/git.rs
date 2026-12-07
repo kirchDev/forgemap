@@ -1,11 +1,12 @@
 use crate::{
+    color::{self, out},
     config::{Forge, Loaded, flag, strarg},
     hooks::Hooks,
     layout::{self, Repo},
-    output::printable,
     projects::{Projects, folder, hidden},
     tree,
 };
+use anstyle::Style;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::{Value, json};
@@ -112,6 +113,8 @@ pub fn own_environment(command: &mut Command) {
 pub fn tool(name: &str) -> Command {
     let mut command = Command::new(name);
     own_environment(&mut command);
+    // The forge clients would color the reports that forgemap reads.
+    command.env_remove("CLICOLOR_FORCE");
     command
 }
 
@@ -949,12 +952,12 @@ pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
     crate::tags::select(layout::cached(ctx, a)?, a, strarg(a, "query"))
 }
 /// The status of a checkout in one line.
-pub fn summary(path: &Path, state: &Result<Value>) -> String {
-    let mut line = vec![folder(path)];
+pub fn summary(name: Style, path: &Path, state: &Result<Value>) -> String {
+    let mut line = vec![out(name, folder(path))];
     let s = match state {
         Ok(state) => state,
         Err(error) => {
-            line.push(printable(&error.to_string()));
+            line.push(out(color::BAD, error));
             return line.join("  ");
         }
     };
@@ -962,24 +965,26 @@ pub fn summary(path: &Path, state: &Result<Value>) -> String {
         .into_iter()
         .filter_map(|(arrow, k)| match s[k].as_u64() {
             Some(0) => None,
-            Some(v) => Some(format!("{arrow}{v}")),
-            None => Some(format!("{arrow}?")),
+            Some(v) => Some(out(color::DIVERGED, format!("{arrow}{v}"))),
+            None => Some(out(color::DIM, format!("{arrow}?"))),
         })
         .collect::<Vec<_>>()
         .join(" ");
     if !arrows.is_empty() {
         line.push(arrows)
     }
-    line.push(if s["dirty"] == true { "●" } else { "✓" }.into());
+    line.push(if s["dirty"] == true {
+        out(color::WARN, "●")
+    } else {
+        out(color::GOOD, "✓")
+    });
     if s["stashes"] != 0 {
-        line.push(format!("⚑{}", s["stashes"]));
+        line.push(out(color::WARN, format!("⚑{}", s["stashes"])));
     }
-    line.push(printable(s["branch"].as_str().unwrap()));
+    line.push(out(color::PLAIN, s["branch"].as_str().unwrap()));
     if let Some(sha) = s["lastCommit"]["sha"].as_str() {
-        line.push(format!(
-            "{sha} {}",
-            s["lastCommit"]["relativeDate"].as_str().unwrap()
-        ));
+        let date = s["lastCommit"]["relativeDate"].as_str().unwrap();
+        line.push(out(color::DIM, format!("{sha} {date}")));
     }
     line.join("  ")
 }
@@ -1009,9 +1014,14 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         eprintln!("No repos to report on.");
     } else {
         let row = |(r, s): (&Repo, &Result<Value>)| {
-            let mut line = summary(&r.path, s);
-            if let Some(note) = projects.origin(r).or_else(|| hidden(&r.path, 0)) {
-                line += &format!("  {}", printable(&note));
+            let origin = projects.origin(r);
+            let name = match origin {
+                Some(_) => color::WORKTREE,
+                None => color::NAME,
+            };
+            let mut line = summary(name, &r.path, s);
+            if let Some(note) = origin.or_else(|| hidden(&r.path, 0)) {
+                line += &format!("  {}", out(color::WORKTREE, note));
             }
             tree::Row::new(r, line)
         };

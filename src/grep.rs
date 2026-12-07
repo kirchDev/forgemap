@@ -1,4 +1,5 @@
 use crate::{
+    color::{self, err, out},
     config::flag,
     exec::{self, Run},
     git, layout,
@@ -108,11 +109,35 @@ fn report_errors(run: &Run) -> bool {
     failed
 }
 
-fn print(slug: &str, matches: &[Match]) -> io::Result<()> {
+/// Mark a literal pattern. Git alone knows what an extended regular expression matches.
+fn highlight(mut text: &str, literal: Option<(&str, bool)>) -> String {
+    let mut line = String::new();
+    if let Some((pattern, ignore_case)) = literal.filter(|(pattern, _)| !pattern.is_empty()) {
+        let found = |part: &[u8]| {
+            part == pattern.as_bytes()
+                || ignore_case && part.eq_ignore_ascii_case(pattern.as_bytes())
+        };
+        // Only ASCII letters can differ, so a match starts and ends between characters.
+        while let Some(i) = text.as_bytes().windows(pattern.len()).position(found) {
+            line += &printable(&text[..i]);
+            line += &out(color::MATCH, &text[i..i + pattern.len()]);
+            text = &text[i + pattern.len()..];
+        }
+    }
+    line + &printable(text)
+}
+
+fn print(slug: &str, matches: &[Match], literal: Option<(&str, bool)>) -> io::Result<()> {
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    writeln!(stdout, "==> {slug} <==")?;
+    writeln!(stdout, "{}", color::heading(slug))?;
     for Match { file, line, text } in matches {
-        writeln!(stdout, "{}:{line}:{}", printable(file), printable(text))?;
+        writeln!(
+            stdout,
+            "{}:{}:{}",
+            out(color::FILE, file),
+            out(color::LINE, line),
+            highlight(text, literal)
+        )?;
     }
     stdout.flush()
 }
@@ -120,6 +145,11 @@ fn print(slug: &str, matches: &[Match]) -> io::Result<()> {
 /// Whether anything matched.
 fn search(a: &ArgMatches) -> Result<bool> {
     let command = command(a)?;
+    let literal = a
+        .get_one::<OsString>("pattern")
+        .and_then(|pattern| pattern.to_str())
+        .filter(|_| !flag(a, "regex"))
+        .map(|pattern| (pattern, flag(a, "ignore-case")));
     let workers = git::worker_limit(a)?;
     let repos = git::rows(&profile::load(a)?, a)?;
     let mut rows = Vec::new();
@@ -149,7 +179,7 @@ fn search(a: &ArgMatches) -> Result<bool> {
                 .collect();
             rows.push(json!({"slug": slug, "path": run.repo.path.to_str(), "matches": matches}));
         } else if printed.is_ok() {
-            printed = print(&slug, &matches);
+            printed = print(&slug, &matches, literal);
         }
     });
     printed?;
@@ -173,7 +203,7 @@ pub fn run(a: &ArgMatches) -> i32 {
         Ok(_) if layout::incomplete() => 2,
         Ok(found) => i32::from(!found),
         Err(e) => {
-            eprintln!("{e:#}");
+            eprintln!("{} {e:#}", err(color::BAD, "error:"));
             2
         }
     }

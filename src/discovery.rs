@@ -1,4 +1,5 @@
 use crate::{
+    color::{self, err},
     config::{Forge, Loaded, flag, strarg},
     git, layout,
 };
@@ -176,7 +177,7 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
                 if selected.is_some() {
                     bail!(message)
                 }
-                eprintln!("Warning: {message}");
+                eprintln!("{} {message}", err(color::WARN, "Warning:"));
                 incomplete = true;
                 continue;
             }
@@ -194,7 +195,8 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
                 Ok(repo) if repo.slug() == item.slug => repo,
                 _ => {
                     eprintln!(
-                        "Warning: {key} returned an unsupported repository path: {:?}",
+                        "{} {key} returned an unsupported repository path: {:?}",
+                        err(color::WARN, "Warning:"),
                         item.slug
                     );
                     incomplete = true;

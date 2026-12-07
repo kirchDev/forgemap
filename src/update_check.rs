@@ -194,7 +194,14 @@ pub fn after_run() -> Option<()> {
     {
         return None;
     }
-    let cmd = args.first()?.as_str();
+    let mut words = args.iter().map(String::as_str);
+    let cmd = loop {
+        match words.next()? {
+            "--color" | "--format" => drop(words.next()),
+            word if word.starts_with("--") => {}
+            word => break word,
+        }
+    };
     if cmd == "self-update" {
         return None;
     }

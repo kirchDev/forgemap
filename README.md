@@ -213,7 +213,7 @@ forgemap grep --regex --ignore-case 'todo|fixme' --filter kirchDev
 
 `status`, `sync`, `exec`, `grep` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
 
-All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
+All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. On a terminal it is colored. `--color auto|always|never` works on every command and wins over `NO_COLOR` and `CLICOLOR_FORCE`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
 
 ### Tag and freeze repos
 

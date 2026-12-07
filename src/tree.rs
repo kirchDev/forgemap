@@ -1,5 +1,8 @@
 //! The tree view of a collection: forge, namespace, repository, worktrees.
-use crate::{layout::Repo, output::printable};
+use crate::{
+    color::{self, out},
+    layout::Repo,
+};
 use indexmap::IndexMap;
 
 pub struct Row {
@@ -13,8 +16,8 @@ pub struct Row {
 impl Row {
     pub fn new(repo: &Repo, line: String) -> Self {
         Self {
-            forge: printable(&repo.forge),
-            owner: printable(&repo.owner),
+            forge: out(color::FORGE, &repo.forge),
+            owner: out(color::NAMESPACE, &repo.owner),
             line,
             nested: Vec::new(),
         }
@@ -62,7 +65,7 @@ pub fn print(rows: &[Row]) {
         }
     }
     for (arms, line) in lines {
-        println!("  {arms}{line}");
+        println!("  {}{line}", out(color::DIM, arms));
     }
     println!();
 }

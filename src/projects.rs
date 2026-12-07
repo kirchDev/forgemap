@@ -1,12 +1,13 @@
 //! Linked worktrees and the projects they belong to, found without starting Git.
 use crate::{
+    color::{self, out},
     config::{Loaded, flag, strarg},
     git,
     layout::{self, Repo},
-    output::{self, printable},
-    tags, tree,
+    output, tags, tree,
     worktrees::{self, Checkout},
 };
+use anstyle::Style;
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -185,20 +186,31 @@ impl Projects {
         heads
     }
 
+    /// A checkout directly below its namespace, with the number of hidden worktrees.
+    fn head_line(&self, head: &Repo, hidden: Option<String>) -> String {
+        let origin = self.origin(head);
+        let name = match origin {
+            Some(_) => color::WORKTREE,
+            None => color::NAME,
+        };
+        let note = origin.or(hidden).map(|note| (color::WORKTREE, note));
+        line(name, &head.path, note)
+    }
+
     /// The project and every registered checkout of it.
     fn expanded(&self, head: &Repo) -> Result<tree::Row> {
         let outside = matches!(self.0.get(&key(head)), Some(Main::Outside(_)));
         // Only Git knows the branches, but most projects have a single checkout.
         if !outside && registered(&head.path) == 0 {
-            return Ok(tree::Row::new(head, line(&head.path, self.origin(head))));
+            return Ok(tree::Row::new(head, self.head_line(head, None)));
         }
         let trees = worktrees::records(&head.path)?;
         let (main, trees) = trees.split_first().context("No main checkout")?;
         let path = if outside { &main.path } else { &head.path };
-        let mut row = tree::Row::new(head, line(path, main.details()));
+        let mut row = tree::Row::new(head, line(color::NAME, path, main.details()));
         row.nested = trees
             .iter()
-            .map(|tree| line(&tree.path, tree.details()))
+            .map(|tree| line(color::WORKTREE, &tree.path, tree.details()))
             .collect();
         Ok(row)
     }
@@ -210,13 +222,13 @@ impl Projects {
         } else {
             worktrees::records(&head.path).unwrap_or_default()
         };
-        let details = self.origin(head).or(hidden(&head.path, named.len()));
-        let mut row = tree::Row::new(head, line(&head.path, details));
+        let mut row = tree::Row::new(head, self.head_line(head, hidden(&head.path, named.len())));
         row.nested = named
             .iter()
             .map(|repo| {
                 let tree = trees.iter().find(|tree| same(&tree.path, &repo.path));
-                line(&repo.path, tree.map_or_else(Vec::new, Checkout::details))
+                let details = tree.map_or_else(Vec::new, Checkout::details);
+                line(color::WORKTREE, &repo.path, details)
             })
             .collect();
         row
@@ -224,18 +236,18 @@ impl Projects {
 }
 
 pub fn folder(path: &Path) -> String {
-    printable(&path.file_name().unwrap_or_default().to_string_lossy())
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
-fn line(path: &Path, details: impl IntoIterator<Item = String>) -> String {
-    let mut line = format!(
-        "{}  {}",
-        folder(path),
-        printable(&path.display().to_string())
-    );
-    for detail in details {
+fn line(name: Style, path: &Path, details: impl IntoIterator<Item = (Style, String)>) -> String {
+    let mut line = out(name, folder(path));
+    for (style, text) in [(color::DIM, path.display().to_string())]
+        .into_iter()
+        .chain(details)
+    {
         line += "  ";
-        line += &printable(&detail);
+        line += &out(style, text);
     }
     line
 }

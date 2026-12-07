@@ -1,4 +1,5 @@
 use crate::{
+    color,
     config::{Loaded, flag, strarg},
     git::{checkout_path, git, remote},
     layout::{self, Repo},
@@ -596,9 +597,9 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             writeln!(
                 out,
                 "  {}  {}d idle{flags}  {}",
-                e.repo.qualified(),
+                color::progress(a, color::NAME, e.repo.qualified()),
                 (now - e.age) / 86400,
-                e.repo.path.display()
+                color::progress(a, color::DIM, e.repo.path.display())
             )?;
         }
         writeln!(out)?;
@@ -621,7 +622,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             writeln!(
                 out,
                 "  {}  {}d idle — {reason}",
-                e.repo.qualified(),
+                color::progress(a, color::NAME, e.repo.qualified()),
                 (now - e.age) / 86400
             )?;
         }
@@ -630,7 +631,11 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !failures.is_empty() {
         writeln!(out, "{} repo(s) kept (evaluation failed):", failures.len())?;
         for (repo, error) in failures {
-            writeln!(out, "  {} — {error}", repo.qualified())?;
+            writeln!(
+                out,
+                "  {} — {error}",
+                color::progress(a, color::NAME, repo.qualified())
+            )?;
         }
         writeln!(out)?;
     }

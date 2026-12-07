@@ -31,6 +31,17 @@ pub fn command() -> Command {
                 .global(true)
                 .value_parser(["json", "yaml"]),
         )
+        .arg(
+            option(
+                "color",
+                "Color the text for people: auto (default, on a terminal), always or never",
+            )
+            .global(true)
+            .value_name("WHEN")
+            .hide_possible_values(true)
+            .value_parser(["auto", "always", "never"]),
+        )
+        .styles(crate::color::HELP)
         .subcommand(worktree())
         .subcommand(backup())
         .subcommand(cd())

@@ -466,6 +466,108 @@ fi""")
         self.assertIn("worktree list", log.read_text())
         self.assertNotIn("team/other", log.read_text())
 
+    def test_color_only_styles_text_for_people(self):
+        main, trees, *_ = self.worktree_layout()
+        self.tool("gh", "exit 1")
+        (trees["docs"] / "change").write_text("dirty")
+        (main / "notes").write_text("first\x1b[2J Needle and needle\n")
+        self.git(main, "add", "notes")
+        codes = re.compile(r"\x1b\[[0-9;]*m")
+        for args, code in [
+            (["list", "--format=pretty"], 0), (["list", "--format=pretty", "--worktrees"], 0),
+            (["status"], 0), (["status", "--worktrees"], 0), (["stats"], 0), (["validate"], 0),
+            (["grep", "needle", "--ignore-case"], 0), (["exec", "--", "git", "log", "-1"], 0),
+            (["list", "--help"], 0), (["unknown"], 2), (["path", "absent"], 1),
+            (["import", "--no-remote-check", "--no-write-config", str(self.root)], 0),
+            (["move", "--no-remote-check", "--dry-run", "team/app-docs"], 0),
+        ]:
+            with self.subTest(args=args):
+                plain = self.cli(*args, code=code)
+                painted = self.cli("--color", "always", *args, code=code)
+                for before, after in ((plain.stdout, painted.stdout), (plain.stderr, painted.stderr)):
+                    self.assertNotIn("\x1b", before)
+                    # Nothing but styles differs, so the text and its alignment are complete.
+                    self.assertEqual(codes.sub("", after), before)
+                    self.assertNotIn("\x1b[2J", after)
+                self.assertRegex(painted.stdout + painted.stderr, codes)
+        found = self.cli("grep", "needle", "--ignore-case", "--color=always").stdout
+        self.assertIn("\\u{1b}[2J \x1b[1m\x1b[31mNeedle\x1b[0m and \x1b[1m\x1b[31mneedle\x1b[0m\n", found)
+
+    def test_output_for_programs_is_never_colored(self):
+        main, *_ = self.worktree_layout()
+        self.env["CLICOLOR_FORCE"] = "1"
+        self.tool("gh", """test -z "$CLICOLOR_FORCE" || exit 10
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'""")
+        self.assertEqual(json.loads(self.cli("clone", "--list", "--format=json").stdout), ["github:team/new"])
+        commands = [["list"], ["list", "app-docs"], ["path", "app"], ["pick", "app-docs"],
+                    ["path", "--cloned", "team/app@fix"], ["open", "--print", "team/app"],
+                    ["completion", "bash"], ["shell-init", "bash"], ["self-update", "--print"],
+                    ["validate", "--json"], ["info", "--json"]]
+        commands += [["list", *extra, "--format", format] for format in ("path", "slug", "json", "yaml")
+                     for extra in ([], ["--worktrees"])]
+        commands += [[command[0], "--format", format, *command[1:]] for format in ("json", "yaml") for command in (
+            ["status"], ["status", "--worktrees"], ["stats"], ["grep", "x"], ["validate"],
+            ["cleanup", "--dry-run"], ["exec", "--", "git", "log", "-1"], ["cd", "app"])]
+        for args in commands:
+            with self.subTest(args=args):
+                out = subprocess.run([os.environ["FORGEMAP_FIXTURE_BINARY"], "--color=always", *args],
+                                     env=self.env, cwd=main, capture_output=True)
+                self.assertTrue(out.stdout or args[0] == "grep" or "--print" in args, out.stderr)
+                self.assertNotIn(b"\x1b", out.stdout)
+
+    def test_color_choice_depends_on_the_stream_and_the_environment(self):
+        try:
+            import pty
+        except ImportError:
+            self.skipTest("needs a pseudo terminal")
+        forge = {"type": "unknown", "host": "forge.test", "dir": "forge"}
+        (self.root / "forgemap.config.json").write_text(
+            json.dumps({"defaultForge": "forge", "forges": {"forge": forge}}))
+
+        def colored(args=(), terminal=None, **env):
+            """Whether stdout and stderr are colored, with one of them on a terminal."""
+            master, slave = pty.openpty()
+            streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            if terminal:
+                streams[terminal] = slave
+            run = subprocess.run(
+                [os.environ["FORGEMAP_FIXTURE_BINARY"], "validate", *args],
+                env={"TERM": "xterm", **self.env, **env}, cwd=self.root, stdin=subprocess.DEVNULL, **streams,
+            )
+            os.close(slave)
+            texts = {"stdout": run.stdout, "stderr": run.stderr}
+            if terminal:
+                texts[terminal] = b""
+                while True:
+                    try:
+                        part = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not part:
+                        break
+                    texts[terminal] += part
+            os.close(master)
+            self.assertIn(b"Validation failed.", texts["stdout"])
+            self.assertIn(b"error:", texts["stderr"])
+            return tuple(b"\x1b[" in texts[name] for name in ("stdout", "stderr"))
+
+        self.assertEqual(colored(), (False, False))
+        self.assertEqual(colored(terminal="stdout"), (True, False))
+        self.assertEqual(colored(terminal="stderr"), (False, True))
+        for env in ({"NO_COLOR": "1"}, {"TERM": "dumb"}, {"NO_COLOR": "1", "CLICOLOR_FORCE": "1"}):
+            self.assertEqual(colored(terminal="stdout", **env), (False, False), env)
+            self.assertEqual(colored(["--color=always"], **env), (True, True), env)
+        self.assertEqual(colored(terminal="stdout", NO_COLOR=""), (True, False))
+        self.assertEqual(colored(CLICOLOR_FORCE="1"), (True, True))
+        self.assertEqual(colored(CLICOLOR_FORCE="0"), (False, False))
+        self.assertEqual(colored(["--color", "never"], terminal="stdout", CLICOLOR_FORCE="1"), (False, False))
+        self.cli("list", "--color=blue", code=2)
+        # A usage error cannot be parsed, but it still follows the option.
+        self.assertIn("\x1b[", self.cli("--color", "always", "unknown", code=2).stderr)
+        self.env["CLICOLOR_FORCE"] = "1"
+        self.assertNotIn("\x1b[", self.cli("unknown", "--color=never", code=2).stderr)
+        self.assertNotIn("\x1b[", self.cli("--color", "never", "--help").stdout)
+
     def test_worktree_remove_preserves_nested_registered_checkouts(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

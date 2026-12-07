@@ -1,9 +1,9 @@
 use crate::{
+    color::{self, out},
     config::{Loaded, strarg},
     git,
     layout::{self, Repo},
-    output::{self, printable},
-    tree,
+    output, tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -93,7 +93,11 @@ impl Total {
                 "repositories"
             },
             human(self.bytes()),
-            if self.incomplete { " (incomplete)" } else { "" }
+            if self.incomplete {
+                format!(" {}", out(color::WARN, "(incomplete)"))
+            } else {
+                String::new()
+            }
         )
     }
     fn report(&self) -> Value {
@@ -215,10 +219,13 @@ fn print(total: &Total, forges: &IndexMap<String, ForgeStats>) {
     for forge in forges.values() {
         for namespace in forge.namespaces.values() {
             for (repo, size) in &namespace.repos {
-                let size_label = human(size.as_ref().ok().copied());
-                let mut line = format!("{}  {size_label}", printable(&repo.name));
+                let mut line = format!(
+                    "{}  {}",
+                    out(color::NAME, &repo.name),
+                    human(size.as_ref().ok().copied())
+                );
                 if let Err(error) = size {
-                    line += &format!("  {}", printable(&format!("{error:#}")));
+                    line += &format!("  {}", out(color::BAD, format!("{error:#}")));
                 }
                 let mut row = tree::Row::new(repo, line);
                 // Every row of a group carries the same totals, so they stay one group.
@@ -231,5 +238,5 @@ fn print(total: &Total, forges: &IndexMap<String, ForgeStats>) {
     if !rows.is_empty() {
         tree::print(&rows);
     }
-    println!("  Total  {}", total.label());
+    println!("  {}  {}", out(color::NAME, "Total"), total.label());
 }

@@ -1,4 +1,5 @@
 use crate::{
+    color::{self, out},
     config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, bitbucket_host, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
@@ -326,9 +327,10 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         pretty.push(tree::Row::new(
             r,
             if warnings.is_empty() {
-                format!("✓ {}", printable(&r.name))
+                format!("{} {}", out(color::GOOD, "✓"), out(color::NAME, &r.name))
             } else {
-                format!("! {}  {}", printable(&r.name), printable(&warnings))
+                let (mark, name) = (out(color::WARN, "!"), out(color::NAME, &r.name));
+                format!("{mark} {name}  {}", printable(&warnings))
             },
         ));
         reports.push(report);

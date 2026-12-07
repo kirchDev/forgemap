@@ -1,4 +1,5 @@
 use crate::{
+    color,
     config::Loaded,
     git,
     layout::Repo,
@@ -158,7 +159,7 @@ pub fn collect(command: &mut Command) -> io::Result<Output> {
 
 fn print_stdout(run: &Run) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "==> {} <==", run.repo.qualified())?;
+    writeln!(stdout, "{}", color::heading(&run.repo.qualified()))?;
     if let Ok(out) = &run.outcome {
         stdout.write_all(&out.stdout)?;
         if !out.stdout.is_empty() && !out.stdout.ends_with(b"\n") {

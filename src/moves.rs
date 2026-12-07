@@ -1,5 +1,5 @@
 use crate::{
-    agents,
+    agents, color,
     config::{Loaded, check_placement, flag, strarg},
     git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
@@ -142,6 +142,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
     };
     let mut out = crate::output::progress(a);
+    let mark = |style, mark| color::progress(a, style, mark);
     let mut skipped = vec![];
     let mut moves = vec![];
     let mut plans = vec![];
@@ -152,7 +153,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             if !all {
                 writeln!(
                     out,
-                    "– {}  linked worktree — not moved by origin",
+                    "{} {}  linked worktree — not moved by origin",
+                    mark(color::DIM, "–"),
                     r.qualified()
                 )?;
             }
@@ -160,14 +162,19 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
         let frozen = inspected.and_then(|()| Ok(all && tags::frozen(&r.path)?));
         if matches!(frozen, Ok(true)) {
-            writeln!(out, "– {}  frozen — not moved by --all", r.qualified())?;
+            writeln!(
+                out,
+                "{} {}  frozen — not moved by --all",
+                mark(color::DIM, "–"),
+                r.qualified()
+            )?;
             skipped.push(serde_json::json!({"path":r.path.to_str(),"reason":"frozen"}));
             continue;
         }
         match frozen.and_then(|_| plan(ctx, &r, !flag(a, "no-remote-check"))) {
             Err(e) => {
                 skipped.push(serde_json::json!({"path":r.path.to_str(),"error":e.to_string()}));
-                writeln!(out, "! {}  {e}", r.qualified())?;
+                writeln!(out, "{} {}  {e}", mark(color::WARN, "!"), r.qualified())?;
                 if !all {
                     return Err(e);
                 }
@@ -175,7 +182,12 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             Ok(None) => {
                 skipped.push(serde_json::json!({"path":r.path.to_str(),"reason":"unchanged"}));
                 if !all {
-                    writeln!(out, "✓ {}  already where origin points", r.qualified())?;
+                    writeln!(
+                        out,
+                        "{} {}  already where origin points",
+                        mark(color::GOOD, "✓"),
+                        r.qualified()
+                    )?;
                 }
             }
             Ok(Some(p)) => {
@@ -211,7 +223,12 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut done = vec![];
     for (p, row) in plans.into_iter().zip(moves) {
         if !p.apply(dry, all, flag(a, "agents"), &mut out)? {
-            writeln!(out, "– {}  frozen — not moved by --all", p.from.qualified())?;
+            writeln!(
+                out,
+                "{} {}  frozen — not moved by --all",
+                mark(color::DIM, "–"),
+                p.from.qualified()
+            )?;
             skipped.push(serde_json::json!({"path":p.from.path.to_str(),"reason":"frozen"}));
             continue;
         }

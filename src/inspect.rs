@@ -1,4 +1,5 @@
 use crate::{
+    color::{self, out},
     config::{Loaded, flag},
     git, layout, moves, tags,
 };
@@ -279,9 +280,9 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             println!(
                 "{} {:22} {}",
                 match text("severity") {
-                    "ok" => "✓",
-                    "warn" => "!",
-                    _ => "✗",
+                    "ok" => out(color::GOOD, "✓"),
+                    "warn" => out(color::WARN, "!"),
+                    _ => out(color::BAD, "✗"),
                 },
                 text("name"),
                 text("message")
@@ -290,9 +291,9 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         println!(
             "\n{}",
             if ok {
-                "All checks passed."
+                out(color::GOOD, "All checks passed.")
             } else {
-                "Validation failed."
+                out(color::BAD, "Validation failed.")
             }
         );
     }

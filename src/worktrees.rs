@@ -1,11 +1,12 @@
 use crate::{
+    color::{self, out},
     config::{Loaded, strarg},
     git::{checkout_bytes, checkout_git, checkout_path, git, pool},
     layout::{self, Repo},
-    output::printable,
     projects::{Projects, same},
     tree,
 };
+use anstyle::Style;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use std::{
@@ -534,14 +535,15 @@ impl Checkout {
     }
 
     /// What to show after the path of a checkout.
-    pub fn details(&self) -> Vec<String> {
+    pub fn details(&self) -> Vec<(Style, String)> {
         let head = self.head.as_deref().unwrap_or("?");
-        let mut details = vec![match &self.branch {
+        let position = match &self.branch {
             Some(branch) => branch.clone(),
             None => format!("detached {}", head.get(..7).unwrap_or(head)),
-        }];
-        details.extend(self.locked.then(|| "locked".into()));
-        details.extend(self.prunable.then(|| "prunable".into()));
+        };
+        let mut details = vec![(color::PLAIN, position)];
+        details.extend(self.locked.then(|| (color::WARN, "locked".into())));
+        details.extend(self.prunable.then(|| (color::WARN, "prunable".into())));
         details
     }
 
@@ -671,7 +673,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         result.push(row);
         pretty.push(tree::Row::new(
             repo,
-            crate::git::summary(&repo.path, &Err(error)),
+            crate::git::summary(color::NAME, &repo.path, &Err(error)),
         ));
     }
     let mut dirty = false;
@@ -686,16 +688,17 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     for ((head, tree, _), state) in rows.iter().zip(states) {
         dirty |= state.as_ref().is_ok_and(|s| s["dirty"] == true);
         failed |= state.is_err();
-        let mut line = crate::git::summary(&tree.path, &state);
-        // The status names the branch already.
-        for detail in tree.details().into_iter().skip(1) {
-            line += &format!("  {detail}");
-        }
         let first = shown
             .replace(*head)
             .is_none_or(|last| last.path != head.path);
+        let name = if first { color::NAME } else { color::WORKTREE };
+        let mut line = crate::git::summary(name, &tree.path, &state);
+        // The status names the branch already.
+        for (style, detail) in tree.details().into_iter().skip(1) {
+            line += &format!("  {}", out(style, detail));
+        }
         if !first || !same(&tree.path, &head.path) {
-            line += &format!("  {}", printable(&tree.path.display().to_string()));
+            line += &format!("  {}", out(color::DIM, tree.path.display()));
         }
         if first {
             pretty.push(tree::Row::new(head, line));
