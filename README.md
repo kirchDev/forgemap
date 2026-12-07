@@ -162,7 +162,13 @@ forgemap pick kirch                 # picker pre-filtered by fuzzy query
 
 ### Coding agents
 
-Install the repository's `skills/forgemap` directory in your agent's skill directory and put `forgemap` on PATH. The skill resolves local checkouts, lists remote clone candidates and reads status. Each clone or worktree addition requires explicit consent for that operation. [Agent skill](skills/forgemap/SKILL.md) · [Design decision](docs/99.adr/5.agent-integration.md)
+Put `forgemap` on PATH and install the agent skill with the [skills.sh CLI](https://skills.sh/):
+
+```bash
+pnpm dlx skills add kirchDev/forgemap
+```
+
+The skill resolves local checkouts, lists remote clone candidates and reads status. Each clone or worktree addition requires explicit consent for that operation. [Agent skill](skills/forgemap/SKILL.md) · [Design decision](docs/99.adr/5.agent-integration.md)
 
 Every command accepts `--format json` and `--format yaml`. For example, `forgemap list --worktrees --format json` reports registered checkouts, and `forgemap clone --list --forge github --format yaml` lists uncloned repositories. Existing scripts can keep using `forgemap path --cloned <slug>` for plain path output. Use stderr for diagnostics and check the exit code even when stdout contains a structured report.
 
