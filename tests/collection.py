@@ -1271,6 +1271,21 @@ exec /usr/bin/git "$@\"""")
         (self.root / "unmounted").rename(self.root / "disk")
         self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 2)
 
+    def test_backup_with_a_missing_root_keeps_the_previous_file(self):
+        self.several_roots()
+        self.repo("main/src/team/tool", "git@git.example:team/tool.git")
+        self.repo("disk/src/team/away", "git@git.example:team/away.git")
+        backup = self.root / "repos.json"
+        self.cli("backup", backup)
+        original = backup.read_bytes()
+        self.assertEqual(
+            [r["name"] for r in json.loads(original)["repositories"]], ["away", "tool"]
+        )
+        (self.root / "disk").rename(self.root / "unmounted")
+        error = self.cli("backup", backup, code=1).stderr
+        self.assertIn(f"Cannot read forge work in root {self.root / 'disk'}", error)
+        self.assertEqual(backup.read_bytes(), original)
+
     def test_cd_enters_a_match_while_another_root_is_missing(self):
         self.several_roots()
         kept = self.repo("main/src/team/tool")

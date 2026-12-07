@@ -103,10 +103,14 @@ impl Entry {
 
 /// The scan passes over folders it cannot read, which would shorten the list unnoticed.
 fn scan(ctx: &Loaded) -> Result<Vec<Repo>> {
+    for key in ctx.cfg.forges.keys() {
+        layout::check_root(ctx, key)?;
+    }
     let layout = layout::scan(ctx)?;
-    let root = ctx.root()?;
-    let bases = ctx.cfg.forges.values().map(|forge| root.join(&forge.dir));
-    for dir in bases.chain(layout.hints.into_iter().map(|(path, _)| path)) {
+    let bases = ctx.cfg.forges.values().map(|forge| ctx.forge_dir(forge));
+    let mut dirs = bases.collect::<Result<Vec<_>>>()?;
+    dirs.extend(layout.hints.into_iter().map(|(path, _)| path));
+    for dir in dirs {
         match fs::read_dir(&dir) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
                 return Err(e).with_context(|| format!("Cannot read {}", dir.display()));
