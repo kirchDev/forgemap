@@ -457,7 +457,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     let repos = if command == "pick" {
         layout::candidates(ctx, query)?
     } else {
-        layout::matches(layout::scan_for(ctx, strarg(a, "forge"))?.repos, a, query)
+        crate::tags::select(layout::scan_for(ctx, strarg(a, "forge"))?.repos, a, query)?
     };
     let paths: HashMap<_, _> = repos
         .iter()

@@ -81,6 +81,6 @@ echo "$*" >> "$HOME/calls"
     assert!(output.status.success());
     assert_eq!(
         fs::read_to_string(dir.path().join("calls")).unwrap(),
-        "status --porcelain --no-renames --untracked-files=normal\n"
+        "status --porcelain --no-renames --untracked-files=normal\nconfig --local --no-includes --list -z\n"
     );
 }

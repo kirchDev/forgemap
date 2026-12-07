@@ -120,7 +120,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     // Reports unreadable folders itself, including the root of a forge.
     let mut scan = layout::scan_quietly(ctx)?;
     scan.unreadable.retain(|folder| folder.may_match(a));
-    let repos = layout::matches(scan.repos, a, strarg(a, "query"));
+    let repos = crate::tags::select(scan.repos, a, strarg(a, "query"))?;
     let sizes = git::pool(&repos, 16, |repo| disk_usage(&repo.path));
     let mut rows: Vec<_> = repos.into_iter().zip(sizes).collect();
     rows.sort_by_key(|(_, size)| std::cmp::Reverse(size.as_ref().ok().copied()));

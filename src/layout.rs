@@ -469,6 +469,7 @@ fn filters(a: &ArgMatches) -> Vec<&str> {
         .filter(|v| !v.is_empty())
         .collect()
 }
+/// Applies every filter but `--tag`. Commands select through `tags::select`.
 pub fn matches(mut repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Vec<Repo> {
     let filters = filters(a);
     repos.retain(|r| {
@@ -604,8 +605,7 @@ pub fn tree(items: &[(Repo, String)]) {
     }
     println!();
 }
-pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let mut rows = matches(scan(ctx)?.repos, a, strarg(a, "query"));
+pub fn list(mut rows: Vec<Repo>, a: &ArgMatches) -> Result<()> {
     let mut slugs = HashMap::new();
     for repo in &rows {
         *slugs.entry(repo.slug()).or_insert(0) += 1;

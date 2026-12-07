@@ -1,6 +1,6 @@
 use crate::{
     config::{Loaded, flag},
-    git, layout, moves,
+    git, layout, moves, tags,
 };
 use anyhow::{Result, bail};
 use clap::ArgMatches;
@@ -47,6 +47,9 @@ pub fn info(a: &ArgMatches) -> Result<()> {
         }
         Ok(())
     }
+}
+fn left_frozen(plan: &moves::Plan) -> String {
+    format!("{}: frozen, not moved", plan.from.path.display())
 }
 pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut checks = vec![];
@@ -234,6 +237,19 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             false
         }
     });
+    if flag(a, "fix") {
+        plans.retain(|p| match tags::frozen(&p.from.path) {
+            Ok(false) => true,
+            Ok(true) => {
+                push("layout repair", "warn", left_frozen(p));
+                false
+            }
+            Err(e) => {
+                push("layout repair", "fail", format!("{e:#}"));
+                false
+            }
+        });
+    }
     if flag(a, "fix") && !plans.is_empty() {
         for p in &plans {
             eprintln!("{} → {}", p.from.path.display(), p.to.path.display());
@@ -241,8 +257,9 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if moves::confirm(a)? {
             for p in plans {
                 let (severity, message) =
-                    match p.apply(false, flag(a, "agents"), &mut std::io::stderr()) {
-                        Ok(()) => (
+                    match p.apply(false, true, flag(a, "agents"), &mut std::io::stderr()) {
+                        Ok(false) => ("warn", left_frozen(&p)),
+                        Ok(true) => (
                             "ok",
                             format!("moved {} to {}", p.from.path.display(), p.to.path.display()),
                         ),

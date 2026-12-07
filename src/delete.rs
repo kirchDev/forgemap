@@ -2,9 +2,11 @@ use crate::{
     config::{Loaded, flag, strarg},
     git::{checkout_bytes, checkout_path, git, remote},
     layout::{self, Repo},
+    tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
+use serde_json::json;
 use std::{
     ffi::OsStr,
     fs,
@@ -279,7 +281,9 @@ impl Evaluation {
             Err(_) => Some("remote unreachable".into()),
         }
     }
-    fn remove(&self, ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    /// Returns false if the repository stays because it is frozen. A `delete` names
+    /// one repository and ignores that state.
+    fn remove(&self, ctx: &Loaded, a: &ArgMatches, keep_frozen: bool) -> Result<bool> {
         // Re-evaluate after confirmation. A user may have changed a checkout while the prompt was open.
         let current = layout::scan_quietly(ctx)?
             .repos
@@ -295,6 +299,9 @@ impl Evaluation {
         if let Some(reason) = now.local_gate(a).or_else(|| now.check_remote(ctx)) {
             bail!("Kept {}: {reason}", self.repo.path.display())
         }
+        if keep_frozen && tags::frozen(&self.repo.path)? {
+            return Ok(false);
+        }
         for t in now.trees.iter().filter(|t| t.external) {
             remove_worktree(
                 &self.repo.path,
@@ -303,7 +310,8 @@ impl Evaluation {
             )?;
         }
         fs::remove_dir_all(&self.repo.path)?;
-        layout::invalidate()
+        layout::invalidate()?;
+        Ok(true)
     }
 }
 fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
@@ -520,7 +528,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        e.remove(ctx, a)?;
+        e.remove(ctx, a, false)?;
         prune(ctx)?;
         deleted = true;
     }
@@ -536,14 +544,17 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .as_secs() as i64;
     let mut candidates = vec![];
     let mut kept = vec![];
-    let repos = layout::matches(layout::cached(ctx, a)?, a, None);
+    let repos = tags::select(layout::cached(ctx, a)?, a, None)?;
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
-        Ok(
-            evaluate(r.clone(), Some(now - i64::from(days) * 86400))?.map(|e| {
-                let reason = e.local_gate(a).or_else(|| e.check_remote(ctx));
-                (e, reason)
-            }),
-        )
+        let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
+            return Ok(None);
+        };
+        let reason = if tags::frozen(&r.path)? {
+            Some("frozen".into())
+        } else {
+            e.local_gate(a).or_else(|| e.check_remote(ctx))
+        };
+        Ok(Some((e, reason)))
     });
     let mut failures = vec![];
     for (repo, result) in repos.iter().zip(results) {
@@ -595,7 +606,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !kept.is_empty() {
         writeln!(
             out,
-            "{} idle repo(s) kept (not safe to delete):",
+            "{} idle repo(s) kept (frozen or not safe to delete):",
             kept.len()
         )?;
         for (e, mut reason) in kept {
@@ -647,10 +658,18 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !candidates.is_empty() && !confirm(a, "Type \"yes\" to delete these repositories locally")? {
         return crate::output::result(a, report);
     }
+    let mut deleted = vec![];
     for e in candidates {
-        e.remove(ctx, a)?;
+        let path = e.repo.path.to_str();
+        if e.remove(ctx, a, true)? {
+            deleted.push(json!(path));
+        } else {
+            writeln!(out, "Kept {}: frozen", e.repo.path.display())?;
+            let kept = report["kept"].as_array_mut().unwrap();
+            kept.push(json!({"path":path,"reason":"frozen"}));
+        }
     }
     prune(ctx)?;
-    report["deleted"] = report["candidates"].clone();
+    report["deleted"] = json!(deleted);
     crate::output::result(a, report)
 }

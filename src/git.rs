@@ -853,11 +853,7 @@ pub fn status(r: &Repo) -> Result<Value> {
     )
 }
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
-    Ok(layout::matches(
-        layout::cached(ctx, a)?,
-        a,
-        strarg(a, "query"),
-    ))
+    crate::tags::select(layout::cached(ctx, a)?, a, strarg(a, "query"))
 }
 pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut results = vec![];
@@ -931,9 +927,21 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     ensure!(!flag(a, "strict") || !has_dirty, "Dirty repositories found");
     Ok(())
 }
-fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'static str> {
-    if pull && dirty(&repo.path)? {
-        return Ok("skip");
+enum Synced {
+    Ran(&'static str),
+    Skipped(&'static str),
+}
+
+fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synced> {
+    if pull {
+        // Read last, so that it is as close to the pull as possible.
+        let dirty = dirty(&repo.path)?;
+        if crate::tags::frozen(&repo.path)? {
+            return Ok(Synced::Skipped("frozen"));
+        }
+        if dirty {
+            return Ok(Synced::Skipped("dirty"));
+        }
     }
 
     let args: &[&str] = if pull {
@@ -945,7 +953,7 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'sta
         if !pull {
             checkout_command(&repo.path)?;
         }
-        return Ok(args[0]);
+        return Ok(Synced::Ran(args[0]));
     }
 
     let result = network(
@@ -958,7 +966,7 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'sta
         result.is_ok_and(|o| o.status.success()),
         "Failed to sync {slug}"
     );
-    Ok(args[0])
+    Ok(Synced::Ran(args[0]))
 }
 
 pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -985,15 +993,20 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut failed = false;
     for (slug, result) in results {
         match result {
-            Ok(action) => {
+            Ok(Synced::Skipped(reason)) => {
+                if crate::output::structured(a) {
+                    report.push(
+                        json!({"slug":slug,"action":"skip","reason":reason,"dryRun":dry_run}),
+                    );
+                } else if dry_run {
+                    println!("Would skip {slug} ({reason})");
+                } else {
+                    eprintln!("{slug} — skipped ({reason})");
+                }
+            }
+            Ok(Synced::Ran(action)) => {
                 if crate::output::structured(a) {
                     report.push(json!({"slug":slug,"action":action,"dryRun":dry_run}));
-                } else if action == "skip" {
-                    if dry_run {
-                        println!("Would skip {slug} (dirty)");
-                    } else {
-                        eprintln!("{slug} — skipped (dirty)");
-                    }
                 } else if dry_run {
                     println!("Would {action} {slug}");
                 }

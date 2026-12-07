@@ -6,6 +6,14 @@ fn option(name: &'static str, help: &'static str) -> Arg {
 fn flag(name: &'static str, help: &'static str) -> Arg {
     option(name, help).action(ArgAction::SetTrue)
 }
+fn tag_filter() -> Arg {
+    option(
+        "tag",
+        "Restrict to repositories with this exact tag (repeatable)",
+    )
+    .action(ArgAction::Append)
+    .value_parser(crate::tags::parse)
+}
 pub fn command() -> Command {
     Command::new("forgemap")
         .about("Manage a local repository layout")
@@ -27,6 +35,7 @@ pub fn command() -> Command {
         .subcommand(delete())
         .subcommand(exec())
         .subcommand(fork())
+        .subcommand(freeze())
         .subcommand(grep())
         .subcommand(import())
         .subcommand(info())
@@ -42,6 +51,8 @@ pub fn command() -> Command {
         .subcommand(stats())
         .subcommand(status())
         .subcommand(sync())
+        .subcommand(tag())
+        .subcommand(unfreeze())
         .subcommand(validate())
         .subcommand(config())
         .subcommand(forge())
@@ -133,7 +144,6 @@ fn worktree() -> Command {
 }
 
 fn profile() -> Command {
-    let slug = || Arg::new("slug").help("Cloned repository (defaults to the current directory)");
     Command::new("profile")
         .about("Manage Git identity profiles")
         .subcommand_required(true)
@@ -150,19 +160,71 @@ fn profile() -> Command {
         .subcommand(
             Command::new("show")
                 .about("Show the effective Git identity and its origins")
-                .arg(slug()),
+                .arg(cloned_slug()),
         )
         .subcommand(
             Command::new("set")
                 .about("Use a profile for this repository")
                 .arg(Arg::new("profile").required(true))
-                .arg(slug()),
+                .arg(cloned_slug()),
         )
         .subcommand(
             Command::new("unset")
                 .about("Remove the repository's profile exception")
-                .arg(slug()),
+                .arg(cloned_slug()),
         )
+}
+
+fn cloned_slug() -> Arg {
+    Arg::new("slug").help("Cloned repository (defaults to the current directory)")
+}
+
+fn tag() -> Command {
+    let tag = || {
+        Arg::new("tag")
+            .help("Letters, digits, '-', '_' and '.' (case-sensitive)")
+            .required(true)
+            .value_parser(crate::tags::parse)
+    };
+    Command::new("tag")
+        .about("Manage the tags of a repository, which --tag selects by")
+        .subcommand_required(true)
+        .arg(
+            option("config", "Path to the forgemap config")
+                .value_parser(value_parser!(PathBuf))
+                .global(true),
+        )
+        .subcommand(
+            Command::new("add")
+                .about("Add a tag to a repository")
+                .arg(tag())
+                .arg(cloned_slug()),
+        )
+        .subcommand(
+            Command::new("remove")
+                .about("Remove a tag from a repository")
+                .arg(tag())
+                .arg(cloned_slug()),
+        )
+        .subcommand(
+            Command::new("show")
+                .about("Show the tags of a repository and whether it is frozen")
+                .arg(cloned_slug()),
+        )
+}
+
+fn freeze() -> Command {
+    Command::new("freeze")
+        .about("Keep sync --pull, cleanup, move --all and validate --fix away from a repository")
+        .arg(cloned_slug())
+        .arg(option("config", "Path to the forgemap config").value_parser(value_parser!(PathBuf)))
+}
+
+fn unfreeze() -> Command {
+    Command::new("unfreeze")
+        .about("Let collection commands change a frozen repository again")
+        .arg(cloned_slug())
+        .arg(option("config", "Path to the forgemap config").value_parser(value_parser!(PathBuf)))
 }
 
 fn forge() -> Command {
@@ -299,6 +361,7 @@ fn sync() -> Command {
         .arg(option("forge", "Restrict to a single forge alias"))
         .arg(option("filter", "filter").action(ArgAction::Append))
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(tag_filter())
         .arg(flag("cache", "Use the scanned-repos cache"))
         .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
         .arg(
@@ -322,6 +385,7 @@ fn stats() -> Command {
             .action(ArgAction::Append),
         )
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(tag_filter())
         .arg(
             option(
                 "config",
@@ -349,6 +413,7 @@ fn exec() -> Command {
                 .action(ArgAction::Append),
         )
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(tag_filter())
         .arg(flag("cache", "Use the scanned-repos cache"))
         .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
         .arg(
@@ -382,6 +447,7 @@ fn grep() -> Command {
                 .action(ArgAction::Append),
         )
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(tag_filter())
         .arg(flag("cache", "Use the scanned-repos cache"))
         .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
         .arg(
@@ -405,6 +471,7 @@ fn status() -> Command {
         .arg(option("forge", "Restrict to a single forge alias"))
         .arg(option("filter", "filter").action(ArgAction::Append))
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(tag_filter())
         .arg(flag("cache", "Use the scanned-repos cache"))
         .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
         .arg(
@@ -480,6 +547,7 @@ fn list() -> Command {
         .arg(Arg::new("query").help("Optional search term (matched fuzzily against <owner>/<repo>). Omit to list every repo."))
 .arg(option("format","Output format: auto (default), pretty, path, slug, json, or yaml. auto picks pretty in a TTY, path when piped."))
 .arg(option("filter","filter").action(ArgAction::Append))
+.arg(tag_filter())
 .arg(option("limit","Maximum number of matches to print (default: unlimited)"))
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
 }
@@ -593,6 +661,7 @@ fn cleanup() -> Command {
     Command::new("cleanup").about("List stale, clean, fully-pushed repos whose remote still exists, then delete them locally after confirmation")
 .arg(option("days","Minimum age in days since the last commit (default 365)"))
 .arg(option("forge","Restrict to a single forge alias"))
+.arg(tag_filter())
 .arg(flag("dry-run","Only list candidates; never prompt or delete"))
 .arg(flag("yes","Skip the interactive confirmation (deletes immediately)"))
 .arg(flag("include-worktrees","Also remove linked worktrees outside the repo directory"))

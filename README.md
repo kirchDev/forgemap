@@ -210,6 +210,20 @@ forgemap grep --regex --ignore-case 'todo|fixme' --filter kirchDev
 
 All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
 
+### Tag and freeze repos
+
+```bash
+forgemap tag add work kirchDev/forgemap   # without a slug: the current repo
+forgemap tag remove work kirchDev/forgemap
+forgemap tag show kirchDev/forgemap       # tags and frozen state
+forgemap status --tag work --tag oss      # repos with any of these tags
+
+forgemap freeze kirchDev/forgemap         # leave this repo as it is
+forgemap unfreeze kirchDev/forgemap
+```
+
+`--tag` works on `list`, `status`, `sync`, `exec`, `grep`, `stats` and `cleanup`. Tags are exact and case-sensitive. `sync --pull`, `cleanup`, `move --all` and `validate --fix` skip a frozen repo and say so. Both are stored in the local Git config of the clone, so they are not shared between machines. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#tag-and-freeze-repositories).
+
 ### See what uses the disk — `stats`
 
 ```bash

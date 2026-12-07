@@ -612,6 +612,190 @@ fi""")
         self.cli("profile", "apply", "--yes", code=1)
         self.assertFalse((base / "git").exists())
 
+    def test_tags_select_repositories_in_every_collection_command(self):
+        a = self.repo("comGithub/team/a")
+        b = self.repo("comGithub/team/b")
+        c = self.repo("comGithub/other/c")
+        self.cli("tag", "add", "v1.x", "team/a")
+        self.cli("tag", "add", "v1.x", "other/c")
+        self.cli("tag", "add", "Work", "team/a")
+        self.cli("tag", "add", "work", "team/b")
+        self.assertEqual(
+            json.loads(self.cli("tag", "add", "Work", "--format=json", cwd=a).stdout),
+            {"path": str(a), "tags": ["Work", "v1.x"], "frozen": False},
+        )
+        self.assertEqual(self.git(a, "config", "--local", "--get-all", "forgemap.tag"), "v1.x\nWork")
+
+        def listed(*args):
+            return self.cli("list", "--format=slug", *args).stdout.split()
+
+        self.assertEqual(listed("--tag", "v1.x"), ["other/c", "team/a"])
+        self.assertEqual(listed("--tag", "Work"), ["team/a"])
+        self.assertEqual(listed("--tag", "Work", "--tag", "work"), ["team/a", "team/b"])
+        self.assertEqual(listed("--tag", "v1.x", "--filter", "team"), ["team/a"])
+        self.assertEqual(listed("c", "--tag", "v1.x"), ["other/c"])
+        self.assertEqual(listed("--tag", "v1"), [])
+        for command in (["status"], ["status", "--worktrees"], ["list", "--worktrees"]):
+            rows = json.loads(self.cli(*command, "--tag=work", "--format=json").stdout)
+            self.assertEqual([row["localPath"] for row in rows], [str(b)])
+        self.assertEqual(self.cli("sync", "--dry-run", "--tag=work").stdout, "Would fetch team/b\n")
+        self.assertEqual(self.cli("exec", "--tag=work", "--", "true").stdout, "==> github:team/b <==\n")
+        for repo in (a, b):
+            (repo / "file").write_text("needle\n")
+            self.git(repo, "add", "file")
+        rows = json.loads(self.cli("grep", "--tag=work", "--format=json", "needle").stdout)
+        self.assertEqual([row["slug"] for row in rows], ["github:team/b"])
+        stats = json.loads(self.cli("stats", "--tag=work", "--format=json").stdout)
+        self.assertEqual(stats["repositories"], 1)
+
+        # The dot is no wildcard, and removing an absent tag changes nothing.
+        self.git(c, "config", "--add", "forgemap.tag", "v1-x")
+        for _ in range(2):
+            self.cli("tag", "remove", "v1.x", "other/c")
+        self.assertIn("tags    v1-x\n", self.cli("tag", "show", "other/c").stdout)
+
+    def test_tags_are_shared_by_worktrees_and_follow_a_move(self):
+        repo = self.repo("comGithub/team/old", "git@github.com:team/new.git")
+        linked = self.root / "linked"
+        self.git(repo, "worktree", "add", "-qb", "topic", linked)
+        self.cli("tag", "add", "api", cwd=linked)
+        self.cli("freeze", cwd=linked)
+        self.assertIn("tags    api\n  frozen  yes\n", self.cli("tag", "show", "team/old").stdout)
+        # Naming one repository moves it even if it is frozen.
+        self.cli("move", "team/old", "--no-remote-check")
+        self.assertIn("tags    api\n  frozen  yes\n", self.cli("tag", "show", "team/new").stdout)
+        self.cli("unfreeze", "team/new")
+        self.assertIn("tags    api\n  frozen  no\n", self.cli("unfreeze", "team/new").stdout)
+
+    def test_tags_reject_unsafe_names_and_unreadable_repositories(self):
+        repo = self.repo("comGithub/team/a")
+        broken = self.repo("comGithub/team/broken")
+        for tag in ("", " ", "a b", "a\nb", "\x1b[31m", ".a", "a*", "ä", "a/b"):
+            self.cli("tag", "add", tag, cwd=repo, code=2)
+            self.cli("list", "--tag", tag, code=2)
+        # A value written by hand never reaches the terminal.
+        self.git(repo, "config", "--add", "forgemap.tag", "\x1b[31m")
+        self.assertIn("tags    none", self.cli("tag", "show", cwd=repo).stdout)
+        self.cli("tag", "add", "api", "team/a")
+        (broken / ".git/config").write_text("[")
+        failed = self.cli("exec", "--tag=api", "--", "touch", "ran", code=1)
+        self.assertIn("Cannot read the tags of github:team/broken", failed.stderr)
+        self.assertFalse((repo / "ran").exists())
+        # Without --tag nothing reads them.
+        self.assertIn("team/broken", self.cli("list", "--format=slug").stdout)
+
+    def test_tags_are_read_only_when_needed(self):
+        self.repo("comGithub/team/a")
+        self.tool("git", """
+test "$1" != config || echo read >> "$HOME/config-reads"
+exec /usr/bin/git "$@"
+""")
+        self.cli("list")
+        self.cli("status")
+        self.cli("sync")
+        self.cli("exec", "--", "true")
+        self.assertFalse((self.home / "config-reads").exists())
+        self.cli("list", "--tag=api")
+        self.assertTrue((self.home / "config-reads").exists())
+
+    def test_frozen_repositories_are_fetched_but_not_pulled(self):
+        seed = self.repo("upstream")
+        team = self.root / "comGithub/team"
+        team.mkdir(parents=True)
+        for name in ("frozen", "invalid", "free"):
+            self.git(self.root, "clone", "-q", seed, team / name)
+        old = self.git(seed, "rev-parse", "HEAD")
+        self.git(seed, "commit", "-qm", "next", "--allow-empty")
+        self.cli("freeze", "team/frozen")
+        (team / "frozen/local").touch()
+        self.assertIn(
+            "Would skip team/frozen (frozen)", self.cli("sync", "--pull", "--dry-run").stdout
+        )
+        self.git(team / "invalid", "config", "forgemap.frozen", "maybe")
+        out = self.cli("sync", "--pull", code=1)
+        self.assertIn("team/frozen — skipped (frozen)", out.stderr)
+        self.assertIn("Invalid value for forgemap.frozen", out.stderr)
+        heads = {n: self.git(team / n, "rev-parse", "HEAD") for n in ("frozen", "invalid", "free")}
+        new = self.git(seed, "rev-parse", "HEAD")
+        self.assertEqual(heads, {"frozen": old, "invalid": old, "free": new})
+        rows = json.loads(self.cli("sync", "--pull", "--query=frozen", "--format=json").stdout)
+        self.assertEqual(
+            rows, [{"slug": "team/frozen", "action": "skip", "reason": "frozen", "dryRun": False}]
+        )
+        self.cli("sync")
+        self.assertEqual(self.git(team / "frozen", "rev-parse", "origin/main"), new)
+
+    def test_cleanup_keeps_frozen_repositories_and_delete_does_not(self):
+        frozen, invalid, late, idle = (
+            self.repo(f"comGithub/team/{n}", f"https://github.com/team/{n}")
+            for n in ("frozen", "invalid", "late", "idle")
+        )
+        self.cli("freeze", "team/frozen")
+        self.git(invalid, "config", "forgemap.frozen", "maybe")
+        # The second remote check is the one after the confirmation.
+        self.tool("gh", f"""
+if test "$2" = repos/team/late; then
+    test ! -e "$HOME/checked" || git -C "{late}" config forgemap.frozen true
+    touch "$HOME/checked"
+fi
+echo "${{2#repos/}}" """)
+        report = json.loads(self.cli("cleanup", "--yes", "--format=json").stdout)
+        self.assertEqual(report["deleted"], [str(idle)])
+        self.assertEqual(
+            report["kept"],
+            [{"path": str(frozen), "reason": "frozen"}, {"path": str(late), "reason": "frozen"}],
+        )
+        self.assertEqual([row["path"] for row in report["errors"]], [str(invalid)])
+        self.assertFalse(idle.exists())
+        self.assertTrue(frozen.exists() and invalid.exists() and late.exists())
+        self.assertIn("— frozen", self.cli("cleanup", "--dry-run").stdout)
+        self.cli("delete", "team/frozen", "--yes")
+        self.assertFalse(frozen.exists())
+
+    def test_cleanup_deletes_only_tagged_repositories(self):
+        self.tool("gh", 'echo "${2#repos/}"')
+        kept = self.repo("comGithub/team/kept", "https://github.com/team/kept")
+        old = self.repo("comGithub/team/old", "https://github.com/team/old")
+        self.cli("tag", "add", "old", "team/old")
+        self.cli("cleanup", "--yes", "--tag=old")
+        self.assertTrue(kept.exists())
+        self.assertFalse(old.exists())
+
+    def test_layout_repairs_leave_frozen_repositories_in_place(self):
+        names = ("frozen", "invalid", "late", "free")
+
+        # Freezes "late" after planning, when Git lists its worktrees for the second time.
+        self.tool("git", """
+if test "$1 $2" = "worktree list" && test "${PWD##*/}" = late; then
+    test ! -e "$HOME/planned" || /usr/bin/git config forgemap.frozen true
+    touch "$HOME/planned"
+fi
+exec /usr/bin/git "$@"
+""")
+        for owner, command, code in (
+            ("one", ("move", "--all", "--yes", "--no-remote-check"), 0),
+            ("two", ("validate", "--fix", "--yes"), 1),
+        ):
+            repos = [self.repo(f"comGithub/{owner}/{n}", f"git@github.com:{owner}/new-{n}") for n in names]
+            (self.home / "planned").unlink(missing_ok=True)
+            self.cli("freeze", f"{owner}/frozen")
+            self.git(repos[1], "config", "forgemap.frozen", "maybe")
+            if owner == "one":
+                report = json.loads(self.cli(*command, "--format=json", code=code).stdout)
+                self.assertEqual([row["from"] for row in report["moves"]], [str(repos[3])])
+                self.assertEqual(
+                    [row["path"] for row in report["skipped"] if row.get("reason") == "frozen"],
+                    [str(repos[0]), str(repos[2])],
+                )
+            else:
+                self.tool("gh", "exit 0")
+                out = self.cli(*command, code=code).stdout
+                self.assertIn(f"{repos[0]}: frozen, not moved", out)
+                self.assertIn(f"{repos[2]}: frozen, not moved", out)
+                self.assertIn("Invalid value for forgemap.frozen", out)
+            self.assertEqual([repo.exists() for repo in repos], [True, True, True, False])
+            shutil.rmtree(self.root / "comGithub" / owner)
+
     def test_named_wrapper_completes_nested_commands_and_flags(self):
         (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
         script = """

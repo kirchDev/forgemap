@@ -23,6 +23,7 @@ mod self_update;
 mod self_update_tests;
 mod shell;
 mod stats;
+mod tags;
 mod update_check;
 mod update_files;
 mod version;
@@ -54,6 +55,7 @@ fn run() -> Result<()> {
         "clone" => git::clone_repos(&profile::load(a)?, a),
         "status" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "status"),
         "status" => git::statuses(&profile::load(a)?, a),
+        "tag" | "freeze" | "unfreeze" => tags::run(&profile::load(a)?, cmd, a),
         "stats" => stats::run(&profile::load(a)?, a),
         "exec" => exec::exec(&profile::load(a)?, a),
         "grep" => {
@@ -85,7 +87,10 @@ fn run() -> Result<()> {
         "completion" | "shell-init" => shell::run(cmd, a),
         "self-update" => std::process::exit(self_update::run(a)?),
         "list" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "list"),
-        "list" => layout::list(&profile::load(a)?, a),
+        "list" => {
+            let repos = layout::scan(&profile::load(a)?)?.repos;
+            layout::list(tags::select(repos, a, strarg(a, "query"))?, a)
+        }
         "path" if flag(a, "cloned") => output::path(
             a,
             &worktrees::path(&profile::load(a)?, strarg(a, "slug").unwrap())?,

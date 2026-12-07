@@ -3,9 +3,11 @@ use crate::{
     config::{Loaded, flag, strarg},
     git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
+    tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
+use serde_json::Value;
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -155,7 +157,13 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             continue;
         }
-        match inspected.and_then(|()| plan(ctx, &r, !flag(a, "no-remote-check"))) {
+        let frozen = inspected.and_then(|()| Ok(all && tags::frozen(&r.path)?));
+        if matches!(frozen, Ok(true)) {
+            writeln!(out, "– {}  frozen — not moved by --all", r.qualified())?;
+            skipped.push(serde_json::json!({"path":r.path.to_str(),"reason":"frozen"}));
+            continue;
+        }
+        match frozen.and_then(|_| plan(ctx, &r, !flag(a, "no-remote-check"))) {
             Err(e) => {
                 skipped.push(serde_json::json!({"path":r.path.to_str(),"error":e.to_string()}));
                 writeln!(out, "! {}  {e}", r.qualified())?;
@@ -186,7 +194,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
         }
     }
-    let report = |applied: bool| {
+    let report = |applied: bool, moves: &[Value], skipped: &[Value]| {
         crate::output::result(
             a,
             serde_json::json!({"dryRun":dry,"applied":applied,"moves":moves,"skipped":skipped}),
@@ -194,13 +202,19 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     };
     if plans.is_empty() {
         eprintln!("Nothing to move.");
-        return report(false);
+        return report(false, &moves, &skipped);
     }
     if all && !dry && !confirm(a)? {
-        return report(false);
+        return report(false, &moves, &skipped);
     }
-    for p in plans {
-        p.apply(dry, flag(a, "agents"), &mut out)?;
+    let mut done = vec![];
+    for (p, row) in plans.into_iter().zip(moves) {
+        if !p.apply(dry, all, flag(a, "agents"), &mut out)? {
+            writeln!(out, "– {}  frozen — not moved by --all", p.from.qualified())?;
+            skipped.push(serde_json::json!({"path":p.from.path.to_str(),"reason":"frozen"}));
+            continue;
+        }
+        done.push(row);
         if !dry && p.from.path != p.to.path {
             let base = ctx.forge_dir(&ctx.cfg.forges[&p.from.forge])?;
             for dir in p
@@ -220,7 +234,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if dry {
         eprintln!("Dry run — nothing moved.");
     }
-    report(!dry)
+    report(!dry && !done.is_empty(), &done, &skipped)
 }
 
 pub fn confirm(a: &ArgMatches) -> Result<bool> {
@@ -238,7 +252,14 @@ pub fn confirm(a: &ArgMatches) -> Result<bool> {
 }
 
 impl Plan {
-    pub fn apply(&self, dry: bool, carry_agents: bool, out: &mut impl Write) -> Result<()> {
+    /// Returns false if the checkout stays because `keep_frozen` is set and it is frozen.
+    pub fn apply(
+        &self,
+        dry: bool,
+        keep_frozen: bool,
+        carry_agents: bool,
+        out: &mut impl Write,
+    ) -> Result<bool> {
         let from = &self.from.path;
         let to = &self.to.path;
         if !dry {
@@ -253,9 +274,16 @@ impl Plan {
                 "origin changed since planning: {}",
                 from.display()
             );
-            if from != to {
+            let nested = if from != to {
                 check_destination(&self.base, from, to)?;
-                let nested = crate::worktrees::nested_to_repair(from)?;
+                crate::worktrees::nested_to_repair(from)?
+            } else {
+                vec![]
+            };
+            if keep_frozen && tags::frozen(from)? {
+                return Ok(false);
+            }
+            if from != to {
                 relocate(from, to)?;
                 let finish = repair(to, &nested).and_then(|()| self.update_origin());
                 if let Err(failure) = finish {
@@ -284,7 +312,7 @@ impl Plan {
             }
             agents::migrate(from, to, dry, out)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn update_origin(&self) -> Result<()> {
