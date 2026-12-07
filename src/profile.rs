@@ -735,7 +735,12 @@ pub fn run(ctx: &Loaded, args: &ArgMatches) -> Result<()> {
         eprintln!("Git profile files are stale; run forgemap profile apply");
     }
     let path = if let Some(s) = strarg(a, "slug") {
-        layout::locate(ctx, s, true)?.path
+        let locate = if sub == "show" {
+            layout::locate_named
+        } else {
+            layout::locate
+        };
+        locate(ctx, s, true)?.path
     } else {
         git::current_checkout()?
     };

@@ -134,6 +134,8 @@ code "$(forgemap path forgemap)"         # feed any tool that takes a directory
 
 Prints where a repo lives — or *would* live, if it isn't cloned yet, which makes it useful for scripting a clone target. An exact `owner/repo` never touches the disk, so a strict slug always wins over a fuzzy match; ambiguous fuzzy terms error with the candidate list rather than guessing.
 
+`cd`, `path`, `open`, `pick` and `profile show` prefer an exact repository name: `forgemap cd skills` goes to the only repo called `skills`, whatever else matches fuzzily. If several repos have that name, only those are offered. Upper and lower case are ignored on GitHub and GitLab, but not on plain Git forges.
+
 ### List, search and pick on demand
 
 ```bash

@@ -1080,6 +1080,66 @@ Get-Content -LiteralPath $PROFILE
         self.assertEqual(len(json.loads(self.cli("status", "--format", "json").stdout)), 3)
         self.assertIn("Multiple matching", self.cli("pick", code=1).stderr)
 
+    def test_exact_name_wins_single_repository_lookups(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "github",
+            "profiles": {"p": {"user.name": "Profile"}},
+            "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": "hub"},
+                "plain": {"type": "git", "host": "git.test", "dir": "plain"},
+            },
+        }))
+        exact = self.repo("hub/team/skills", "https://github.com/team/skills")
+        scattered = self.repo("hub/some-kinds/illustrations")
+        self.tool("xdg-open", 'echo "$1" > "$HOME/opened"')
+        self.tool("open", 'echo "$1" > "$HOME/opened"')
+
+        def path(*args):
+            return json.loads(self.cli(*args, "--format=json").stdout)["path"]
+
+        for query in ("skills", "SKILLS"):
+            for command in (["cd"], ["path"], ["path", "--cloned"], ["pick"],
+                            ["pick", "--worktrees"], ["profile", "show"]):
+                with self.subTest(command=command, query=query):
+                    self.assertEqual(path(*command, query), str(exact))
+        self.cli("open", "skills")
+        self.assertEqual((self.home / "opened").read_text().strip(), str(exact))
+        self.assertEqual(
+            self.cli("open", "--print", "skills").stdout.strip(), "https://github.com/team/skills"
+        )
+        self.assertEqual(len(self.cli("list", "skills", "--format=slug").stdout.splitlines()), 2)
+
+        # A command that changes something keeps the fuzzy candidates.
+        before = (exact / ".git/config").read_text()
+        for command in (["move", "skills", "--no-remote-check"], ["profile", "set", "p", "skills"],
+                        ["profile", "unset", "skills"]):
+            with self.subTest(command=command):
+                self.assertIn("some-kinds/illustrations", self.cli(*command, code=1).stderr)
+        self.cli("delete", "skills", "--yes", code=1)
+        self.assertEqual((exact / ".git/config").read_text(), before)
+
+        # Without an exact name the fuzzy search decides.
+        self.assertEqual(path("path", "illustr"), str(scattered))
+        self.assertIn("some-kinds/illustrations", self.cli("path", "skill", code=1).stderr)
+
+        # A plain Git forge respects case.
+        plain = self.repo("plain/team/Skills")
+        self.assertEqual(path("path", "skills"), str(exact))
+        for command in ("path", "pick"):
+            several = self.cli(command, "Skills", code=1)
+            self.assertEqual(several.stdout, "")
+            self.assertIn("github:team/skills", several.stderr)
+            self.assertIn("plain:team/Skills", several.stderr)
+            self.assertNotIn("illustrations", several.stderr)
+        self.assertEqual(path("path", "--cloned", "plain:team/Skills"), str(plain))
+
+    def test_ambiguous_lookup_shortens_a_long_candidate_list(self):
+        for i in range(12):
+            (self.root / f"comGithub/team/tool-{i:02}/.git").mkdir(parents=True)
+        error = self.cli("path", "tool", code=1).stderr
+        self.assertEqual(error.count("github:team/tool-"), 10)
+        self.assertIn("and 2 more", error)
+
     def test_cleanup_rechecks_remote_and_removes_only_eligible_checkouts(self):
         clean = self.repo("comGithub/team/clean", "https://github.com/team/clean")
         dirty = self.repo("comGithub/team/dirty", "https://github.com/team/dirty")

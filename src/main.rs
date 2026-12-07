@@ -62,7 +62,7 @@ fn run() -> Result<()> {
         "pick" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "pick"),
         "pick" => {
             let ctx = profile::load(a)?;
-            let rows = layout::matches(layout::scan(&ctx)?.repos, a, strarg(a, "query"));
+            let rows = layout::candidates(&ctx, strarg(a, "query"))?;
             output::path(a, &layout::pick(&ctx, &rows)?.path)
         }
         "worktree" => worktrees::run(&profile::load(a)?, a),
@@ -77,7 +77,7 @@ fn run() -> Result<()> {
         ),
         "path" => output::path(
             a,
-            &layout::locate(
+            &layout::locate_named(
                 &profile::load(a)?,
                 strarg(a, "slug").unwrap(),
                 flag(a, "cloned"),

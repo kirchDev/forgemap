@@ -221,7 +221,7 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
         ensure!(tree.accessible(&common), "Worktree is inaccessible");
         return Ok(tree.path.clone());
     }
-    Ok(layout::locate(ctx, query, true)?.path)
+    Ok(layout::locate_named(ctx, query, true)?.path)
 }
 
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -451,7 +451,12 @@ impl Checkout {
 pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     use serde_json::json;
     use std::collections::{HashMap, HashSet};
-    let repos = layout::matches(layout::scan(ctx)?.repos, a, strarg(a, "query"));
+    let query = strarg(a, "query");
+    let repos = if command == "pick" {
+        layout::candidates(ctx, query)?
+    } else {
+        layout::matches(layout::scan(ctx)?.repos, a, query)
+    };
     let paths: HashMap<_, _> = repos
         .iter()
         .filter_map(|r| r.path.canonicalize().ok().map(|p| (p, r)))

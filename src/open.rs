@@ -80,7 +80,7 @@ fn wait_for_editor(editor: &mut Command) -> std::io::Result<ExitStatus> {
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let web = flag(a, "web") || flag(a, "print");
     let repo = if let Some(slug) = strarg(a, "slug") {
-        layout::locate(ctx, slug, !web)?
+        layout::locate_named(ctx, slug, !web)?
     } else {
         let path = git::current_checkout()
             .context("Run open inside a checkout, or pass a repository slug")?;

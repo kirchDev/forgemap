@@ -380,6 +380,29 @@ pub fn no_match(ctx: &Loaded) -> Result<anyhow::Error> {
         )
     })
 }
+/// Candidates for a read-only lookup of one repository. Exact names exclude fuzzy matches.
+pub fn candidates(ctx: &Loaded, query: Option<&str>) -> Result<Vec<Repo>> {
+    let repos = scan(ctx)?.repos;
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return Ok(repos);
+    };
+    let named: Vec<_> = repos
+        .iter()
+        .filter(|r| {
+            if ctx.cfg.forges[&r.forge].case_insensitive_slugs() {
+                r.name.eq_ignore_ascii_case(q)
+            } else {
+                r.name == q
+            }
+        })
+        .cloned()
+        .collect();
+    Ok(if named.is_empty() {
+        rank(repos, q)
+    } else {
+        named
+    })
+}
 pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
     match repos {
         [] => Err(no_match(ctx)?),
@@ -392,7 +415,17 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
                 .interact()?;
             Ok(many[i].clone())
         }
-        _ => bail!("Multiple matching repos. Pass a qualified slug."),
+        many => {
+            const SHOWN: usize = 10;
+            let mut message = String::from("Multiple matching repos. Pass a qualified slug.");
+            for repo in many.iter().take(SHOWN) {
+                message.push_str(&format!("\n  {}", repo.qualified()));
+            }
+            if many.len() > SHOWN {
+                message.push_str(&format!("\n  and {} more", many.len() - SHOWN));
+            }
+            bail!(message)
+        }
     }
 }
 pub fn tree(items: &[(Repo, String)]) {
@@ -679,6 +712,14 @@ impl Slug {
 /// Resolve an actual Git remote, preferring the checkout's existing forge when eligible.
 pub fn resolve_remote(ctx: &Loaded, origin: &str, preferred_forge: Option<&str>) -> Result<Repo> {
     parse_remote(origin)?.resolve_host(ctx, preferred_forge)
+}
+
+/// `locate` for commands that change nothing: an exact repository name beats fuzzy matches.
+pub fn locate_named(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
+    if q.contains('/') || q.trim().is_empty() {
+        return locate(ctx, q, cloned);
+    }
+    pick(ctx, &candidates(ctx, Some(q))?)
 }
 
 pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
