@@ -868,6 +868,41 @@ fn a_release_the_tap_does_not_carry_yet_is_no_homebrew_update() {
 }
 
 #[test]
+fn a_homebrew_downgrade_is_refused_before_brew_runs() {
+    let fixture = Fixture::homebrew();
+    // `brew upgrade` succeeds and keeps a version newer than the formula. The stand-in
+    // can answer `--version`, which the test executable cannot.
+    fixture.write("same", &program(VERSION));
+    fixture.manager(
+        "brew",
+        BREW_QUERY,
+        "brew/opt/forgemap",
+        "if [ -e same ]; then /bin/mv -f same brew/opt/forgemap/bin/forgemap; fi",
+    );
+    let release = Release::new();
+    let mut replies = release.publish();
+    replies.insert(FORMULA_PATH.into(), formula("0.9.0"));
+    let (server, _) = serve(replies);
+
+    let output = fixture.run("--force --yes", &server, &release.key);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("`brew upgrade` cannot downgrade"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Updated"));
+    assert!(fixture.manager_calls().is_empty());
+    fixture.assert_untouched("downgrade");
+
+    // Without --force an older formula is no update, as for the other channels.
+    let output = fixture.run("--yes", &server, &release.key);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("is up to date"));
+}
+
+#[test]
 fn a_homebrew_update_needs_brew_on_the_path() {
     let fixture = Fixture::homebrew();
     let release = Release::new();

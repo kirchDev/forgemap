@@ -90,6 +90,11 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
         println!("forgemap v{VERSION} is up to date (latest: v{latest}).");
         return Ok(0);
     }
+    if install.kind == Kind::Homebrew && outdated != Some(true) {
+        bail!(
+            "The tap holds forgemap v{latest}, which is older than v{VERSION}, and `brew upgrade` cannot downgrade. Nothing was changed. To go back, run `brew uninstall forgemap`, `brew update` and `brew install kirchdev/tap/forgemap`."
+        );
+    }
     println!("forgemap v{VERSION} → v{latest}");
     if let Some(cmd) = command {
         println!("  command   {cmd}");
