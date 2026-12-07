@@ -117,8 +117,11 @@ fn git_stdout(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Re
     Ok(out.stdout)
 }
 
-pub fn adapter(f: &Forge) -> Result<Command> {
-    let mut c = match f.kind.as_str() {
+const BATCH_SSH: &str = "ssh -oBatchMode=yes -oConnectTimeout=5";
+
+/// The forge's CLI with the user's own Git and SSH environment, prompts included.
+fn forge_command(f: &Forge) -> Result<Command> {
+    Ok(match f.kind.as_str() {
         "github" => {
             let mut cmd = Command::new("gh");
             cmd.env("GH_HOST", &f.host);
@@ -131,9 +134,13 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         }
         "git" => Command::new("git"),
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
-    };
+    })
+}
+
+pub fn adapter(f: &Forge) -> Result<Command> {
+    let mut c = forge_command(f)?;
     c.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=5");
+        .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
 /// Network commands must finish even when an SSH helper is hung. Temporary
@@ -340,7 +347,7 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
     let slug = r.slug();
     let prefix = ssh_alias.map(|_| alias_prefix(s)).transpose()?;
     let alias_url = prefix.as_ref().map(|p| format!("{p}{slug}.git"));
-    let mut c = adapter(f)?;
+    let mut c = forge_command(f)?;
     let target = if let Some(prefix) = &prefix {
         alias_clone_target(&mut c, f, prefix, &slug)?
     } else {
@@ -558,7 +565,7 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'sta
     let result = network(
         checkout_command(&repo.path)?
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=5")
+            .env("GIT_SSH_COMMAND", BATCH_SSH)
             .args(args),
     );
     ensure!(

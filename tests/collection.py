@@ -1592,6 +1592,27 @@ esac
         for scheme in ("ssh://git@lab.example/", "git@lab.example:"):
             self.assertEqual(self.cli("path", scheme + page).stdout, f"{self.root}/lab/{page}\n")
 
+    def test_single_clone_leaves_prompts_and_ssh_command_to_the_user(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "plain",
+            "forges": {"plain": {"type": "git", "host": "git.example", "dir": "plain"}},
+        }))
+        del self.env["GIT_TERMINAL_PROMPT"]
+        self.repo("served")
+        # Real Git starts the transport; the double answers with a local repository.
+        for name in ("ssh", "my-ssh"):
+            self.tool(name, f"""echo "${{0##*/}}|$GIT_TERMINAL_PROMPT|$*" >> calls
+exec git-upload-pack '{self.root}/served'""")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        self.cli("clone", "team/one")
+        self.env["GIT_SSH_COMMAND"] = "my-ssh -i work"
+        self.cli("clone", "team/two")
+        # Git first probes an unfamiliar SSH command for its option style.
+        default, *_, custom = (self.root / "calls").read_text().splitlines()
+        self.assertRegex(default, r"^ssh\|\|")
+        self.assertNotIn("BatchMode", default)
+        self.assertRegex(custom, r"^my-ssh\|\|-i work ")
+
     def test_single_clone_preserves_checkout_path_bytes(self):
         parent = self.root / os.fsdecode(b"root-\xff")
         parent.mkdir()
