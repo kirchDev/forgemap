@@ -1,4 +1,5 @@
 use crate::config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg};
+use crate::output::printable;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use nucleo_matcher::{
@@ -162,7 +163,7 @@ impl Layout {
         let mut reported = REPORTED.lock().unwrap();
         for (forge, message) in &self.unavailable {
             if only.is_none_or(|key| key == forge) && reported.insert(message.clone()) {
-                eprintln!("{message}");
+                eprintln!("{}", printable(message));
             }
         }
     }
@@ -578,7 +579,7 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
         [] => Err(no_match(ctx)?),
         [one] => Ok(one.clone()),
         many if std::io::stderr().is_terminal() && std::io::stdin().is_terminal() => {
-            let names: Vec<_> = many.iter().map(Repo::qualified).collect();
+            let names: Vec<_> = many.iter().map(|r| printable(&r.qualified())).collect();
             let i = dialoguer::Select::new()
                 .with_prompt("Select a repository")
                 .items(&names)
@@ -589,7 +590,7 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
             const SHOWN: usize = 10;
             let mut message = String::from("Multiple matching repos. Pass a qualified slug.");
             for repo in many.iter().take(SHOWN) {
-                message.push_str(&format!("\n  {}", repo.qualified()));
+                message.push_str(&format!("\n  {}", printable(&repo.qualified())));
             }
             if many.len() > SHOWN {
                 message.push_str(&format!("\n  and {} more", many.len() - SHOWN));

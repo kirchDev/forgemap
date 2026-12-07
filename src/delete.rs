@@ -3,6 +3,7 @@ use crate::{
     config::{Loaded, flag, strarg},
     git::{checkout_path, git, remote},
     layout::{self, Repo},
+    output::printable,
     tags,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -394,7 +395,8 @@ pub fn remove_checkout(
     evaluate_target()?;
     let mut removed = false;
     if flag(a, "dry-run") {
-        eprintln!("Would remove worktree {}", selected.path.display());
+        let path = printable(&selected.path.to_string_lossy());
+        eprintln!("Would remove worktree {path}");
     } else if confirm(
         a,
         &format!("Type \"yes\" to remove {}", selected.path.display()),
@@ -456,7 +458,7 @@ fn confirm(a: &ArgMatches, prompt: &str) -> Result<bool> {
         return Ok(false);
     }
     let answer: String = dialoguer::Input::new()
-        .with_prompt(prompt)
+        .with_prompt(printable(prompt))
         .interact_text()?;
     Ok(answer.trim() == "yes")
 }
@@ -471,7 +473,8 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     );
     let e = evaluate(r, None)?.context("Refusing to delete a repository without an origin")?;
     let mut out = crate::output::progress(a);
-    writeln!(out, "{}  {}", e.repo.qualified(), e.repo.path.display())?;
+    let line = format!("{}  {}", e.repo.qualified(), e.repo.path.display());
+    writeln!(out, "{}", printable(&line))?;
     let mut details = e.details();
     if e.unpushed {
         let branches = git(
@@ -514,7 +517,8 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         })
     });
     if !details.is_empty() {
-        writeln!(out, "  worktree and local state: {}", details.join("; "))?;
+        let details = printable(&details.join("; "));
+        writeln!(out, "  worktree and local state: {details}")?;
     }
     writeln!(out)?;
     if let Some(r) = blocker {
@@ -592,7 +596,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             let flags = if details.is_empty() {
                 String::new()
             } else {
-                format!("  {}", details.join(" "))
+                format!("  {}", printable(&details.join(" ")))
             };
             writeln!(
                 out,
@@ -621,9 +625,10 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             writeln!(
                 out,
-                "  {}  {}d idle — {reason}",
+                "  {}  {}d idle — {}",
                 color::progress(a, color::NAME, e.repo.qualified()),
-                (now - e.age) / 86400
+                (now - e.age) / 86400,
+                printable(&reason)
             )?;
         }
         writeln!(out)?;
@@ -633,8 +638,9 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         for (repo, error) in failures {
             writeln!(
                 out,
-                "  {} — {error}",
-                color::progress(a, color::NAME, repo.qualified())
+                "  {} — {}",
+                color::progress(a, color::NAME, repo.qualified()),
+                printable(&error.to_string())
             )?;
         }
         writeln!(out)?;
@@ -646,7 +652,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if !dirs.is_empty() {
             writeln!(out, "{} empty folder(s) would be removed:", dirs.len())?;
             for p in dirs {
-                writeln!(out, "  {}", p.display())?;
+                writeln!(out, "  {}", printable(&p.to_string_lossy()))?;
             }
             writeln!(out)?;
         }
@@ -669,7 +675,8 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if e.remove(ctx, a, true)? {
             deleted.push(json!(path));
         } else {
-            writeln!(out, "Kept {}: frozen", e.repo.path.display())?;
+            let path = printable(&e.repo.path.to_string_lossy());
+            writeln!(out, "Kept {path}: frozen")?;
             let kept = report["kept"].as_array_mut().unwrap();
             kept.push(json!({"path":path,"reason":"frozen"}));
         }

@@ -3,7 +3,8 @@ use crate::{
     config::{Loaded, strarg},
     git,
     layout::{self, Repo},
-    output, tree,
+    output::{self, printable},
+    tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -142,7 +143,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         namespace.repos.push((repo, size));
     }
     for folder in &scan.unreadable {
-        eprintln!("Cannot read {}: {}", folder.path.display(), folder.error);
+        let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
+        eprintln!("{}", printable(&line));
         total.incomplete = true;
         let forge = forges.entry(folder.forge.clone()).or_default();
         forge.total.incomplete = true;

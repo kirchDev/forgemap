@@ -3,6 +3,7 @@ use crate::{
     config::{Loaded, check_placement, flag, strarg},
     git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
+    output::printable,
     tags,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -155,7 +156,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                     out,
                     "{} {}  linked worktree — not moved by origin",
                     mark(color::DIM, "–"),
-                    r.qualified()
+                    printable(&r.qualified())
                 )?;
             }
             continue;
@@ -166,7 +167,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 out,
                 "{} {}  frozen — not moved by --all",
                 mark(color::DIM, "–"),
-                r.qualified()
+                printable(&r.qualified())
             )?;
             skipped.push(serde_json::json!({"path":r.path.to_str(),"reason":"frozen"}));
             continue;
@@ -174,7 +175,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         match frozen.and_then(|_| plan(ctx, &r, !flag(a, "no-remote-check"))) {
             Err(e) => {
                 skipped.push(serde_json::json!({"path":r.path.to_str(),"error":e.to_string()}));
-                writeln!(out, "{} {}  {e}", mark(color::WARN, "!"), r.qualified())?;
+                let line = printable(&format!("{}  {e}", r.qualified()));
+                writeln!(out, "{} {line}", mark(color::WARN, "!"))?;
                 if !all {
                     return Err(e);
                 }
@@ -186,7 +188,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                         out,
                         "{} {}  already where origin points",
                         mark(color::GOOD, "✓"),
-                        r.qualified()
+                        printable(&r.qualified())
                     )?;
                 }
             }
@@ -194,13 +196,14 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 writeln!(
                     out,
                     "{} → {}\n  {} → {}",
-                    r.qualified(),
-                    p.to.qualified(),
-                    r.path.display(),
-                    p.to.path.display()
+                    printable(&r.qualified()),
+                    printable(&p.to.qualified()),
+                    printable(&r.path.to_string_lossy()),
+                    printable(&p.to.path.to_string_lossy())
                 )?;
                 if p.new_url.is_some() {
-                    writeln!(out, "  remote moved  origin → {}", p.to.qualified())?;
+                    let to = printable(&p.to.qualified());
+                    writeln!(out, "  remote moved  origin → {to}")?;
                 }
                 moves.push(serde_json::json!({"from":r.path.to_str(),"to":p.to.path.to_str(),"newOrigin":p.new_url}));
                 plans.push(p)
@@ -227,7 +230,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 out,
                 "{} {}  frozen — not moved by --all",
                 mark(color::DIM, "–"),
-                p.from.qualified()
+                printable(&p.from.qualified())
             )?;
             skipped.push(serde_json::json!({"path":p.from.path.to_str(),"reason":"frozen"}));
             continue;
@@ -326,7 +329,7 @@ impl Plan {
         }
         if carry_agents && from != to {
             if dry {
-                writeln!(out, "\n{} agents:", self.from.qualified())?;
+                writeln!(out, "\n{} agents:", printable(&self.from.qualified()))?;
             }
             agents::migrate(from, to, dry, out)?;
         }

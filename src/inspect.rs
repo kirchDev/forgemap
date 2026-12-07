@@ -1,7 +1,9 @@
 use crate::{
     color::{self, out},
     config::{Loaded, flag},
-    git, layout, moves, tags,
+    git, layout, moves,
+    output::printable,
+    tags,
 };
 use anyhow::{Result, bail};
 use clap::ArgMatches;
@@ -254,7 +256,8 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     if flag(a, "fix") && !plans.is_empty() {
         for p in &plans {
-            eprintln!("{} → {}", p.from.path.display(), p.to.path.display());
+            let line = format!("{} → {}", p.from.path.display(), p.to.path.display());
+            eprintln!("{}", printable(&line));
         }
         if moves::confirm(a)? {
             for p in plans {
@@ -284,8 +287,8 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                     "warn" => out(color::WARN, "!"),
                     _ => out(color::BAD, "✗"),
                 },
-                text("name"),
-                text("message")
+                printable(text("name")),
+                printable(text("message"))
             );
         }
         println!(

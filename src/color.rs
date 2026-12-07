@@ -51,8 +51,12 @@ fn enabled(stream: &impl IsTerminal) -> bool {
     if let Some(forced) = FORCED.get().copied().flatten() {
         return forced;
     }
+    // A terminal that cannot show escape codes wins over the general wish for color.
+    let dumb = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     let force = std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0");
-    !anstyle_query::no_color() && (force || capable && anstyle_query::term_supports_color())
+    !anstyle_query::no_color()
+        && !dumb
+        && (force || capable && anstyle_query::term_supports_color())
 }
 
 fn stdout() -> bool {

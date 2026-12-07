@@ -323,9 +323,7 @@ fi""")
 
     def lines(self, *args):
         """The tree without its lines, as indent and text."""
-        out = self.cli(*args).stdout.splitlines()
-        rows = [re.match(r"([ │├└─]*)(.*)", line).groups() for line in out if line]
-        return [(len(indent), text) for indent, text in rows]
+        return self.lines_of(self.cli(*args).stdout)
 
     def test_worktrees_belong_to_their_project(self):
         main, trees, other, stray = self.worktree_layout()
@@ -363,7 +361,7 @@ fi""")
         level = {text.split("  ")[0]: indent for indent, text in rows}
         self.assertEqual([text for _, text in rows[:7]], [
             "github", "team", f"app  {main}  main", f"app-docs  {trees['docs']}  detached {head[:7]}",
-            f"fix  {trees['fix']}  fix  locked", f"inner  {trees['inner']}  inner", f"other  {other}"])
+            f"fix  {trees['fix']}  fix  locked", f"inner  {trees['inner']}  inner", f"other  {other}  main"])
         for name in ("app-docs", "fix", "inner"):
             self.assertGreater(level[name], level["app"])
         self.assertEqual(level["app"], level["other"])
@@ -482,20 +480,262 @@ fi""")
             self.assertIn(f"copy  {copy}", self.cli(*args, "--format=pretty").stdout)
         rows = json.loads(self.cli("status", "--worktrees", "--format=json").stdout)
         self.assertEqual({r["localPath"] for r in rows}, {str(p) for p in (copy, main, relative)})
+        self.assertRegex(self.cli("status", "--worktrees").stdout, r"─copy  .*  unregistered worktree\n")
         shutil.rmtree(copy)
         shutil.rmtree(admin)
         self.assertEqual(self.cli("list").stdout.splitlines(), [str(main), str(relative)])
 
+    def test_an_unusable_project_does_not_hide_its_worktrees(self):
+        def bare(main):
+            self.git(main, "config", "core.bare", "true")
+
+        def worktree_config(main):
+            self.git(main, "config", "extensions.worktreeConfig", "true")
+            self.git(main, "config", "--worktree", "core.bare", "true")
+
+        def hub(main):
+            (main / ".git").rename(main / ".bare")
+            (main / ".git").write_text("gitdir: ./.bare\n")
+            self.git(main / ".bare", "config", "core.bare", "true")
+            self.git(main / ".bare", "worktree", "repair", *trees.values())
+
+        def empty_head(main):
+            (main / ".git/HEAD").write_text("")
+
+        # Only Git itself notices this one.
+        def broken_config(main):
+            self.git(main, "config", "extensions.worktreeConfig", "true")
+            (main / ".git/config.worktree").write_text("[broken\n")
+
+        for damage in (bare, worktree_config, hub, empty_head, broken_config):
+            with self.subTest(damage=damage.__name__):
+                shutil.rmtree(self.root / "comGithub", ignore_errors=True)
+                main, trees, other, stray = self.worktree_layout()
+                damage(main)
+                # With a broken config, Git cannot list the worktrees from anywhere.
+                if damage == broken_config:
+                    del trees["inner"]
+                linked = {str(path) for path in trees.values()}
+                docs = str(trees["docs"])
+                detected = damage != broken_config
+                # The scan stops at a repository, so it never had the inner worktree.
+                scanned = {str(main), docs, str(trees["fix"]), str(other), str(stray)}
+
+                expected = scanned if detected else {str(main), str(other), str(stray)}
+                self.assertEqual(set(self.cli("list").stdout.splitlines()), expected)
+                rows = json.loads(self.cli("list", "--format=json").stdout)
+                self.assertEqual({r["localPath"] for r in rows}, expected)
+                tree = self.cli("list", "--format=pretty").stdout
+                self.assertIn(f"app  {main}  +{1 if detected else 3} worktree", tree)
+                self.assertEqual(f"app-docs  {docs}  worktree of github:team/app\n" in tree, detected)
+
+                (trees["docs"] / "change").write_text("dirty")
+                rows = json.loads(self.cli("status", "--no-cache", "--format=json", code=1).stdout)
+                self.assertEqual(len(rows), len(scanned))
+                self.assertEqual({r["localPath"] for r in rows}, scanned)
+                self.assertEqual([r["localPath"] for r in rows if r["error"]], [str(main)])
+                tree = self.cli("status", "--no-cache", code=1).stdout
+                self.assertRegex(tree, r"─app  git .* failed in .*  \+1 worktree\n")
+                self.assertRegex(tree, r"─app-docs  .*●.*  worktree of github:team/app\n")
+
+                rows = json.loads(self.cli("status", "--worktrees", "--format=json", code=1).stdout)
+                self.assertEqual(sorted(r["localPath"] for r in rows),
+                                 sorted([str(main), *linked, str(other), str(stray)]))
+                self.assertEqual([r["localPath"] for r in rows if r["error"]], [str(main)])
+                rows = self.lines_of(self.cli("status", "--worktrees", code=1).stdout)
+                level = {text.split("  ")[0]: indent for indent, text in rows}
+                self.assertGreater(level["app-docs"], level["app"])
+
+                out = self.cli("list", "--worktrees", code=1)
+                usable = sorted([*linked, str(other), str(stray)])
+                self.assertEqual(sorted(out.stdout.splitlines()), usable)
+                self.assertIn(f"failed in {main}\n", out.stderr)
+                self.assert_formats_agree(usable)
+                self.assertIn("  worktree of github:team/app\n",
+                              self.cli("list", "--worktrees", "--format=pretty", code=1).stdout)
+
+                # Its project has other usable worktrees as long as they exist.
+                if damage != broken_config:
+                    self.assertIn("Multiple matching worktrees",
+                                  self.cli("pick", "--worktrees", "app-docs", code=1).stderr)
+                for name in linked - {docs}:
+                    shutil.rmtree(name)
+                self.assertEqual(self.cli("pick", "--worktrees", "app-docs").stdout, docs + "\n")
+
+    def lines_of(self, text):
+        rows = [re.match(r"([ │├└─]*)(.*)", line).groups() for line in text.splitlines() if line]
+        return [(len(indent), text) for indent, text in rows]
+
+    def assert_formats_agree(self, paths):
+        """A partial `list --worktrees` has the same entries and exit code in every format."""
+        for format in ("pretty", "path", "slug", "json", "yaml"):
+            out = self.cli("list", "--worktrees", "--format", format, code=1)
+            self.assertIn("error: Could not inspect every checkout", out.stderr)
+            if format == "pretty":
+                found = re.findall(r"  (/\S+)", out.stdout)
+            elif format == "json":
+                found = [r["localPath"] for r in json.loads(out.stdout)]
+            elif format == "yaml":
+                found = re.findall(r"localPath:", out.stdout)
+                self.assertEqual(len(found), len(paths))
+                continue
+            else:
+                found = out.stdout.splitlines()
+            self.assertEqual(len(found), len(paths), format)
+            if format != "slug":
+                self.assertEqual(sorted(found), sorted(paths), format)
+
+    def test_a_broken_entry_does_not_stop_the_others(self):
+        main, trees, other, stray = self.worktree_layout()
+        # Git forgot this worktree, and the main checkout of the next one is gone.
+        shutil.rmtree(main / ".git/worktrees/app-docs")
+        orphan = self.root / "comGithub/team/orphan"
+        gone = self.repo("comGithub/team/gone")
+        self.git(gone, "worktree", "add", "-qb", "orphan", orphan)
+        shutil.rmtree(gone)
+        usable = [str(p) for p in (main, trees["fix"], trees["inner"], other, stray)]
+        self.assert_formats_agree(usable)
+        broken = {str(trees["docs"]), str(orphan)}
+        errors = self.cli("list", "--worktrees", code=1).stderr
+        for path in broken:
+            self.assertIn(f"failed in {path}\n", errors)
+        rows = json.loads(self.cli("status", "--worktrees", "--format=json", code=1).stdout)
+        self.assertEqual({r["localPath"] for r in rows}, {*usable, *broken})
+        self.assertEqual({r["localPath"] for r in rows if r["error"]}, broken)
+
+        # The project and all of its worktrees fail.
+        (main / ".git/HEAD").write_text("")
+        (main / ".git/worktrees/fix/HEAD").write_text("")
+        (main / ".git/worktrees/inner/HEAD").write_text("")
+        self.assert_formats_agree([str(other), str(stray)])
+        rows = json.loads(self.cli("status", "--worktrees", "--format=json", code=1).stdout)
+        self.assertEqual({r["localPath"] for r in rows if r["error"]},
+                         {*broken, str(main), str(trees["fix"])})
+
+    def test_a_project_stands_only_for_worktrees_in_its_count(self):
+        main, trees, other, stray = self.worktree_layout()
+        docs = trees["docs"]
+        outside = self.repo("outside/app")
+        linked = self.root / "comGithub/team/linked"
+        self.git(outside, "worktree", "add", "-qb", "topic", linked)
+        # Both name another repository of the layout as theirs.
+        for admin in (main / ".git/worktrees/app-docs", outside / ".git/worktrees/linked"):
+            (admin / "commondir").write_text(f"{other}/.git\n")
+        # Git does not list a worktree without this file.
+        (main / ".git/worktrees/fix/gitdir").unlink()
+        shown = [main, docs, linked, other, trees["fix"], stray]
+        self.assertEqual(self.cli("list").stdout.splitlines(), [str(p) for p in shown])
+        tree = self.cli("list", "--format=pretty").stdout
+        self.assertIn(f"other  {other}\n", tree)
+        for path in (docs, linked, trees["fix"]):
+            self.assertIn(f"{path.name}  {path}  unregistered worktree\n", tree)
+        paths = sorted(str(p) for p in [*shown, trees["inner"]])
+        self.assertEqual(sorted(self.cli("list", "--worktrees").stdout.splitlines()), paths)
+        rows = json.loads(self.cli("status", "--worktrees", "--format=json").stdout)
+        self.assertEqual(sorted(r["localPath"] for r in rows), paths)
+
+    def test_status_names_only_the_selected_forge(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"defaultForge": "a", "forges": {
+            name: {"type": "git", "host": f"{name}.test", "dir": name} for name in "ab"}}))
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        main = self.repo("a/team/app")
+        linked = self.root / "b/team/app-docs"
+        self.git(main, "worktree", "add", "-qb", "docs", linked)
+        rows = self.lines("status", "--worktrees", "--forge=b")
+        self.assertEqual([text.split("  ")[0] for _, text in rows], ["b", "team", "app", "app-docs"])
+        rows = json.loads(self.cli("status", "--worktrees", "--forge=b", "--format=json").stdout)
+        self.assertEqual([(r["forge"], r["localPath"]) for r in rows],
+                         [("b", str(main)), ("b", str(linked))])
+        rows = self.lines("status", "--worktrees")
+        self.assertEqual([text.split("  ")[0] for _, text in rows], ["a", "team", "app", "app-docs"])
+
+    def test_names_cannot_control_the_terminal(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        self.tool("gh", "exit 1")
+        evil = self.repo("comGithub/team/e\x1b[2Jvil", "git@github.com:team/new.git")
+        self.git(evil, "worktree", "add", "-qb", "topic", self.root / "w\x1b[2Jt")
+        shutil.rmtree(self.root / "w\x1b[2Jt")
+        second = self.repo("comGithub/team/e\x1b[2Jvil2")
+        (self.root / "comGithub/team/emp\x1b[2Jty").mkdir()
+        shown = "e\\u{1b}[2Jvil"
+        for args, code, expected in [
+            (["validate"], None, [shown, "emp\\u{1b}[2Jty holds no git repo"]),
+            (["cleanup", "--dry-run", "--days=0"], 0, ["w\\u{1b}[2Jt", "team/emp\\u{1b}[2Jty\n"]),
+            (["move", "--all", "--dry-run", "--no-remote-check"], 0, [shown]),
+            (["sync", "--dry-run"], 0, [f"Would fetch team/{shown}\n"]),
+            (["pick"], 1, [f"\n  github:team/{shown}\n  github:team/{shown}2\n"]),
+            (["exec", "--", "sh", "-c", "echo text >&2; exit 3"], 1,
+             [f"github:team/{shown}: text\n", f"github:team/{shown}: Exited with code 3\n"]),
+            (["worktree", "list", "--config", "no\x1b[2Jne"], 1, ["no\\u{1b}[2Jne"]),
+        ]:
+            with self.subTest(args=args):
+                out = subprocess.run([os.environ["FORGEMAP_FIXTURE_BINARY"], *args], env=self.env,
+                                     cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                if code is not None:
+                    self.assertEqual(out.returncode, code, out.stderr)
+                text = out.stdout + out.stderr
+                self.assertNotIn("\x1b", text)
+                for part in expected:
+                    self.assertIn(part, text)
+        # Output for programs keeps the real names.
+        self.assertEqual(self.cli("list").stdout.splitlines(), [str(evil), str(second)])
+        rows = json.loads(self.cli("sync", "--dry-run", "--format=json").stdout)
+        self.assertEqual(rows[0]["slug"], "team/e\x1b[2Jvil")
+
+    def test_color_can_stand_before_the_command_or_the_name(self):
+        main, trees, *_ = self.worktree_layout()
+        docs = str(trees["docs"])
+        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        for shell in ("bash", "zsh", "fish", "powershell"):
+            exe = shutil.which("pwsh" if shell == "powershell" else shell)
+            if not exe:
+                continue
+            wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
+            option = ["-NoProfile", "-Command"] if shell == "powershell" else ["-c"]
+            where = "(Get-Location).Path" if shell == "powershell" else "pwd"
+            for start, line, expected in [
+                (self.root, "fm cd app-docs", docs),
+                (self.root, "fm cd app-docs --color never", docs),
+                (self.root, "fm cd --color never app-docs", docs),
+                (self.root, "fm cd --color=never app-docs", docs),
+                (self.root, "fm --color never cd app-docs", docs),
+                (self.root, "fm --color=always cd app-docs", docs),
+                (main, "fm wt inner", str(trees["inner"])),
+                (main, "fm --color always wt inner", str(trees["inner"])),
+                (main, "fm --color=always worktree inner", str(trees["inner"])),
+                (self.root, "fm --color never list other", str(self.root)),
+                (self.root, "fm --color never cd", str(self.root)),
+                (self.root, "fm cd --color=never", str(self.root)),
+            ]:
+                with self.subTest(shell=shell, line=line):
+                    out = subprocess.run([exe, *option, f"{wrapper}\n{line}\n{where}"], cwd=start, env=self.env,
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(out.stdout.splitlines()[-1], expected, out.stderr)
+                    if line.startswith("fm --color never list"):
+                        self.assertEqual(out.stdout.splitlines()[0], str(main.parent / "other"))
+                    elif "cd" in line.split()[-1:] or line == "fm cd --color=never":
+                        self.assertIn("error: Multiple matching worktrees", out.stderr)
+                    else:
+                        self.assertEqual(out.stderr, "")
+
     def test_listing_starts_no_git_process_for_a_repository(self):
-        main, *_ = self.worktree_layout()
+        main, trees, *_ = self.worktree_layout()
         log = self.root / "git.log"
         self.tool("git", f'echo "$*" >> {log}; exec {shutil.which("git")} "$@"')
         for format in ("pretty", "path", "slug", "json", "yaml"):
             self.cli("list", "--format=" + format)
             self.assertNotIn("comGithub", log.read_text() if log.exists() else "")
+        # This also holds if a project cannot stand for its worktrees.
+        self.git(main, "config", "core.bare", "true")
+        log.unlink(missing_ok=True)
+        self.assertIn(f"app-docs  {trees['docs']}", self.cli("list", "--format=pretty").stdout)
+        self.assertNotIn("worktree", log.read_text() if log.exists() else "")
+        self.git(main, "config", "core.bare", "false")
         self.cli("list", "--worktrees", "--format=pretty")
         self.assertIn("worktree list", log.read_text())
-        self.assertNotIn("team/other", log.read_text())
 
     def test_color_only_styles_text_for_people(self):
         main, trees, *_ = self.worktree_layout()
@@ -585,7 +825,8 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
         self.assertEqual(colored(), (False, False))
         self.assertEqual(colored(terminal="stdout"), (True, False))
         self.assertEqual(colored(terminal="stderr"), (False, True))
-        for env in ({"NO_COLOR": "1"}, {"TERM": "dumb"}, {"NO_COLOR": "1", "CLICOLOR_FORCE": "1"}):
+        for env in ({"NO_COLOR": "1"}, {"TERM": "dumb"}, {"NO_COLOR": "1", "CLICOLOR_FORCE": "1"},
+                    {"TERM": "dumb", "CLICOLOR_FORCE": "1"}):
             self.assertEqual(colored(terminal="stdout", **env), (False, False), env)
             self.assertEqual(colored(["--color=always"], **env), (True, True), env)
         self.assertEqual(colored(terminal="stdout", NO_COLOR=""), (True, False))

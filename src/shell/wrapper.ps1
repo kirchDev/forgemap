@@ -7,11 +7,17 @@ function FORGEMAP_WRAPPER {
             return
         }
     }
+    # Put the command first if --color is in front of it.
+    $at = if ($args[0] -eq '--color') { 2 } elseif ($args[0] -like '--color=*') { 1 } else { 0 }
+    if ($at -and $args[$at] -in 'cd','wt','worktree','clone') {
+        $args = @($args[$at]) + @($args[0..($at - 1)]) + @($args | Select-Object -Skip ($at + 1))
+    }
     if ($args[0] -eq 'cd') {
-        if ($args.Count -eq 1) {
-            $target = & $binary pick --worktrees
+        $rest = @($args | Select-Object -Skip 1)
+        if ("$($rest.Count):$($rest[0])" -match '^(0:|1:--color=|2:--color$)') {
+            $target = & $binary pick --worktrees @rest
         } else {
-            $target = & $binary path --cloned $args[1]
+            $target = & $binary path --cloned @rest
         }
     } elseif ($args[0] -in 'wt','worktree' -and !($args | Where-Object { $_ -in 'add','remove','-h','--help' })) {
         $target = & $binary @args

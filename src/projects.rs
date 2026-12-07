@@ -8,7 +8,7 @@ use crate::{
     worktrees::{self, Checkout},
 };
 use anstyle::Style;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
 use std::{
@@ -35,7 +35,7 @@ fn git_dir(checkout: &Path) -> Option<PathBuf> {
 }
 
 /// The Git directory that a linked worktree shares with its main checkout, and
-/// whether Git has this checkout registered there.
+/// whether Git has this checkout registered there. Only then does the project count it.
 fn common_dir(checkout: &Path) -> Option<(PathBuf, bool)> {
     let marker = checkout.join(".git");
     if !marker.is_file() {
@@ -43,31 +43,73 @@ fn common_dir(checkout: &Path) -> Option<(PathBuf, bool)> {
     }
     let dir = git_dir(checkout)?;
     let common = dir.join(read_path(&dir.join("commondir"), "")?);
-    let registered = dir.join(read_path(&dir.join("gitdir"), "")?);
-    Some((common.canonicalize().ok()?, same(&registered, &marker)))
+    let common = common.canonicalize().ok()?;
+    let registered = read_path(&dir.join("gitdir"), "")
+        .is_some_and(|path| same(&dir.join(path), &marker))
+        && same(dir.parent()?, &common.join("worktrees"));
+    Some((common, registered))
+}
+
+/// Whether Git can probably use a checkout. This reads only what is cheap to read: a bare
+/// repository or a damaged Git directory fails, but not every problem shows up here.
+fn usable(checkout: &Path) -> bool {
+    let Some(dir) = git_dir(checkout) else {
+        return false;
+    };
+    let head = fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
+    let commit = |text: &str| text.len() >= 40 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    let branch = head.strip_prefix("ref:").map(str::trim_start);
+    (branch.is_some_and(|name| name.starts_with("refs/")) || commit(head.trim_end()))
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir()
+        && !bare(&dir)
+}
+
+/// The last `core.bare` in the files that Git itself writes it to.
+fn bare(dir: &Path) -> bool {
+    let mut core = false;
+    let mut bare = false;
+    for file in ["config", "config.worktree"] {
+        let text = fs::read(dir.join(file)).unwrap_or_default();
+        for line in String::from_utf8_lossy(&text).lines() {
+            let mut line = line.trim();
+            if let Some((section, rest)) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+                core = section.trim().eq_ignore_ascii_case("core");
+                line = rest.trim();
+            }
+            let line = line.split(['#', ';']).next().unwrap_or_default();
+            let (name, value) = line.split_once('=').unwrap_or((line, "true"));
+            if core && name.trim().eq_ignore_ascii_case("bare") {
+                let value = value.trim().trim_matches('"').to_ascii_lowercase();
+                bare = ["true", "yes", "on", "1"].contains(&value.as_str());
+            }
+        }
+    }
+    bare
 }
 
 pub fn same(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The number of linked worktrees, wherever they are.
-fn registered(checkout: &Path) -> usize {
-    let entries = git_dir(checkout).and_then(|dir| fs::read_dir(dir.join("worktrees")).ok());
+/// The `.git` files of all linked worktrees, wherever they are.
+fn registered(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir.join("worktrees")).into_iter().flatten();
     entries
-        .into_iter()
         .flatten()
-        .flatten()
-        .filter(|entry| {
+        .filter_map(|entry| {
             // Git skips an entry without this file, too.
-            fs::metadata(entry.path().join("gitdir")).is_ok_and(|file| file.len() > 0)
+            let file = fs::read(entry.path().join("gitdir")).ok()?;
+            let marker = String::from_utf8_lossy(&file);
+            (!file.is_empty()).then(|| entry.path().join(marker.trim_end_matches(['\n', '\r'])))
         })
-        .count()
+        .collect()
 }
 
 /// What stands for the worktrees of a project that are not shown.
 pub fn hidden(checkout: &Path, shown: usize) -> Option<String> {
-    match registered(checkout).saturating_sub(shown) {
+    let count = git_dir(checkout).map_or(0, |dir| registered(&dir).len());
+    match count.saturating_sub(shown) {
         0 => None,
         1 => Some("+1 worktree".into()),
         n => Some(format!("+{n} worktrees")),
@@ -90,7 +132,17 @@ enum Main {
 }
 
 /// The linked worktrees among the checkouts of a layout.
-pub struct Projects(HashMap<Key, Main>);
+pub struct Projects {
+    linked: HashMap<Key, Main>,
+    /// Projects that cannot stand for their worktrees.
+    unusable: HashSet<Key>,
+}
+
+/// A checkout that Git is asked about, and what was selected of its project.
+pub struct Head {
+    pub repo: Repo,
+    pub selected: Vec<Repo>,
+}
 
 impl Projects {
     pub fn read(repos: &[Repo]) -> Self {
@@ -118,24 +170,45 @@ impl Projects {
             };
             (key(repo), main)
         };
-        Self(linked.into_iter().map(owner).collect())
+        let linked: HashMap<_, _> = linked.into_iter().map(owner).collect();
+        let projects: HashMap<_, _> = linked
+            .values()
+            .filter_map(|main| match main {
+                Main::Project(main) => Some((key(main), main)),
+                _ => None,
+            })
+            .collect();
+        let unusable = projects
+            .into_iter()
+            .filter(|(_, main)| !usable(&main.path))
+            .map(|(key, _)| key)
+            .collect();
+        Self { linked, unusable }
     }
 
     /// The project of a linked worktree, if its main checkout is in the layout.
     pub fn project(&self, repo: &Repo) -> Option<&Repo> {
-        match self.0.get(&key(repo))? {
+        match self.linked.get(&key(repo))? {
             Main::Project(main) => Some(main),
             _ => None,
         }
     }
 
     pub fn is_unregistered(&self, repo: &Repo) -> bool {
-        matches!(self.0.get(&key(repo)), Some(Main::Unregistered))
+        matches!(self.linked.get(&key(repo)), Some(Main::Unregistered))
+    }
+
+    /// What to say about a copied worktree next to its branch.
+    pub fn copy_note(&self, repo: &Repo) -> Option<(Style, String)> {
+        let copy = self.is_unregistered(repo);
+        copy.then(|| self.origin(repo))
+            .flatten()
+            .map(|note| (color::WORKTREE, note))
     }
 
     /// What a worktree is that has a line of its own.
     pub fn origin(&self, repo: &Repo) -> Option<String> {
-        let main = match self.0.get(&key(repo))? {
+        let main = match self.linked.get(&key(repo))? {
             Main::Project(main) => main.qualified(),
             Main::Outside(common) if common.ends_with(".git") => {
                 common.parent()?.display().to_string()
@@ -146,15 +219,16 @@ impl Projects {
         Some(format!("worktree of {main}"))
     }
 
-    /// The selection of `list` and `status`. A selected project stands for its worktrees,
-    /// except for one that the query names exactly.
+    /// The selection of `list` and `status`, and the worktrees that it leaves out. A
+    /// selected project stands for its worktrees, except for one that the query names
+    /// exactly. A project that Git cannot use stands only for itself.
     pub fn select(
         &self,
         repos: Vec<Repo>,
         a: &ArgMatches,
         query: Option<&str>,
-    ) -> Result<Vec<Repo>> {
-        let mut selected = tags::select(repos, a, query)?;
+    ) -> Result<(Vec<Repo>, Vec<Repo>)> {
+        let selected = tags::select(repos, a, query)?;
         let keys: HashSet<_> = selected.iter().map(key).collect();
         let named = |repo: &Repo| {
             query.is_some_and(|q| {
@@ -163,29 +237,61 @@ impl Projects {
                     .any(|name| name.eq_ignore_ascii_case(q))
             })
         };
-        selected.retain(|repo| {
-            self.project(repo)
-                .is_none_or(|main| !keys.contains(&key(main)) || named(repo))
-        });
-        Ok(selected)
+        Ok(selected.into_iter().partition(|repo| {
+            self.project(repo).is_none_or(|main| {
+                let main = key(main);
+                !keys.contains(&main) || self.unusable.contains(&main) || named(repo)
+            })
+        }))
+    }
+
+    /// The number of hidden worktrees of a project, if `shown` has some of them.
+    pub fn hidden(&self, main: &Repo, shown: &[Repo]) -> Option<String> {
+        let below = |repo: &&Repo| self.project(repo).is_some_and(|m| key(m) == key(main));
+        hidden(&main.path, shown.iter().filter(below).count())
     }
 
     /// One checkout for each selected project. Worktrees of a main checkout outside the
-    /// layout are represented by the first of them.
-    pub fn heads(&self, selected: &[Repo]) -> Vec<Repo> {
-        let mut seen = HashSet::new();
-        let mut heads = Vec::new();
+    /// layout, or outside the selected forge, are represented by the first of them.
+    pub fn heads(&self, selected: Vec<Repo>, forge: Option<&str>) -> Vec<Head> {
+        let mut heads = IndexMap::<Key, Head>::new();
         for repo in selected {
-            let (id, head) = match self.0.get(&key(repo)) {
+            let (id, head) = match self.linked.get(&key(&repo)) {
+                Some(Main::Project(main)) if forge.is_some_and(|f| f != main.forge) => {
+                    (key(main), &repo)
+                }
                 Some(Main::Project(main)) => (key(main), main),
-                Some(Main::Outside(common)) => ((String::new(), common.clone()), repo),
-                _ => (key(repo), repo),
+                Some(Main::Outside(common)) => ((String::new(), common.clone()), &repo),
+                _ => (key(&repo), &repo),
             };
-            if seen.insert(id) {
-                heads.push(head.clone());
-            }
+            let head = heads.entry(id).or_insert_with(|| Head {
+                repo: head.clone(),
+                selected: Vec::new(),
+            });
+            head.selected.push(repo);
         }
-        heads
+        heads.into_values().collect()
+    }
+
+    /// Whether this is a linked worktree that Git has registered.
+    pub fn is_linked(&self, repo: &Repo) -> bool {
+        matches!(
+            self.linked.get(&key(repo)),
+            Some(Main::Project(_) | Main::Outside(_))
+        )
+    }
+
+    /// The shared Git directory of a checkout and the linked worktrees registered there.
+    pub fn registered(&self, repo: &Repo) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let common = match self.linked.get(&key(repo)) {
+            Some(Main::Outside(common)) => common.clone(),
+            Some(Main::Project(main)) => git_dir(&main.path)?.canonicalize().ok()?,
+            _ => git_dir(&repo.path)?.canonicalize().ok()?,
+        };
+        let markers = registered(&common);
+        let paths = markers.iter().filter_map(|m| Some(m.parent()?.to_owned()));
+        let paths = paths.collect();
+        Some((common, paths))
     }
 
     /// A checkout directly below its namespace, with the number of hidden worktrees.
@@ -199,32 +305,11 @@ impl Projects {
         line(name, &head.path, note)
     }
 
-    /// The project and every registered checkout of it.
-    fn expanded(&self, head: &Repo) -> Result<tree::Row> {
-        let outside = matches!(self.0.get(&key(head)), Some(Main::Outside(_)));
-        // Only Git knows the branches, but most projects have a single checkout.
-        if !outside && registered(&head.path) == 0 {
-            return Ok(tree::Row::new(head, self.head_line(head, None)));
-        }
-        let trees = worktrees::records(&head.path)?;
-        let (main, trees) = trees.split_first().context("No main checkout")?;
-        let path = if outside { &main.path } else { &head.path };
-        let mut row = tree::Row::new(head, line(color::NAME, path, main.details()));
-        row.nested = trees
-            .iter()
-            .map(|tree| line(color::WORKTREE, &tree.path, tree.details()))
-            .collect();
-        Ok(row)
-    }
-
     /// The project with those of its worktrees that the query names.
-    fn collapsed(&self, head: &Repo, named: &[Repo]) -> tree::Row {
-        let trees = if named.is_empty() {
-            Vec::new()
-        } else {
-            worktrees::records(&head.path).unwrap_or_default()
-        };
-        let mut row = tree::Row::new(head, self.head_line(head, hidden(&head.path, named.len())));
+    fn collapsed(&self, head: &Repo, named: &[Repo], shown: &[Repo]) -> tree::Row {
+        let trees = named.first().and_then(|r| worktrees::records(&r.path).ok());
+        let trees = trees.unwrap_or_default();
+        let mut row = tree::Row::new(head, self.head_line(head, self.hidden(head, shown)));
         row.nested = named
             .iter()
             .map(|repo| {
@@ -242,7 +327,11 @@ pub fn folder(path: &Path) -> String {
     name.to_string_lossy().into_owned()
 }
 
-fn line(name: Style, path: &Path, details: impl IntoIterator<Item = (Style, String)>) -> String {
+pub fn line(
+    name: Style,
+    path: &Path,
+    details: impl IntoIterator<Item = (Style, String)>,
+) -> String {
     let mut line = out(name, folder(path));
     for (style, text) in [(color::DIM, path.display().to_string())]
         .into_iter()
@@ -254,7 +343,7 @@ fn line(name: Style, path: &Path, details: impl IntoIterator<Item = (Style, Stri
     line
 }
 
-pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+pub fn list_format(a: &ArgMatches) -> Result<&str> {
     let format = match strarg(a, "format").unwrap_or("auto") {
         "auto" if std::io::stdout().is_terminal() => "pretty",
         "auto" => "path",
@@ -264,32 +353,19 @@ pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         ["pretty", "path", "slug", "json", "yaml"].contains(&format),
         "Invalid format {format}"
     );
-    let all = flag(a, "worktrees");
-    if all && format != "pretty" {
+    Ok(format)
+}
+
+pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let format = list_format(a)?;
+    if flag(a, "worktrees") {
         return worktrees::collection(ctx, a, "list");
     }
     let limit = strarg(a, "limit").map(str::parse).transpose()?;
     let repos = layout::scan(ctx)?.repos;
     let projects = Projects::read(&repos);
     let query = strarg(a, "query");
-    if all {
-        let heads = projects.heads(&tags::select(repos, a, query)?);
-        let rows = git::pool(&heads, 16, |head| projects.expanded(head));
-        let mut rows = rows.into_iter().collect::<Result<Vec<_>>>()?;
-        // The limit counts checkouts, as in the other formats.
-        let mut left = limit.unwrap_or(usize::MAX);
-        rows.retain_mut(|row| {
-            let Some(below) = left.checked_sub(1) else {
-                return false;
-            };
-            row.nested.truncate(below);
-            left = below - row.nested.len();
-            true
-        });
-        show(&rows);
-        return Ok(());
-    }
-    let mut rows = projects.select(repos, a, query)?;
+    let (mut rows, _) = projects.select(repos, a, query)?;
     let mut slugs = HashMap::new();
     for repo in &rows {
         *slugs.entry(repo.slug()).or_insert(0) += 1;
@@ -316,23 +392,20 @@ pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
         _ => {
             let mut groups = IndexMap::<Key, (Repo, Vec<Repo>)>::new();
-            for repo in rows {
-                let head = projects.project(&repo).unwrap_or(&repo).clone();
+            for repo in rows.clone() {
+                let main = projects.project(&repo);
+                // Git could not say more about the worktrees of an unusable project.
+                let main = main.filter(|main| !projects.unusable.contains(&key(main)));
+                let head = main.unwrap_or(&repo).clone();
                 let linked = key(&head) != key(&repo);
                 let (_, named) = groups.entry(key(&head)).or_insert((head, Vec::new()));
                 named.extend(linked.then_some(repo));
             }
             let groups: Vec<_> = groups.into_values().collect();
-            show(&git::pool(&groups, 16, |(head, named)| {
-                projects.collapsed(head, named)
+            tree::print(&git::pool(&groups, 16, |(head, named)| {
+                projects.collapsed(head, named, &rows)
             }));
         }
     }
     Ok(())
-}
-
-fn show(rows: &[tree::Row]) {
-    if !rows.is_empty() {
-        tree::print(rows);
-    }
 }

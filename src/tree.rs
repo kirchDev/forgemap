@@ -42,6 +42,9 @@ fn branches<T>(items: &[T]) -> impl Iterator<Item = (&T, &'static str, &'static 
 
 /// Rows with the same group names share a branch.
 pub fn print(rows: &[Row]) {
+    if rows.is_empty() {
+        return;
+    }
     let mut groups = IndexMap::<&str, IndexMap<&str, Vec<&Row>>>::new();
     for row in rows {
         groups

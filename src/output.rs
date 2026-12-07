@@ -16,6 +16,12 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The same for a message with line breaks of its own.
+pub fn printable_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(printable).collect();
+    lines.join("\n")
+}
+
 pub fn structured(args: &ArgMatches) -> bool {
     matches!(crate::config::strarg(args, "format"), Some("json" | "yaml"))
 }

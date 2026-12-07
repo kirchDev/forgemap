@@ -3,7 +3,8 @@ use crate::{
     config::{Forge, Loaded, flag, strarg},
     hooks::Hooks,
     layout::{self, Repo},
-    projects::{Projects, folder, hidden},
+    output::printable,
+    projects::{Projects, folder},
     tree,
 };
 use anstyle::Style;
@@ -997,8 +998,19 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     );
     let repos = layout::cached(ctx, a)?;
     let projects = Projects::read(&repos);
-    let repos = projects.select(repos, a, strarg(a, "query"))?;
-    let states = parallel(&repos, 16, status);
+    let (mut repos, covered) = projects.select(repos, a, strarg(a, "query"))?;
+    let mut states = parallel(&repos, 16, status);
+    // A project that Git cannot use does not stand for its worktrees.
+    let failed = |worktree: &Repo| {
+        let main = projects.project(worktree);
+        let is_main =
+            |repo: &Repo| main.is_some_and(|m| m.forge == repo.forge && m.path == repo.path);
+        let mut rows = repos.iter().zip(&states);
+        rows.any(|(repo, state)| state.is_err() && is_main(repo))
+    };
+    let uncovered: Vec<_> = covered.into_iter().filter(failed).collect();
+    states.extend(parallel(&uncovered, 16, status));
+    repos.extend(uncovered);
     let has_dirty = states.iter().flatten().any(|s| s["dirty"] == true);
     let inspection_failed = states.iter().any(Result::is_err);
     if format != "pretty" {
@@ -1020,7 +1032,7 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 None => color::NAME,
             };
             let mut line = summary(name, &r.path, s);
-            if let Some(note) = origin.or_else(|| hidden(&r.path, 0)) {
+            if let Some(note) = origin.or_else(|| projects.hidden(r, &repos)) {
                 line += &format!("  {}", out(color::WORKTREE, note));
             }
             tree::Row::new(r, line)
@@ -1106,21 +1118,21 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                         json!({"slug":slug,"action":"skip","reason":reason,"dryRun":dry_run}),
                     );
                 } else if dry_run {
-                    println!("Would skip {slug} ({reason})");
+                    println!("Would skip {} ({reason})", printable(&slug));
                 } else {
-                    eprintln!("{slug} — skipped ({reason})");
+                    eprintln!("{} — skipped ({reason})", printable(&slug));
                 }
             }
             Ok(Synced::Ran(action)) => {
                 if crate::output::structured(a) {
                     report.push(json!({"slug":slug,"action":action,"dryRun":dry_run}));
                 } else if dry_run {
-                    println!("Would {action} {slug}");
+                    println!("Would {action} {}", printable(&slug));
                 }
             }
             Err(error) => {
                 failed = true;
-                eprintln!("{error}");
+                eprintln!("{}", printable(&error.to_string()));
                 report.push(json!({"slug":slug,"error":error.to_string()}));
             }
         }

@@ -3,7 +3,7 @@ use crate::{
     config::flag,
     exec::{self, Run},
     git, layout,
-    output::{printable, report, structured},
+    output::{printable, printable_lines, report, structured},
     profile,
 };
 use anyhow::{Context, Result, ensure};
@@ -94,7 +94,7 @@ fn parse(mut rest: &[u8]) -> Result<Vec<Match>> {
 
 /// Report what went wrong in one repository. Returns whether its search failed.
 fn report_errors(run: &Run) -> bool {
-    let slug = run.repo.qualified();
+    let slug = printable(&run.repo.qualified());
     let mut failed = !matches!(run.exit_code(), Some(0 | 1));
     if let Ok(out) = &run.outcome {
         for line in String::from_utf8_lossy(&out.stderr).lines() {
@@ -163,7 +163,7 @@ fn search(a: &ArgMatches) -> Result<bool> {
         let slug = run.repo.qualified();
         let stdout = run.outcome.as_ref().map_or(&[][..], |out| &out.stdout);
         let matches = parse(stdout).unwrap_or_else(|e| {
-            eprintln!("{slug}: {e:#}");
+            eprintln!("{}: {e:#}", printable(&slug));
             broken = true;
             Vec::new()
         });
@@ -203,7 +203,8 @@ pub fn run(a: &ArgMatches) -> i32 {
         Ok(_) if layout::incomplete() => 2,
         Ok(found) => i32::from(!found),
         Err(e) => {
-            eprintln!("{} {e:#}", err(color::BAD, "error:"));
+            let message = printable_lines(&format!("{e:#}"));
+            eprintln!("{} {message}", err(color::BAD, "error:"));
             2
         }
     }

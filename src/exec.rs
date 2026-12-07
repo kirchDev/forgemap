@@ -3,7 +3,7 @@ use crate::{
     config::Loaded,
     git,
     layout::Repo,
-    output::{report, structured},
+    output::{printable, report, structured},
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -171,6 +171,7 @@ fn print_stdout(run: &Run) -> io::Result<()> {
 
 /// Put a label in front of every line and end the last one.
 pub fn labelled(label: &str, text: &[u8]) -> Vec<u8> {
+    let label = printable(label);
     let mut lines = Vec::new();
     for line in text.split_inclusive(|byte| *byte == b'\n') {
         lines.extend_from_slice(label.as_bytes());
@@ -191,10 +192,11 @@ fn print_stderr(run: &Run) -> io::Result<()> {
         Ok(out) => labelled(&slug, &out.stderr),
         Err(_) => Vec::new(),
     };
+    let label = printable(&slug);
     if let Some(error) = run.error() {
-        writeln!(lines, "{slug}: {error}")?;
+        writeln!(lines, "{label}: {}", printable(&error))?;
     } else if let Some(code) = run.exit_code().filter(|code| *code != 0) {
-        writeln!(lines, "{slug}: Exited with code {code}")?;
+        writeln!(lines, "{label}: Exited with code {code}")?;
     }
     io::stderr().write_all(&lines)
 }

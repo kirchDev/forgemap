@@ -125,7 +125,8 @@ fn main() {
     let result = run();
     update_check::after_run();
     if let Err(err) = result {
-        eprintln!("{} {err:#}", color::err(color::BAD, "error:"));
+        let message = output::printable_lines(&format!("{err:#}"));
+        eprintln!("{} {message}", color::err(color::BAD, "error:"));
         std::process::exit(1)
     }
     if layout::incomplete() {

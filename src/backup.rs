@@ -136,7 +136,8 @@ fn scan(ctx: &Loaded) -> Result<Vec<Repo>> {
     }
     let layout = layout::scan(ctx)?;
     for folder in &layout.unreadable {
-        eprintln!("Cannot read {}: {}", folder.path.display(), folder.error);
+        let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
+        eprintln!("{}", printable(&line));
     }
     ensure!(
         layout.unreadable.is_empty(),
@@ -204,7 +205,7 @@ pub fn backup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 entries.entry(key).or_insert(entry);
             }
             Err(e) => {
-                eprintln!("{}: {e:#}", repo.qualified());
+                eprintln!("{}", printable(&format!("{}: {e:#}", repo.qualified())));
                 failed += 1;
             }
         }
