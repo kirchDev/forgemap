@@ -2422,7 +2422,8 @@ case "$*" in
     "api repos/Me/"*|"api repos/Other/tool "*) cat "$HOME/fork.json" 2>/dev/null || missing "Not Found (HTTP 404)";;
     "repo clone "*)
         [ ! -e "$HOME/offline" ] || exit 1
-        git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" &&
+        slug=${3#https://github.com/}
+        git init -q "$4" && git -C "$4" remote add origin "git@github.com:${slug%.git}.git" &&
         git -C "$4" remote add upstream https://github.com/Team/tool.git;;
     *) exit 99;;
 esac
@@ -4241,6 +4242,8 @@ exec {git} "$@" """)
         config = self.home / ".config/forgemap/forgemap.config.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps({"hooks": hooks, **extra}))
+        config.chmod(0o600)
+        config.parent.chmod(0o700)
         self.tool("note", f"""echo "${{PWD##*/}} $*" >> "{self.root}/noted"
 echo "said $*"
 case "$*" in fail) exit 3 ;; esac""")
@@ -4350,19 +4353,31 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         for value in ("", ".", "../work"):
             with self.subTest(value=value):
                 self.env["XDG_CONFIG_HOME"] = value
-                user = self.hooks({"host": "work.example", "run": ["note", "work"]})
+                user = self.hooks({"host": "work.example", "run": ["note", "work"]}, root=str(work))
                 self.cli("clone", "team/api", cwd=work)
                 self.cli("clone", "git@evil-ssh:team/api.git", cwd=work, code=1)
                 self.assertEqual(self.noted(), [])
-                self.hooks({"host": "github.com", "run": ["note", "user"]})
+                self.hooks({"host": "github.com", "run": ["note", "user"]}, root=str(work))
                 self.cli("clone", "team/web", cwd=work)
                 self.assertEqual(self.noted(), ["web user"])
                 user.unlink()
                 self.cli("clone", "team/other", cwd=work)
                 self.assertEqual(self.noted(), [])
-                # The root of the user-level config is its own folder.
-                shutil.rmtree(user.parent / "comGithub")
                 shutil.rmtree(work / "comGithub")
+
+        del self.env["XDG_CONFIG_HOME"]
+        planted.parent.rename(work / "moved")
+        (work / ".config").mkdir()
+        (work / "moved").rename(work / ".config/forgemap")
+        for value in ("", ".", "../work"):
+            with self.subTest(home=value):
+                self.env["HOME"] = value
+                out = self.cli("clone", "team/api", cwd=work, code=1)
+                self.assertIn("HOME is unset or not an absolute path", out.stderr)
+                info = json.loads(self.cli("info", "--json", cwd=work).stdout)
+                self.assertIsNone(info["config"]["file"])
+                self.assertEqual(self.noted(), [])
+                self.assertFalse((work / "comGithub").exists())
 
     def test_hooks_match_the_real_host_and_whole_namespace_parts(self):
         served = self.repo("served")
@@ -4409,6 +4424,44 @@ exec git-upload-pack "{served}" """)
         out = self.cli("clone", "team/old", "team/new", code=1)
         self.assertIn("does not match github:team/old", out.stderr)
         self.assertEqual(self.noted(), ["new moved"])
+
+    def test_no_repository_is_placed_over_the_user_level_config(self):
+        self.tool("gh", """echo "$*" >> "$HOME/calls"
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        config = self.home / ".config/forgemap"
+        link = self.root / "link"
+        link.symlink_to(self.home, target_is_directory=True)
+
+        def layout(root, dir):
+            (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(root), "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": dir},
+            }}))
+
+        for root, dir, slug in (
+            (self.home, ".", ".config/forgemap"),
+            (self.home, ".", ".config/Forgemap"),
+            (link, ".", ".config/forgemap"),
+            (self.root, ".", "home/.config"),
+            (config, ".", "git/current"),
+            (config, "comGithub", "team/api"),
+        ):
+            with self.subTest(root=root, slug=slug):
+                layout(root, dir)
+                owner, name = slug.split("/")
+                file = self.backup_file(("github.com", owner, name))
+                for args in (["clone", slug], ["create", slug], ["restore", str(file), "--yes"]):
+                    out = self.cli(*args, code=1)
+                    self.assertIn("overlaps your user-level config directory", out.stderr)
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.home / ".config").exists())
+
+        # A neighbour is no overlap, and a config repository stays usable.
+        layout(self.home, ".")
+        self.cli("clone", ".config/forgemap-notes")
+        self.repo("home/.config/forgemap", "git@github.com:.config/forgemap.git")
+        self.assertEqual(Path(self.cli("clone", ".config/forgemap").stdout.strip()), config)
+        listed = self.cli("list", "--format", "path").stdout.splitlines()
+        self.assertIn(config, map(Path, listed))
 
     def test_hooks_run_after_submodules_are_fetched(self):
         self.submodule_forges()

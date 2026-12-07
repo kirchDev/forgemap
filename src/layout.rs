@@ -1,4 +1,4 @@
-use crate::config::{Forge, Loaded, flag, global_dir, home, strarg};
+use crate::config::{Forge, Loaded, flag, global_dir, home, physical, strarg};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -352,6 +352,20 @@ pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
                 return Err(error).with_context(|| format!("Cannot inspect {}", path.display()));
             }
         }
+    }
+    // The files in there decide which programs run, so no repository may supply
+    // them. A repository the user already keeps there is not cloned again.
+    if !repo.path.exists() {
+        let dir = global_dir()?;
+        // Some filesystems ignore case, also in names that do not exist yet.
+        let [new, own] = [&repo.path, &dir]
+            .map(|path| PathBuf::from(physical(path).to_string_lossy().to_lowercase()));
+        ensure!(
+            !new.starts_with(&own) && !own.starts_with(&new),
+            "Cannot clone to {}: it overlaps your user-level config directory {}. Set another root",
+            repo.path.display(),
+            dir.display()
+        );
     }
     Ok(())
 }

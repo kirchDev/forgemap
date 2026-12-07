@@ -142,7 +142,7 @@ impl Default for Config {
     }
 }
 /// Resolve symbolic links in the part of a path that exists.
-fn physical(path: &Path) -> PathBuf {
+pub fn physical(path: &Path) -> PathBuf {
     for dir in path.ancestors() {
         if let (Ok(mut real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
             for part in rest.components() {
@@ -274,11 +274,14 @@ pub struct Loaded {
     pub dir: PathBuf,
     pub source: &'static str,
 }
+/// The current directory must never stand in for the home directory.
 pub fn home() -> Result<PathBuf> {
     let home = env::var_os("HOME");
     #[cfg(windows)]
     let home = home.or_else(|| env::var_os("USERPROFILE"));
-    home.map(PathBuf::from).context("HOME is unset")
+    home.map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("HOME is unset or not an absolute path")
 }
 /// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
 /// the global config, so it is ignored.
