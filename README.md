@@ -122,6 +122,8 @@ forgemap clone owner/a https://github.com/owner/b git@gitlab.com:group/c.git   #
 forgemap clone owner/a owner/b --sequential   # one at a time, prompts allowed
 forgemap clone owner/a --branch next   # check out another branch, one repo only
 forgemap clone owner/a --submodules     # also fetch submodules, recursively
+forgemap clone owner/a --shallow        # only the latest commit, to read the current files
+forgemap clone owner/a --partial        # full history, file contents on demand, to work in a large repo
 
 forgemap cd kirchDev/laravel-pbac        # exact slug → direct cd
 forgemap cd laravel                      # fuzzy single match → direct cd

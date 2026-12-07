@@ -153,6 +153,11 @@ fn git_output(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Re
 }
 
 fn git_stdout(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
+    // Inspecting a partial clone must not download missing file contents. Only
+    // adding a worktree needs them.
+    if args[0].as_ref() != "worktree" {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+    }
     let out = command.env("GIT_OPTIONAL_LOCKS", "0").args(args).output()?;
     if !out.status.success() {
         if out.stderr.starts_with(b"fatal: detected dubious ownership") {
@@ -547,6 +552,9 @@ pub fn clone_one(
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
     let branch = strarg(a, "branch");
     let submodules = flag(a, "submodules");
+    let size = [("shallow", "--depth=1"), ("partial", "--filter=blob:none")]
+        .into_iter()
+        .find(|(name, _)| flag(a, name));
     let verify_path = mode == CloneMode::Single || crate::output::structured(a);
     let parsed = layout::parse(s)?;
     let r = parsed.resolve(ctx)?;
@@ -581,6 +589,9 @@ pub fn clone_one(
         if submodules {
             eprintln!("The submodules were not fetched");
         }
+        if let Some((name, _)) = size {
+            eprintln!("The existing clone was not made {name}");
+        }
         return Ok(r);
     }
     let protocol = protocol
@@ -606,13 +617,16 @@ pub fn clone_one(
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
+    // gh and glab hand everything after -- to git clone.
+    if !f.uses_git() && (branch.is_some() || size.is_some()) {
+        c.arg("--");
+    }
     if let Some(branch) = branch {
-        // gh and glab hand everything after -- to git clone. One argument keeps
-        // a name with a leading dash from being read as an option.
-        if !f.uses_git() {
-            c.arg("--");
-        }
+        // One argument keeps a name with a leading dash from being read as an option.
         c.arg(format!("--branch={branch}"));
+    }
+    if let Some((_, option)) = size {
+        c.arg(option);
     }
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
@@ -763,7 +777,47 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     Ok(())
 }
 fn dirty(path: &Path) -> Result<bool> {
-    Ok(!checkout_git(path, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
+    // Rename detection can need file contents that a partial clone does not have.
+    Ok(!checkout_git(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--no-renames",
+            "--untracked-files=normal",
+        ],
+    )?
+    .is_empty())
+}
+
+/// Commits ahead of and behind the upstream, or None when that is unknown.
+fn divergence(path: &Path) -> Option<(u64, u64)> {
+    let count = |options: &[&str]| {
+        let args = [
+            &["rev-list", "--left-right", "--count"],
+            options,
+            &["@{u}...HEAD"],
+        ]
+        .concat();
+        let counts = checkout_git(path, &args).ok()?;
+        let (behind, ahead) = counts.split_once('\t')?;
+        Some((ahead.parse().ok()?, behind.parse().ok()?))
+    };
+    let counts = count(&[])?;
+    if counts != (0, 0)
+        && checkout_git(path, &["rev-parse", "--is-shallow-repository"]).ok()? != "false"
+    {
+        // The missing history can hold commits that belong to either side or to
+        // both. The counts are exact only if every counted commit builds on each
+        // commit where the local history starts.
+        let starts = checkout_git(path, &["rev-list", "--max-parents=0", "@{u}", "HEAD"]).ok()?;
+        for start in starts.lines() {
+            if count(&[&format!("--ancestry-path={start}")])? != counts {
+                return None;
+            }
+        }
+    }
+    Some(counts)
 }
 
 pub fn status(r: &Repo) -> Result<Value> {
@@ -773,12 +827,7 @@ pub fn status(r: &Repo) -> Result<Value> {
     let stashes = checkout_git(p, &["stash", "list", "--format=%gd"])?
         .lines()
         .count();
-    let counts = checkout_git(p, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])
-        .unwrap_or_default();
-    let nums: Vec<u64> = counts
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let (ahead, behind) = divergence(p).unzip();
     let last = checkout_git(p, &["log", "-1", "--format=%h|%cr"])
         .ok()
         .and_then(|v| {
@@ -786,7 +835,7 @@ pub fn status(r: &Repo) -> Result<Value> {
                 .map(|(sha, date)| json!({"sha":sha,"relativeDate":date}))
         });
     Ok(
-        json!({"branch":if branch.is_empty(){"HEAD"}else{&branch},"detached":branch.is_empty()||branch=="HEAD","dirty":dirty,"ahead":nums.get(1).unwrap_or(&0),"behind":nums.first().unwrap_or(&0),"stashes":stashes,"lastCommit":last}),
+        json!({"branch":if branch.is_empty(){"HEAD"}else{&branch},"detached":branch.is_empty()||branch=="HEAD","dirty":dirty,"ahead":ahead,"behind":behind,"stashes":stashes,"lastCommit":last}),
     )
 }
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
@@ -822,10 +871,10 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         let mut line = vec![r.name.clone()];
         let arrows = [("↑", "ahead"), ("↓", "behind")]
             .into_iter()
-            .filter_map(|(arrow, k)| {
-                s[k].as_u64()
-                    .filter(|v| *v > 0)
-                    .map(|v| format!("{arrow}{v}"))
+            .filter_map(|(arrow, k)| match s[k].as_u64() {
+                Some(0) => None,
+                Some(v) => Some(format!("{arrow}{v}")),
+                None => Some(format!("{arrow}?")),
             })
             .collect::<Vec<_>>()
             .join(" ");

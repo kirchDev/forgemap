@@ -1969,7 +1969,7 @@ esac
             self.tool(name, f"""slug=$3 dir=$4
 shift 4
 [ "$#" = 0 ] || {{ [ "$1" = -- ] && shift; }} || exit 64
-git clone "$@" -- '{served}' "$dir" || exit 1
+git clone "$@" -- 'file://{served}' "$dir" || exit 1
 git -C "$dir" remote set-url origin "https://{host}/$slug.git"
 """)
         self.tool("ssh", f"exec git-upload-pack '{served}'")
@@ -2111,6 +2111,12 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
                 shutil.rmtree(repos)
         self.cli("clone", "--list", "--submodules", code=2)
 
+        self.cli("clone", "plain:team/app", "--submodules", "--shallow")
+        path = repos / "plain/team/app"
+        check(path)
+        self.assertEqual(self.git(path, "rev-parse", "--is-shallow-repository"), "true")
+        self.assertEqual(self.git(path / "lib", "rev-parse", "--is-shallow-repository"), "false")
+
     def test_clone_leaves_submodules_alone_without_the_flag_and_in_existing_clones(self):
         repos, _ = self.submodule_forges()
         path = repos / "hub/team/app"
@@ -2149,6 +2155,183 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
                  f"160000,{self.git(locked, 'rev-parse', 'HEAD')},locked")
         subprocess.run(retry, shell=True, check=True, env=self.env, capture_output=True)
         self.assertTrue((path / "locked/.git").is_file())
+
+    def sized_forges(self):
+        """The branch forges with two versions of a file. Every SSH connection is logged."""
+        repos = self.branch_forges()
+        served = self.root / "served"
+        self.git(served, "config", "uploadpack.allowFilter", "true")
+        self.git(served, "config", "receive.denyCurrentBranch", "ignore")
+        for version in ("old", "new"):
+            self.commit_file(served, "notes", f"{version}\n" * 50)
+        self.git(served, "branch", "-f", "feature/login")
+        self.tool("ssh", f"""for last; do :; done
+echo "$last" >> "$HOME/connections"
+exec "${{last%% *}}" '{served}'""")
+        # Origins use SSH, so a lazy fetch would be logged and succeed.
+        gh = (self.tools / "gh").read_text().replace("https://github.com/", "git@github.com:")
+        self.tool("gh", f"""if [ "$1" = api ]; then
+case "$*" in
+    *user/repos*) printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{{"full_name":"team/app","archived":false}}]' ;;
+    *) echo "${{2#repos/}}" ;;
+esac
+exit
+fi
+{gh}""")
+        return repos, served
+
+    def commit_file(self, repo, name, text):
+        (repo / name).write_text(text)
+        self.git(repo, "add", name)
+        self.git(repo, "commit", "-qm", f"write {name}")
+
+    def missing_objects(self, repo):
+        objects = self.git(repo, "rev-list", "--objects", "--all", "--missing=print")
+        return [line for line in objects.splitlines() if line.startswith("?")]
+
+    def assert_clone_size(self, repo, size):
+        self.assertEqual((repo / "notes").read_text(), "new\n" * 50)
+        self.assertEqual(self.git(repo, "rev-parse", "--is-shallow-repository"),
+                         "true" if size == "shallow" else "false")
+        self.assertEqual(self.git(repo, "rev-list", "--count", "--all"), "1" if size == "shallow" else "3")
+        self.assertEqual(len(self.missing_objects(repo)), 1 if size == "partial" else 0)
+
+    def test_clone_size_flags_apply_to_every_new_clone(self):
+        repos, _ = self.sized_forges()
+        slugs = [f"{forge}:team/app" for forge in ("hub", "lab", "plain")]
+        for size in ("shallow", "partial", "full"):
+            flags = [] if size == "full" else [f"--{size}"]
+            runs = [[slug] for slug in slugs] + [[slug, "--branch", "feature/login"] for slug in slugs]
+            runs += [slugs, [*slugs, "--sequential"], ["--forge", "hub", "--all", "--yes"]]
+            for args in runs:
+                with self.subTest(size=size, args=args):
+                    self.cli("clone", *args, *flags)
+                    for slug in [a for a in args if a in slugs] or slugs[:1]:
+                        path = repos / slug.replace(":", "/")
+                        self.assert_clone_size(path, size)
+                        branch = "feature/login" if "--branch" in args else "main"
+                        self.assertEqual(self.git(path, "branch", "--show-current"), branch)
+                    shutil.rmtree(repos)
+
+    def test_clone_size_flags_exclude_each_other_and_keep_existing_clones(self):
+        repos, _ = self.sized_forges()
+        self.cli("clone", "hub:team/app", "--shallow", "--partial", code=2)
+        for size in ("shallow", "partial"):
+            self.cli("clone", "--list", f"--{size}", code=2)
+        self.assertFalse(repos.exists())
+        self.cli("clone", "hub:team/app")
+        for size in ("shallow", "partial"):
+            out = self.cli("clone", "hub:team/app", f"--{size}")
+            self.assertEqual(out.stdout, f"{repos / 'hub/team/app'}\n")
+            self.assertIn(f"The existing clone was not made {size}", out.stderr)
+            self.assert_clone_size(repos / "hub/team/app", "full")
+
+    def test_partial_clone_stays_full_with_a_warning_when_the_server_ignores_the_filter(self):
+        repos, served = self.sized_forges()
+        self.git(served, "config", "uploadpack.allowFilter", "false")
+        for slugs in (["hub:team/app"], ["hub:team/app", "plain:team/app"]):
+            with self.subTest(slugs=slugs):
+                out = self.cli("clone", *slugs, "--partial")
+                self.assertEqual(out.stderr.count("filtering not recognized by server"), len(slugs))
+                for slug in slugs:
+                    self.assert_clone_size(repos / slug.replace(":", "/"), "full")
+                shutil.rmtree(repos)
+
+    def test_status_never_guesses_ahead_and_behind_counts(self):
+        repos, served = self.sized_forges()
+        path = repos / "hub/team/app"
+        connections = self.home / "connections"
+
+        def check(ahead, behind):
+            connections.unlink(missing_ok=True)
+            for args in ([], ["--worktrees"]):
+                rows = json.loads(self.cli("status", "--strict", "--no-cache", "--format=json", *args).stdout)
+                self.assertEqual([(r["status"]["ahead"], r["status"]["behind"]) for r in rows],
+                                 [(ahead, behind)])
+            pretty = self.cli("status", "--strict").stdout
+            self.assertEqual("↑? ↓?" in pretty, ahead is None, pretty)
+            self.cli("sync", "--dry-run", "--pull")
+            self.assertFalse(connections.exists())
+
+        self.cli("clone", "hub:team/app", "--shallow")
+        check(0, 0)
+        self.git(path, "commit", "-qm", "local", "--allow-empty")
+        check(1, 0)
+        self.commit_file(served, "notes", "newer")
+        self.cli("sync")
+        check(1, 1)
+        self.git(path, "reset", "-q", "--hard", "origin/main")
+        # The side branch starts below the fetched history, so Git would count old commits.
+        self.git(served, "checkout", "-qb", "side", "HEAD~2")
+        self.git(served, "commit", "-qm", "side", "--allow-empty")
+        self.git(served, "checkout", "-q", "main")
+        self.git(served, "merge", "-q", "--no-ff", "-m", "merge", "side")
+        self.cli("sync")
+        check(None, None)
+        self.cli("sync", "--pull")
+        check(0, 0)
+        # A rewritten branch shares only history that the clone does not have.
+        shutil.rmtree(path)
+        self.cli("clone", "hub:team/app", "--shallow")
+        self.git(served, "reset", "-q", "--hard", "HEAD~1")
+        self.git(served, "commit", "-qm", "rewritten", "--allow-empty")
+        self.cli("sync")
+        check(None, None)
+
+        shutil.rmtree(path)
+        self.cli("clone", "hub:team/app", "--partial")
+        self.git(path, "commit", "-qm", "local", "--allow-empty")
+        self.commit_file(served, "notes", "newest")
+        self.cli("sync")
+        check(1, 1)
+        self.git(path, "branch", "--unset-upstream")
+        check(None, None)
+        self.git(path, "checkout", "-q", "--detach")
+        check(None, None)
+
+    def test_partial_clone_is_inspected_without_fetching_file_contents(self):
+        repos, served = self.sized_forges()
+        path = repos / "hub/team/app"
+        self.cli("clone", "hub:team/app", "--partial")
+        self.git(served, "mv", "notes", "renamed")
+        self.commit_file(served, "renamed", "new\n" * 50 + "more\n")
+        self.cli("sync")
+        # HEAD now has a file without local contents, which rename detection would compare.
+        self.git(path, "reset", "-q", "--soft", "origin/main")
+        missing = self.missing_objects(path)
+        self.assertEqual(len(missing), 2)
+        (self.home / "connections").unlink()
+        row, = json.loads(self.cli("status", "--strict", "--format=json", code=1).stdout)
+        self.assertTrue(row["status"]["dirty"])
+        self.assertIn("Would skip", self.cli("sync", "--pull", "--dry-run").stdout)
+        out = self.cli("delete", "hub:team/app", "--yes", "--include-dirty", code=1)
+        self.assertIn("cannot inspect worktree", out.stderr)
+        self.assertIn("cannot inspect worktree", self.cli("cleanup", "--yes", "--include-dirty").stdout)
+        self.assertEqual(self.missing_objects(path), missing)
+        self.assertFalse((self.home / "connections").exists())
+
+        # A new worktree needs the contents.
+        shutil.rmtree(path)
+        self.cli("clone", "hub:team/app", "--partial")
+        self.cli("wt", "add", "old", "--base", "HEAD~2", cwd=path)
+        self.assertEqual((path / ".worktrees/old/notes").read_text(), "old\n" * 50)
+
+    def test_deletion_finds_unpushed_work_in_shallow_and_partial_clones(self):
+        repos, _ = self.sized_forges()
+        path = repos / "hub/team/app"
+        for size in ("shallow", "partial"):
+            for command in (["delete", "hub:team/app"], ["cleanup", "--no-cache"]):
+                with self.subTest(size=size, command=command):
+                    self.cli("clone", "hub:team/app", f"--{size}")
+                    self.git(path, "commit", "-qm", "local", "--allow-empty")
+                    (self.home / "connections").unlink(missing_ok=True)
+                    out = self.cli(*command, "--yes", code=1 if command[0] == "delete" else 0)
+                    self.assertIn("unpushed commits", out.stdout + out.stderr)
+                    self.assertTrue(path.is_dir())
+                    self.assertFalse((self.home / "connections").exists())
+                    self.git(path, "push", "-q", "origin", "main")
+                    self.cli(*command, "--yes")
+                    self.assertFalse(path.exists())
 
     def test_clone_enters_existing_gitlab_checkout_with_different_origin_casing(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
