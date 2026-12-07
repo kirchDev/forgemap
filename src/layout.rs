@@ -1,14 +1,13 @@
 use crate::config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
-use indexmap::IndexMap;
 use nucleo_matcher::{
     Config as MatcherConfig, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, VecDeque},
     env, fs,
     io::{ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -500,20 +499,21 @@ pub fn matches(mut repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Vec
         repos
     }
 }
-pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
+/// Scores a text for a fuzzy query, or returns None if it does not match.
+pub fn scorer(q: &str) -> impl FnMut(&str) -> Option<u32> {
     let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
     let pat = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
     let mut buf = Vec::new();
+    move |text| pat.score(Utf32Str::new(text, &mut buf), &mut matcher)
+}
+pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
+    let mut score = scorer(q);
     let mut scored: Vec<_> = repos
         .into_iter()
         .filter_map(|r| {
             let slug = r.slug();
             let exact = q == slug || q == r.qualified();
-            let score = if exact {
-                u32::MAX
-            } else {
-                pat.score(Utf32Str::new(&slug, &mut buf), &mut matcher)?
-            };
+            let score = if exact { u32::MAX } else { score(&slug)? };
             Some((score, r))
         })
         .collect();
@@ -551,9 +551,11 @@ fn no_match_in<'a>(
 }
 /// Candidates for a read-only lookup of one repository. Exact names exclude fuzzy matches.
 pub fn candidates(ctx: &Loaded, query: Option<&str>) -> Result<Vec<Repo>> {
-    let repos = scan(ctx)?.repos;
+    Ok(candidates_in(ctx, scan(ctx)?.repos, query))
+}
+pub fn candidates_in(ctx: &Loaded, repos: Vec<Repo>, query: Option<&str>) -> Vec<Repo> {
     let Some(q) = query.filter(|s| !s.is_empty()) else {
-        return Ok(repos);
+        return repos;
     };
     let named: Vec<_> = repos
         .iter()
@@ -566,11 +568,11 @@ pub fn candidates(ctx: &Loaded, query: Option<&str>) -> Result<Vec<Repo>> {
         })
         .cloned()
         .collect();
-    Ok(if named.is_empty() {
+    if named.is_empty() {
         rank(repos, q)
     } else {
         named
-    })
+    }
 }
 pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
     match repos {
@@ -596,85 +598,6 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
             bail!(message)
         }
     }
-}
-pub fn tree(items: &[(Repo, String)]) {
-    let mut groups = IndexMap::<&str, IndexMap<&str, Vec<&str>>>::new();
-    for (r, label) in items {
-        groups
-            .entry(&r.forge)
-            .or_default()
-            .entry(&r.owner)
-            .or_default()
-            .push(label);
-    }
-    fn arms(last: bool) -> (&'static str, &'static str) {
-        if last {
-            ("└─", "  ")
-        } else {
-            ("├─", "│  ")
-        }
-    }
-    for (i, (f, owners)) in groups.iter().enumerate() {
-        let (a, p) = arms(i + 1 == groups.len());
-        println!("  {a}{f}");
-        for (j, (owner, rows)) in owners.iter().enumerate() {
-            let (b, q) = arms(j + 1 == owners.len());
-            println!("  {p}{b}{owner}");
-            for (k, line) in rows.iter().enumerate() {
-                println!("  {p}{q}{}{line}", arms(k + 1 == rows.len()).0)
-            }
-        }
-    }
-    println!();
-}
-pub fn list(mut rows: Vec<Repo>, a: &ArgMatches) -> Result<()> {
-    let mut slugs = HashMap::new();
-    for repo in &rows {
-        *slugs.entry(repo.slug()).or_insert(0) += 1;
-    }
-    if let Some(n) = strarg(a, "limit") {
-        rows.truncate(n.parse()?);
-    }
-    match strarg(a, "format").unwrap_or("auto") {
-        "json" | "yaml" => {
-            let entries: Vec<_> = rows.iter().map(|repo| repo.report(&repo.path)).collect();
-            crate::output::report(a, serde_json::json!(entries))?;
-        }
-        "slug" => {
-            for r in rows {
-                if slugs[&r.slug()] > 1 {
-                    println!("{}", r.qualified());
-                } else {
-                    println!("{}", r.slug());
-                }
-            }
-        }
-        "path" => {
-            for r in rows {
-                write_path(&r.path)?;
-            }
-        }
-        "auto" if !std::io::stdout().is_terminal() => {
-            for r in rows {
-                write_path(&r.path)?;
-            }
-        }
-        "pretty" | "auto" => {
-            if !rows.is_empty() {
-                tree(
-                    &rows
-                        .into_iter()
-                        .map(|r| {
-                            let line = format!("{}  {}", r.name, r.path.display());
-                            (r, line)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }
-        }
-        v => bail!("Invalid format {v}"),
-    }
-    Ok(())
 }
 pub fn write_path(p: &Path) -> Result<()> {
     let mut out = std::io::stdout().lock();

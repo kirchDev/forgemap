@@ -470,7 +470,10 @@ fn status() -> Command {
     Command::new("status")
         .about("Show branch, dirty, ahead/behind, and last commit per repo")
         .arg(flag("strict", "Exit 1 if any selected repository is dirty"))
-        .arg(flag("worktrees", "Include every registered checkout"))
+        .arg(flag(
+            "worktrees",
+            "Show every linked worktree below its project",
+        ))
         .arg(option(
             "format",
             "Output format: pretty (default), json, or yaml",
@@ -550,7 +553,7 @@ fn move_command() -> Command {
 
 fn list() -> Command {
     Command::new("list").about("List cloned repos; with a query, fuzzy-match by owner/repo and print matches").visible_alias("ls")
-.arg(flag("worktrees", "Include every registered checkout"))
+.arg(flag("worktrees", "Show every linked worktree below its project"))
         .arg(Arg::new("query").help("Optional search term (matched fuzzily against <owner>/<repo>). Omit to list every repo."))
 .arg(option("format","Output format: auto (default), pretty, path, slug, json, or yaml. auto picks pretty in a TTY, path when piped."))
 .arg(option("filter","filter").action(ArgAction::Append))

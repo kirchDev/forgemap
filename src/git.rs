@@ -2,6 +2,9 @@ use crate::{
     config::{Forge, Loaded, flag, strarg},
     hooks::Hooks,
     layout::{self, Repo},
+    output::printable,
+    projects::{Projects, folder, hidden},
+    tree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -945,71 +948,75 @@ pub fn status(r: &Repo) -> Result<Value> {
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
     crate::tags::select(layout::cached(ctx, a)?, a, strarg(a, "query"))
 }
-pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let mut results = vec![];
-    let mut pretty = vec![];
-    let mut has_dirty = false;
-    let mut inspection_failed = false;
-    let repos = rows(ctx, a)?;
-    let states = parallel(&repos, 16, status);
-    for (r, s) in repos.into_iter().zip(states) {
-        let s = match s {
-            Ok(state) => state,
-            Err(error) => {
-                inspection_failed = true;
-                let message = error.to_string();
-                let mut row = r.report(&r.path);
-                row["status"] = json!(null);
-                row["error"] = json!(message);
-                results.push(row);
-                let line = format!("{}  {message}", r.name);
-                pretty.push((r, line));
-                continue;
-            }
-        };
-        has_dirty |= s["dirty"] == true;
-        let mut line = vec![r.name.clone()];
-        let arrows = [("↑", "ahead"), ("↓", "behind")]
-            .into_iter()
-            .filter_map(|(arrow, k)| match s[k].as_u64() {
-                Some(0) => None,
-                Some(v) => Some(format!("{arrow}{v}")),
-                None => Some(format!("{arrow}?")),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !arrows.is_empty() {
-            line.push(arrows)
+/// The status of a checkout in one line.
+pub fn summary(path: &Path, state: &Result<Value>) -> String {
+    let mut line = vec![folder(path)];
+    let s = match state {
+        Ok(state) => state,
+        Err(error) => {
+            line.push(printable(&error.to_string()));
+            return line.join("  ");
         }
-        line.push(if s["dirty"] == true { "●" } else { "✓" }.into());
-        if s["stashes"] != 0 {
-            line.push(format!("⚑{}", s["stashes"]));
-        }
-        line.push(s["branch"].as_str().unwrap().into());
-        if let Some(sha) = s["lastCommit"]["sha"].as_str() {
-            line.push(format!(
-                "{sha} {}",
-                s["lastCommit"]["relativeDate"].as_str().unwrap()
-            ));
-        }
-        let mut row = r.report(&r.path);
-        row["status"] = s;
-        row["error"] = json!(null);
-        results.push(row);
-        pretty.push((r, line.join("  ")));
+    };
+    let arrows = [("↑", "ahead"), ("↓", "behind")]
+        .into_iter()
+        .filter_map(|(arrow, k)| match s[k].as_u64() {
+            Some(0) => None,
+            Some(v) => Some(format!("{arrow}{v}")),
+            None => Some(format!("{arrow}?")),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !arrows.is_empty() {
+        line.push(arrows)
     }
-    match strarg(a, "format").unwrap_or("pretty") {
-        "json" | "yaml" => crate::output::report(a, json!(results)),
-        "pretty" => {
-            if pretty.is_empty() {
-                eprintln!("No repos to report on.")
-            } else {
-                layout::tree(&pretty)
+    line.push(if s["dirty"] == true { "●" } else { "✓" }.into());
+    if s["stashes"] != 0 {
+        line.push(format!("⚑{}", s["stashes"]));
+    }
+    line.push(printable(s["branch"].as_str().unwrap()));
+    if let Some(sha) = s["lastCommit"]["sha"].as_str() {
+        line.push(format!(
+            "{sha} {}",
+            s["lastCommit"]["relativeDate"].as_str().unwrap()
+        ));
+    }
+    line.join("  ")
+}
+
+pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let format = strarg(a, "format").unwrap_or("pretty");
+    ensure!(
+        matches!(format, "pretty" | "json" | "yaml"),
+        "Invalid status format"
+    );
+    let repos = layout::cached(ctx, a)?;
+    let projects = Projects::read(&repos);
+    let repos = projects.select(repos, a, strarg(a, "query"))?;
+    let states = parallel(&repos, 16, status);
+    let has_dirty = states.iter().flatten().any(|s| s["dirty"] == true);
+    let inspection_failed = states.iter().any(Result::is_err);
+    if format != "pretty" {
+        let row = |(r, s): (&Repo, Result<Value>)| {
+            let mut row = r.report(&r.path);
+            row["error"] = json!(s.as_ref().err().map(ToString::to_string));
+            row["status"] = json!(s.ok());
+            row
+        };
+        let rows: Vec<_> = repos.iter().zip(states).map(row).collect();
+        crate::output::report(a, json!(rows))?;
+    } else if repos.is_empty() {
+        eprintln!("No repos to report on.");
+    } else {
+        let row = |(r, s): (&Repo, &Result<Value>)| {
+            let mut line = summary(&r.path, s);
+            if let Some(note) = projects.origin(r).or_else(|| hidden(&r.path, 0)) {
+                line += &format!("  {}", printable(&note));
             }
-            Ok(())
-        }
-        _ => bail!("Invalid status format"),
-    }?;
+            tree::Row::new(r, line)
+        };
+        tree::print(&repos.iter().zip(&states).map(row).collect::<Vec<_>>());
+    }
     ensure!(
         !inspection_failed,
         "Unable to inspect all selected repositories"

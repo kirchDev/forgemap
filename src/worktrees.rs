@@ -1,11 +1,15 @@
 use crate::{
     config::{Loaded, strarg},
-    git::{checkout_bytes, checkout_git, checkout_path, git},
+    git::{checkout_bytes, checkout_git, checkout_path, git, pool},
     layout::{self, Repo},
+    output::printable,
+    projects::{Projects, same},
+    tree,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use std::{
+    collections::HashSet,
     env,
     ffi::OsStr,
     fs,
@@ -529,6 +533,18 @@ impl Checkout {
         row
     }
 
+    /// What to show after the path of a checkout.
+    pub fn details(&self) -> Vec<String> {
+        let head = self.head.as_deref().unwrap_or("?");
+        let mut details = vec![match &self.branch {
+            Some(branch) => branch.clone(),
+            None => format!("detached {}", head.get(..7).unwrap_or(head)),
+        }];
+        details.extend(self.locked.then(|| "locked".into()));
+        details.extend(self.prunable.then(|| "prunable".into()));
+        details
+    }
+
     fn address(&self, repo: &Repo) -> String {
         match &self.branch {
             Some(branch) => format!("{}@{branch}", repo.qualified()),
@@ -553,47 +569,55 @@ impl Checkout {
     }
 }
 
+/// A copied worktree, which Git does not list.
+fn unregistered(repo: &Repo) -> Result<Checkout> {
+    let branch = checkout_git(&repo.path, &["branch", "--show-current"])?;
+    Ok(Checkout {
+        path: repo.path.clone(),
+        detached: branch.is_empty(),
+        branch: (!branch.is_empty()).then_some(branch),
+        head: checkout_git(&repo.path, &["rev-parse", "HEAD"]).ok(),
+        locked: false,
+        prunable: false,
+    })
+}
+
 pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     use serde_json::json;
-    use std::collections::{HashMap, HashSet};
     let query = strarg(a, "query");
+    let layout = layout::scan_for(ctx, strarg(a, "forge"))?.repos;
+    let projects = Projects::read(&layout);
     let repos = if command == "pick" {
-        layout::candidates(ctx, query)?
+        layout::candidates_in(ctx, layout, query)
     } else {
-        crate::tags::select(layout::scan_for(ctx, strarg(a, "forge"))?.repos, a, query)?
+        crate::tags::select(layout, a, query)?
     };
-    let paths: HashMap<_, _> = repos
-        .iter()
-        .filter_map(|r| r.path.canonicalize().ok().map(|p| (p, r)))
-        .collect();
+    let heads = projects.heads(&repos);
+    let registrations = pool(&heads, 16, |head| {
+        let trees = if projects.is_unregistered(head) {
+            vec![unregistered(head)?]
+        } else {
+            records(&head.path)?
+        };
+        Ok((git_common(&head.path)?, trees))
+    });
     let mut seen = HashSet::new();
-    let mut rows = vec![];
+    let mut rows: Vec<(&Repo, Checkout, PathBuf)> = vec![];
     let mut discovery_errors = Vec::new();
-    for repo in &repos {
-        let registration = git_common(&repo.path).and_then(|common| {
-            if seen.contains(&common) {
-                return Ok(None);
-            }
-            let checkouts = records(&repo.path)?;
-            seen.insert(common.clone());
-            Ok(Some((common, checkouts)))
-        });
+    for (head, registration) in heads.iter().zip(registrations) {
         let (common, trees) = match registration {
-            Ok(Some(entry)) => entry,
-            Ok(None) => continue,
+            Ok(entry) => entry,
             Err(_) if command == "pick" => continue,
             Err(error) if command == "status" => {
-                discovery_errors.push((repo, error.to_string()));
+                discovery_errors.push((head, error));
                 continue;
             }
             Err(error) => return Err(error),
         };
-        let parent = trees
-            .first()
-            .and_then(|t| paths.get(&t.path))
-            .copied()
-            .unwrap_or(repo);
-        rows.extend(trees.into_iter().map(|tree| (parent, tree, common.clone())));
+        // Two forges can share a directory.
+        if projects.is_unregistered(head) || seen.insert(common.clone()) {
+            rows.extend(trees.into_iter().map(|tree| (head, tree, common.clone())));
+        }
     }
     if let Some(limit) = strarg(a, "limit") {
         rows.truncate(limit.parse()?);
@@ -624,12 +648,10 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
             return crate::output::report(a, json!(records));
         }
         for (repo, tree, _) in rows {
-            match strarg(a, "format").unwrap_or("auto") {
-                "slug" => println!("{}", tree.address(repo)),
-                "path" => layout::write_path(&tree.path)?,
-                "auto" if !std::io::stdout().is_terminal() => layout::write_path(&tree.path)?,
-                "pretty" | "auto" => println!("{}", tree.description(repo)),
-                other => bail!("Invalid format {other}"),
+            if strarg(a, "format") == Some("slug") {
+                println!("{}", tree.address(repo));
+            } else {
+                layout::write_path(&tree.path)?;
             }
         }
         return Ok(());
@@ -640,56 +662,57 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         "Invalid status format"
     );
     let mut result = vec![];
+    let mut pretty = vec![];
     let mut failed = !discovery_errors.is_empty();
     for (repo, error) in discovery_errors {
-        if format == "pretty" {
-            println!("{}  {}  {error}", repo.qualified(), repo.path.display());
-        } else {
-            let mut row = repo.report(&repo.path);
-            row["status"] = json!(null);
-            row["error"] = json!(error);
-            result.push(row);
-        }
+        let mut row = repo.report(&repo.path);
+        row["status"] = json!(null);
+        row["error"] = json!(error.to_string());
+        result.push(row);
+        pretty.push(tree::Row::new(
+            repo,
+            crate::git::summary(&repo.path, &Err(error)),
+        ));
     }
     let mut dirty = false;
-    for (parent, tree, common) in rows {
-        let repo = Repo {
+    let states = pool(&rows, 16, |(head, tree, common)| {
+        ensure!(tree.accessible(common), "Worktree is inaccessible");
+        crate::git::status(&Repo {
             path: tree.path.clone(),
-            ..parent.clone()
-        };
-        let state = if tree.accessible(&common) {
-            crate::git::status(&repo)
-        } else {
-            Err(anyhow::anyhow!("Worktree is inaccessible"))
-        };
-        let (status, error) = match state {
-            Ok(s) => {
-                dirty |= s["dirty"] == true;
-                (Some(s), None)
-            }
-            Err(e) => {
-                failed = true;
-                (None, Some(e.to_string()))
-            }
-        };
-        if format == "pretty" {
-            let state = error.as_deref().unwrap_or_else(|| {
-                if status.as_ref().is_some_and(|s| s["dirty"] == true) {
-                    "dirty"
-                } else {
-                    "clean"
-                }
-            });
-            println!("{}  {state}", tree.description(parent));
-        } else {
-            let mut row = tree.report(parent);
-            row["status"] = json!(status);
-            row["error"] = json!(error);
-            result.push(row);
+            ..(*head).clone()
+        })
+    });
+    let mut shown = None;
+    for ((head, tree, _), state) in rows.iter().zip(states) {
+        dirty |= state.as_ref().is_ok_and(|s| s["dirty"] == true);
+        failed |= state.is_err();
+        let mut line = crate::git::summary(&tree.path, &state);
+        // The status names the branch already.
+        for detail in tree.details().into_iter().skip(1) {
+            line += &format!("  {detail}");
         }
+        let first = shown
+            .replace(*head)
+            .is_none_or(|last| last.path != head.path);
+        if !first || !same(&tree.path, &head.path) {
+            line += &format!("  {}", printable(&tree.path.display().to_string()));
+        }
+        if first {
+            pretty.push(tree::Row::new(head, line));
+        } else {
+            pretty.last_mut().unwrap().nested.push(line);
+        }
+        let mut row = tree.report(head);
+        row["error"] = json!(state.as_ref().err().map(ToString::to_string));
+        row["status"] = json!(state.ok());
+        result.push(row);
     }
     if crate::output::structured(a) {
         crate::output::report(a, json!(result))?;
+    } else if pretty.is_empty() {
+        eprintln!("No repos to report on.");
+    } else {
+        tree::print(&pretty);
     }
     ensure!(!failed, "Could not inspect every checkout");
     ensure!(

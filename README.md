@@ -154,9 +154,12 @@ forgemap list                       # every repo as a pretty tree
 forgemap list forgemap              # pretty tree (one line per match)
 forgemap list forgemap | fzf        # pipe-friendly path output
 forgemap ls                         # `ls` is an alias for `list`
+forgemap list --worktrees           # with every linked worktree below its project
 forgemap pick                       # interactive picker
 forgemap pick kirch                 # picker pre-filtered by fuzzy query
 ```
+
+`list` and `status` show a project once, and the tree says how many linked worktrees it has, for example `+3 worktrees`. A worktree is still listed if your query matches its folder name, or if its main checkout is outside the layout. `cd`, `path`, `open` and `pick` still find a worktree in the layout by its folder name. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#use-linked-worktrees).
 
 ### Coding agents
 
@@ -190,6 +193,7 @@ forgemap sync --pull                 # git pull --ff-only (skips dirty trees)
 forgemap sync --forge work --query api  # restrict scope
 
 forgemap status                      # tree: branch / dirty / ahead↑ / behind↓ / last commit
+forgemap status --worktrees          # with the status of every linked worktree
 forgemap status --strict             # exit 1 if any selected checkout is dirty
 forgemap status --format json        # structured for jq + scripts
 

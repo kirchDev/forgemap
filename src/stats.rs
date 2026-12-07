@@ -2,7 +2,8 @@ use crate::{
     config::{Loaded, strarg},
     git,
     layout::{self, Repo},
-    output,
+    output::{self, printable},
+    tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -160,7 +161,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     } else if total.repositories == 0 && !total.incomplete {
         eprintln!("No repos to report on.");
     } else {
-        print(&total, forges);
+        print(&total, &forges);
     }
     ensure!(
         !total.incomplete,
@@ -209,24 +210,26 @@ fn report(
     out
 }
 
-fn print(total: &Total, forges: IndexMap<String, ForgeStats>) {
-    let mut lines = vec![];
-    for (alias, forge) in forges {
-        for (owner, namespace) in forge.namespaces {
-            for (mut repo, size) in namespace.repos {
-                let mut line = format!("{}  {}", repo.name, human(size.as_ref().ok().copied()));
+fn print(total: &Total, forges: &IndexMap<String, ForgeStats>) {
+    let mut rows = vec![];
+    for forge in forges.values() {
+        for namespace in forge.namespaces.values() {
+            for (repo, size) in &namespace.repos {
+                let size_label = human(size.as_ref().ok().copied());
+                let mut line = format!("{}  {size_label}", printable(&repo.name));
                 if let Err(error) = size {
-                    line += &format!("  {error:#}");
+                    line += &format!("  {}", printable(&format!("{error:#}")));
                 }
-                // The tree prints its group names as they are, so they carry the totals.
-                repo.forge = format!("{alias}  {}", forge.total.label());
-                repo.owner = format!("{owner}  {}", namespace.total.label());
-                lines.push((repo, line));
+                let mut row = tree::Row::new(repo, line);
+                // Every row of a group carries the same totals, so they stay one group.
+                row.forge += &format!("  {}", forge.total.label());
+                row.owner += &format!("  {}", namespace.total.label());
+                rows.push(row);
             }
         }
     }
-    if !lines.is_empty() {
-        layout::tree(&lines);
+    if !rows.is_empty() {
+        tree::print(&rows);
     }
     println!("  Total  {}", total.label());
 }

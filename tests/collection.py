@@ -304,6 +304,168 @@ fi""")
         )
         self.assertEqual(shell.stdout.splitlines(), [str(added), str(main)])
 
+    def worktree_layout(self):
+        """A project with worktrees beside it, in a folder of their own and inside it."""
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        team = self.root / "comGithub/team"
+        main = self.repo(team / "app")
+        (main / ".git/info/exclude").write_text(".worktrees/\n")
+        paths = {"docs": team / "app-docs", "fix": team / "app.trees/fix",
+                 "inner": main / ".worktrees/inner"}
+        for branch, path in paths.items():
+            self.git(main, "worktree", "add", "-qb", branch, path)
+        self.git(paths["docs"], "checkout", "-q", "--detach")
+        other = self.repo(team / "other")
+        stray = self.repo(team / "app.trees/stray/install")
+        return main, paths, other, stray
+
+    def lines(self, *args):
+        """The tree without its lines, as indent and text."""
+        out = self.cli(*args).stdout.splitlines()
+        rows = [re.match(r"([ │├└─]*)(.*)", line).groups() for line in out if line]
+        return [(len(indent), text) for indent, text in rows]
+
+    def test_worktrees_belong_to_their_project(self):
+        main, trees, other, stray = self.worktree_layout()
+        shown = [main, other, stray]
+        for args in (["list"], ["list", "--format=path"]):
+            self.assertEqual(self.cli(*args).stdout.splitlines(), [str(p) for p in shown])
+        self.assertEqual(self.cli("list", "--format=slug").stdout.splitlines(),
+                         ["team/app", "team/other", "team/app.trees/stray/install"])
+        row = {"forge": "github", "owner": "team", "repo": "app", "localPath": str(main)}
+        for command in (["list"], ["status"], ["status", "--no-cache"]):
+            rows = json.loads(self.cli(*command, "--format=json").stdout)
+            self.assertEqual([r["localPath"] for r in rows], [str(p) for p in shown], command)
+            self.assertEqual({k: rows[0][k] for k in row}, row)
+            self.assertIn(f"localPath: {other}", self.cli(*command, "--format=yaml").stdout)
+        texts = [text for _, text in self.lines("list", "--format=pretty")]
+        self.assertEqual(texts, ["github", "team", f"app  {main}  +3 worktrees", f"other  {other}",
+                                 "team/app.trees/stray", f"install  {stray}"])
+        status = self.cli("status").stdout
+        self.assertRegex(status, r"─app  ↑\? ↓\?  ✓  main  .*  \+3 worktrees\n")
+        self.assertNotIn("app-docs", status)
+
+        # Only the shown checkouts count for a strict status.
+        (trees["docs"] / "change").write_text("dirty")
+        self.cli("status", "--strict")
+        self.cli("status", "--strict", "--worktrees", code=1)
+        self.git(main, "worktree", "remove", trees["fix"])
+        self.git(main, "worktree", "remove", trees["inner"])
+        self.assertIn(f"app  {main}  +1 worktree\n", self.cli("list", "--format=pretty").stdout)
+
+    def test_worktrees_are_nested_below_their_project(self):
+        main, trees, other, stray = self.worktree_layout()
+        head = self.git(main, "rev-parse", "HEAD")
+        self.git(main, "worktree", "lock", trees["fix"])
+        rows = self.lines("list", "--worktrees", "--format=pretty")
+        level = {text.split("  ")[0]: indent for indent, text in rows}
+        self.assertEqual([text for _, text in rows[:7]], [
+            "github", "team", f"app  {main}  main", f"app-docs  {trees['docs']}  detached {head[:7]}",
+            f"fix  {trees['fix']}  fix  locked", f"inner  {trees['inner']}  inner", f"other  {other}"])
+        for name in ("app-docs", "fix", "inner"):
+            self.assertGreater(level[name], level["app"])
+        self.assertEqual(level["app"], level["other"])
+        self.assertEqual(len(self.lines("list", "--worktrees", "--format=pretty", "--limit=2")), 4)
+
+        paths = [str(p) for p in [main, *trees.values(), other, stray]]
+        self.assertEqual(self.cli("list", "--worktrees").stdout.splitlines(), paths)
+        rows = json.loads(self.cli("list", "--worktrees", "--format=json").stdout)
+        self.assertEqual([r["localPath"] for r in rows], paths)
+        self.assertEqual(rows[1], {"forge": "github", "owner": "team", "repo": "app",
+                                   "localPath": paths[1], "branch": None, "head": head,
+                                   "locked": False, "prunable": False})
+        # A selected worktree stands for its project.
+        rows = json.loads(self.cli("list", "app-docs", "--worktrees", "--format=json").stdout)
+        self.assertEqual([r["localPath"] for r in rows], paths[:4])
+        self.assertEqual({r["repo"] for r in rows}, {"app"})
+
+        (trees["fix"] / "change").write_text("dirty")
+        rows = self.lines("status", "--worktrees")
+        level = {text.split("  ")[0]: indent for indent, text in rows}
+        self.assertGreater(level["fix"], level["app"])
+        line, = [text for _, text in rows if text.startswith("fix  ")]
+        self.assertRegex(line, rf"^fix  ↑\? ↓\?  ●  fix  .*  locked  {re.escape(paths[2])}$")
+
+    def test_a_query_still_finds_worktrees(self):
+        main, trees, other, stray = self.worktree_layout()
+        docs, fix = str(trees["docs"]), str(trees["fix"])
+        for query, found in [("app-docs", [docs]), ("team/app-docs", [docs]), ("fix", [fix]),
+                             ("other", [str(other)])]:
+            self.assertEqual(self.cli("list", query).stdout.splitlines(), found)
+            rows = json.loads(self.cli("status", "--query", query, "--format=json").stdout)
+            self.assertEqual([r["localPath"] for r in rows], found)
+        # The query matches the folder of this worktree, but only the namespace of the other.
+        self.assertEqual(self.cli("list", "app").stdout.splitlines()[:2], [str(main), docs])
+        self.assertNotIn(fix, self.cli("list", "app").stdout)
+        head = self.git(main, "rev-parse", "--short=7", "HEAD")
+        rows = self.lines("list", "app-docs", "--format=pretty")
+        self.assertEqual([text for _, text in rows], [
+            "github", "team", f"app  {main}  +2 worktrees", f"app-docs  {docs}  detached {head}"])
+        self.assertGreater(rows[3][0], rows[2][0])
+        self.assertIn("worktree of github:team/app", self.cli("status", "--query=app-docs").stdout)
+        # The project is not part of this selection, so it cannot stand for the worktree.
+        self.assertEqual(self.cli("list", "--filter=team/app.trees").stdout, fix + "\n")
+
+        for name, path in (("app-docs", docs), ("team/app-docs", docs), ("fix", fix)):
+            self.assertEqual(self.cli("path", name).stdout, path + "\n")
+            self.assertEqual(self.cli("path", "--cloned", name).stdout, path + "\n")
+            self.assertEqual(self.cli("pick", name).stdout, path + "\n")
+            self.assertEqual(json.loads(self.cli("cd", name, "--format=json").stdout), {"path": path})
+        self.tool("xdg-open", 'printf %s "$1" > opened')
+        self.tool("open", 'printf %s "$1" > opened')
+        self.cli("open", "app-docs")
+        self.assertEqual((self.root / "opened").read_text(), docs)
+
+    def test_checkouts_without_a_project_in_the_layout_stay_visible(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        team = self.root / "comGithub/team"
+        outside = self.repo("outside/app")
+        linked = team / "linked"
+        self.git(outside, "worktree", "add", "-qb", "topic", linked)
+        self.assertEqual(self.cli("list").stdout, f"{linked}\n")
+        self.assertIn(f"linked  {linked}  worktree of {outside}\n",
+                      self.cli("list", "--format=pretty").stdout)
+        self.assertEqual([text for _, text in self.lines("list", "--worktrees", "--format=pretty")],
+                         ["github", "team", f"app  {outside}  main", f"linked  {linked}  topic"])
+        self.git(outside, "worktree", "remove", linked)
+
+        main = self.repo(team / "main")
+        relative = team / "relative"
+        self.git(main, "worktree", "add", "-qb", "relative", relative)
+        admin = main / ".git/worktrees/relative"
+        (relative / ".git").write_text("gitdir: ../main/.git/worktrees/relative\n")
+        (admin / "gitdir").write_text("../../../../relative/.git\n")
+        self.assertEqual(self.cli("list").stdout, f"{main}\n")
+
+        # Git does not list a copy, and it has no folder for a pruned worktree.
+        (admin / "gitdir").write_text(f"{relative}/.git\n")
+        (relative / ".git").write_text(f"gitdir: {admin}\n")
+        copy = team / "copy"
+        shutil.copytree(relative, copy)
+        for args in (["list"], ["list", "--worktrees"]):
+            self.assertIn(f"{copy}\n", self.cli(*args).stdout)
+            self.assertIn(f"copy  {copy}", self.cli(*args, "--format=pretty").stdout)
+        rows = json.loads(self.cli("status", "--worktrees", "--format=json").stdout)
+        self.assertEqual({r["localPath"] for r in rows}, {str(p) for p in (copy, main, relative)})
+        shutil.rmtree(copy)
+        shutil.rmtree(admin)
+        self.assertEqual(self.cli("list").stdout.splitlines(), [str(main), str(relative)])
+
+    def test_listing_starts_no_git_process_for_a_repository(self):
+        main, *_ = self.worktree_layout()
+        log = self.root / "git.log"
+        self.tool("git", f'echo "$*" >> {log}; exec {shutil.which("git")} "$@"')
+        for format in ("pretty", "path", "slug", "json", "yaml"):
+            self.cli("list", "--format=" + format)
+            self.assertNotIn("comGithub", log.read_text() if log.exists() else "")
+        self.cli("list", "--worktrees", "--format=pretty")
+        self.assertIn("worktree list", log.read_text())
+        self.assertNotIn("team/other", log.read_text())
+
     def test_worktree_remove_preserves_nested_registered_checkouts(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

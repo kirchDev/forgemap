@@ -18,6 +18,7 @@ use forgemap::{layout, output};
 mod moves;
 mod open;
 mod profile;
+mod projects;
 mod release;
 mod self_update;
 #[cfg(test)]
@@ -25,6 +26,7 @@ mod self_update_tests;
 mod shell;
 mod stats;
 mod tags;
+mod tree;
 mod update_check;
 mod update_files;
 mod version;
@@ -87,11 +89,7 @@ fn run() -> Result<()> {
         "open" => open::run(&profile::load(a)?, a),
         "completion" | "shell-init" => shell::run(cmd, a),
         "self-update" => std::process::exit(self_update::run(a)?),
-        "list" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "list"),
-        "list" => {
-            let repos = layout::scan(&profile::load(a)?)?.repos;
-            layout::list(tags::select(repos, a, strarg(a, "query"))?, a)
-        }
+        "list" => projects::list(&profile::load(a)?, a),
         "path" if flag(a, "cloned") => output::path(
             a,
             &worktrees::path(&profile::load(a)?, strarg(a, "slug").unwrap())?,
