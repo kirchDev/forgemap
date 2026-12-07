@@ -118,6 +118,7 @@ class Collection(unittest.TestCase):
         config.write_text("{}")
         self.env["FORGEMAP_CONFIG"] = str(config)
         self.tool("gh", """test "$1" = api || exit 10
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'
 echo '[{"full_name":"team/project","archived":false}]'""")
         found = self.cli("clone", "--list", "--format=json")
         self.assertEqual(json.loads(found.stdout), ["github:team/project"])
@@ -2020,10 +2021,17 @@ git init -q "$4" && git -C "$4" remote add origin "$3"
             "gh",
             """test "$GH_HOST" = hub.example || exit 1
 if [ "$1" = api ]; then
-  case "$*" in *--paginate*) ;; *) exit 1 ;; esac
-  case "$*" in *user/repos*) ;; *) exit 1 ;; esac
-  echo '[{"full_name":"team/here","archived":false,"fork":false},{"full_name":"team/old","archived":true,"fork":false}]'
-  echo '[{"full_name":"team/core","archived":false,"fork":true}]'
+  case "$*" in
+    "api user/repos?per_page=100 --include")
+      printf 'HTTP/2.0 200 OK\\nLink: <https://hub.example/user/repos?per_page=100&page=2>; rel="next", <https://hub.example/user/repos?per_page=100&page=3>; rel="last"\\r\\n\\r\\n'
+      echo '[{"full_name":"team/here","archived":false,"fork":false}]' ;;
+    "api user/repos?per_page=100&page=2")
+      echo '[{"full_name":"team/old","archived":true,"fork":false}]' ;;
+    "api user/repos?per_page=100&page=3")
+      test ! -e broken || { echo "page 3 failed" >&2; exit 1; }
+      echo '[{"full_name":"team/core","archived":false,"fork":true}]' ;;
+    *) exit 1 ;;
+  esac
 else
   echo "$3" >> cloned
 fi""",
@@ -2071,6 +2079,12 @@ fi""",
         (self.root / "cloned").unlink()
         self.cli("clone", "--namespace", "team", "--no-forks", "--all", "--yes")
         self.assertFalse((self.root / "cloned").exists())
+        both = self.cli("clone", "--list", "--namespace", "TEAM", "--namespace", "group/sub")
+        self.assertEqual(both.stdout.splitlines(), ["hub:team/core", "lab:group/sub/new"])
+        (self.root / "broken").touch()
+        out = self.cli("clone", "--list", "--forge", "hub", code=1)
+        self.assertIn("page 3 failed", out.stderr)
+        self.assertEqual(out.stdout, "")
 
     def test_discovery_compares_repository_names_within_each_forge(self):
         forges = {
@@ -2085,6 +2099,7 @@ fi""",
         self.repo("lab/team/api", "https://lab.example/team/api.git")
         self.repo("lab/team/sub/tool")
         self.tool("gh", """if [ "$1" = api ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'
   echo '[{"full_name":"Team/API","archived":false},{"full_name":"TEAM/api","archived":false}]'
 else
   echo "$4" >> cloned
@@ -2180,6 +2195,7 @@ fi""")
             "gh",
             """if [ "$1" = api ]; then
   case "$*" in *affiliation=owner*) ;; *) exit 1 ;; esac
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'
   echo '[{"full_name":"me/fail","archived":false},{"full_name":"me/ok","archived":false}]'
 else
   echo "$3" >> cloned
@@ -2232,6 +2248,7 @@ fi""",
         self.tool(
             "gh",
             """if [ "$1" = api ]; then
+  printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'
   echo '[{"full_name":"team/fork","archived":false,"fork":true},{"full_name":"team/original","archived":false,"fork":false}]'
 else
   echo "$3" >> cloned
@@ -2359,7 +2376,7 @@ fi""",
         (self.root / "active").mkdir()
         slugs = [f"team/r{i}" for i in range(6)]
         entries = [{"full_name": slug, "archived": False} for slug in slugs]
-        self.tool("gh", f"""if [ "$1" = api ]; then echo '{json.dumps(entries)}'; exit; fi
+        self.tool("gh", f"""if [ "$1" = api ]; then printf 'HTTP/2.0 200 OK\\r\\n\\r\\n'; echo '{json.dumps(entries)}'; exit; fi
 mkdir "active/$$"
 sleep 0.2
 ls active | wc -l >> peaks

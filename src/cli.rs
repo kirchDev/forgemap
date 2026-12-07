@@ -425,7 +425,7 @@ fn clone() -> Command {
 .arg(flag("all","Clone all filtered repositories without the picker"))
 .arg(flag("yes","Skip confirmation for --all").requires("all"))
 .arg(option("forge","Discover repositories on this forge only"))
-.arg(option("namespace","Limit discovery to this owner or group path"))
+.arg(option("namespace","Limit discovery to this owner or group path (repeatable)").action(ArgAction::Append))
 .arg(flag("owned","Discover only repositories in your personal namespace"))
 .arg(option("filter","Fuzzy filter for discovered repositories"))
 .arg(flag("archived","Include archived repositories in discovery"))
