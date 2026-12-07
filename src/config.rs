@@ -75,6 +75,17 @@ pub fn parse_web_base(value: &str) -> Result<url::Url> {
 
 pub const AZURE_HOST: &str = "dev.azure.com";
 pub const AZURE_SSH_HOST: &str = "ssh.dev.azure.com";
+const BITBUCKET_HOST: &str = "bitbucket.org";
+pub const BITBUCKET_SSH_HOST: &str = "ssh.bitbucket.org";
+
+/// Both Bitbucket Cloud hosts serve the same repositories. Other hosts stay as they are.
+pub fn bitbucket_host(host: &str) -> &str {
+    if host.eq_ignore_ascii_case(BITBUCKET_SSH_HOST) {
+        BITBUCKET_HOST
+    } else {
+        host
+    }
+}
 
 impl Forge {
     pub fn case_insensitive_slugs(&self) -> bool {
@@ -88,11 +99,20 @@ impl Forge {
         self.kind == "git" || self.is_azure()
     }
     pub fn ssh_host(&self) -> &str {
+        let host = self.host.split(':').next().unwrap();
         if self.is_azure() {
             AZURE_SSH_HOST
+        } else if self.kind == "git" && host.eq_ignore_ascii_case(BITBUCKET_HOST) {
+            BITBUCKET_SSH_HOST
         } else {
-            self.host.split(':').next().unwrap()
+            host
         }
+    }
+    /// Whether the config of this forge contains `ssh.bitbucket.org`.
+    pub fn names_bitbucket_ssh(&self) -> bool {
+        std::iter::once(&self.host)
+            .chain(&self.aliases)
+            .any(|host| host.eq_ignore_ascii_case(BITBUCKET_SSH_HOST))
     }
     pub fn profile_names(&self) -> impl Iterator<Item = &String> {
         self.profile.iter().chain(
@@ -178,6 +198,13 @@ fn overlap(a: &Path, b: &Path) -> bool {
 }
 
 impl Config {
+    /// The SSH host of a Bitbucket Cloud forge, unless the config already assigns it.
+    pub fn implied_ssh_host(&self, forge: &Forge) -> Option<&'static str> {
+        (forge.ssh_host() == BITBUCKET_SSH_HOST
+            && !self.forges.values().any(Forge::names_bitbucket_ssh))
+        .then_some(BITBUCKET_SSH_HOST)
+    }
+
     pub fn has_forge_roots(&self) -> bool {
         self.forges.values().any(|forge| forge.root.is_some())
     }

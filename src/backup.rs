@@ -1,5 +1,5 @@
 use crate::{
-    config::{Forge, Loaded, flag},
+    config::{Forge, Loaded, bitbucket_host, flag},
     discovery, git,
     layout::{self, Repo},
     output::printable,
@@ -64,8 +64,17 @@ impl Entry {
     fn eligible(&self, ctx: &Loaded) -> Result<Vec<Repo>> {
         let mut eligible = Vec::new();
         let mut error = None;
+        let on = |forge: &Forge, name: &str| {
+            web_host(forge).is_ok_and(|host| host.eq_ignore_ascii_case(name))
+        };
+        let exact = ctx.cfg.forges.values().any(|forge| on(forge, &self.host));
+        let host = if exact {
+            &self.host
+        } else {
+            bitbucket_host(&self.host)
+        };
         for (alias, forge) in &ctx.cfg.forges {
-            if !web_host(forge).is_ok_and(|host| host.eq_ignore_ascii_case(&self.host)) {
+            if !on(forge, host) {
                 continue;
             }
             match self.resolve_in(ctx, alias) {
