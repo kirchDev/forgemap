@@ -6,7 +6,7 @@ use clap::{ArgMatches, builder::Styles};
 use dialoguer::theme::{ColorfulTheme, SimpleTheme, Theme};
 use std::{
     ffi::OsString,
-    fmt::Display,
+    fmt::{self, Display},
     io::{self, IsTerminal, Write},
     sync::OnceLock,
 };
@@ -158,7 +158,52 @@ impl Mark {
     }
 }
 
-/// The look of every prompt. They all write to stderr.
+/// `ColorfulTheme` shows the active row of a `MultiSelect` only by its color, so put the
+/// marker of a `Select` in front. This has just the parts that a `MultiSelect` uses.
+struct MarkedRows(ColorfulTheme);
+
+impl Theme for MarkedRows {
+    fn format_prompt(&self, f: &mut dyn fmt::Write, prompt: &str) -> fmt::Result {
+        self.0.format_prompt(f, prompt)
+    }
+
+    fn format_multi_select_prompt_selection(
+        &self,
+        f: &mut dyn fmt::Write,
+        prompt: &str,
+        selections: &[&str],
+    ) -> fmt::Result {
+        self.0
+            .format_multi_select_prompt_selection(f, prompt, selections)
+    }
+
+    fn format_multi_select_prompt_item(
+        &self,
+        f: &mut dyn fmt::Write,
+        text: &str,
+        checked: bool,
+        active: bool,
+    ) -> fmt::Result {
+        let marker = match active {
+            true => &self.0.active_item_prefix,
+            false => &self.0.inactive_item_prefix,
+        };
+        write!(f, "{marker} ")?;
+        self.0
+            .format_multi_select_prompt_item(f, text, checked, active)
+    }
+}
+
+/// The look of a `MultiSelect`.
+pub fn multi_select_theme() -> Box<dyn Theme> {
+    if !stderr() {
+        return theme();
+    }
+    dialoguer::console::set_colors_enabled_stderr(true);
+    Box::new(MarkedRows(ColorfulTheme::default()))
+}
+
+/// The look of every other prompt. They all write to stderr.
 pub fn theme() -> Box<dyn Theme> {
     if !stderr() {
         return Box::new(SimpleTheme);

@@ -924,6 +924,60 @@ esac""")
                     if expected:
                         self.assertEqual(out, expected)
 
+    def test_the_active_row_is_visible_without_its_color(self):
+        try:
+            import pty
+            import select
+        except ImportError:
+            self.skipTest("needs a pseudo terminal")
+        (self.root / "forgemap.config.json").write_text("{}")
+        names = ["one", "three", "two"]
+        found = json.dumps([{"full_name": f"team/{name}", "archived": False} for name in names])
+        self.tool("gh", f"""
+if test "$1 $2" = "repo clone"; then
+    git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3.git"
+else
+    printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{found}'
+fi""")
+        for color, active, checked in (("always", "❯", "✔"), ("never", ">", "[x]")):
+            with self.subTest(color=color):
+                shutil.rmtree(self.root / "comGithub", ignore_errors=True)
+                master, slave = pty.openpty()
+                run = subprocess.Popen(
+                    [os.environ["FORGEMAP_FIXTURE_BINARY"], "clone", "--forge=github", "--color", color],
+                    cwd=self.root, env={**self.env, "TERM": "xterm"}, stdin=slave, stderr=slave,
+                    stdout=subprocess.PIPE)
+
+                def frame():
+                    """The rows that the prompt draws next, without escape codes."""
+                    data = b""
+                    while data.count(b"github:team/") < 3 or not data.endswith(b"\n"):
+                        self.assertTrue(select.select([master], [], [], 20)[0], data)
+                        data += os.read(master, 65536)
+                    text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", data.decode())
+                    return [line for line in re.split(r"[\r\n]+", text) if "github:team/" in line]
+
+                try:
+                    chosen = set()
+                    rows = frame()
+                    for at, key in ((0, b" "), (0, b"j"), (1, b"j"), (2, b" "), (2, b"j"), (0, None)):
+                        self.assertEqual([active in row for row in rows], [i == at for i in range(3)], rows)
+                        self.assertEqual({i for i in range(3) if checked in rows[i]}, chosen, rows)
+                        self.assertEqual([row.split("github:")[1] for row in rows], [f"team/{n}" for n in names])
+                        self.assertEqual(len({row.index("github:") for row in rows}), 1, rows)
+                        if key:
+                            chosen ^= {at} if key == b" " else set()
+                            os.write(master, key)
+                            rows = frame()
+                    os.write(master, b"\r")
+                    run.communicate(timeout=20)
+                finally:
+                    run.kill()
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(sorted(p.name for p in (self.root / "comGithub/team").iterdir()), ["one", "two"])
+
     def test_output_for_programs_is_never_colored(self):
         main, *_ = self.worktree_layout()
         self.env["CLICOLOR_FORCE"] = "1"

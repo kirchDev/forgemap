@@ -274,7 +274,7 @@ pub fn choose(
         return Ok(if confirmed { slugs } else { Vec::new() });
     }
 
-    let picked = dialoguer::MultiSelect::with_theme(&*color::theme())
+    let picked = dialoguer::MultiSelect::with_theme(&*color::multi_select_theme())
         .with_prompt("Select repositories (Space to toggle, Enter to clone)")
         .items(&labels)
         .interact_opt()?
