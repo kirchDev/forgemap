@@ -89,7 +89,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, clone, cd, path, list, pick, open, sync/status, import, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, clone, cd, path, list, pick, open, sync/status, stats, import, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
 
 ### Create a repository
 
@@ -188,11 +188,21 @@ forgemap status --format json --filter kirchDev --filter TitusKirch
 forgemap status --no-cache           # rescan the disk instead of using the cached tree
 ```
 
-`--filter` works on `status`, `sync` and `list`. It matches an **owner** or a **forge name** exactly (case-insensitive) — unlike `--query`, which is fuzzy.
+`--filter` works on `status`, `sync`, `stats` and `list`. It matches an **owner** or a **forge name** exactly (case-insensitive) — unlike `--query`, which is fuzzy.
 
 `status`, `sync` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
 
-All tree output (`status`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
+All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
+
+### See what uses the disk — `stats`
+
+```bash
+forgemap stats                       # repos and disk usage per forge and owner, largest first
+forgemap stats --filter kirchDev     # one owner; --forge and --query work too
+forgemap stats --format json         # sizes as whole bytes
+```
+
+The size is the disk space used below the main checkout, with `.git`, ignored files and worktrees inside it. If a folder cannot be read, its size is unknown, the totals are marked incomplete and the command exits 1. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#see-what-uses-the-disk).
 
 ### Adopt an existing layout — `import`
 

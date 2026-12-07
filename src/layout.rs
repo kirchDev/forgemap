@@ -99,6 +99,45 @@ impl Repo {
 pub struct Layout {
     pub repos: Vec<Repo>,
     pub hints: Vec<(PathBuf, String)>,
+    pub unreadable: Vec<Unreadable>,
+}
+/// A folder the scan could not look into. It may be a repo or hold some.
+pub struct Unreadable {
+    pub forge: String,
+    pub path: PathBuf,
+    pub error: String,
+    /// Relative to the forge directory and empty for that directory itself.
+    folder: String,
+}
+impl Unreadable {
+    pub fn parent(&self) -> Option<&str> {
+        self.folder.rsplit_once('/').map(|(parent, _)| parent)
+    }
+    /// Whether a repo selected by `--forge` and `--filter` could be in here.
+    /// A fuzzy query cannot rule out names nobody can read.
+    pub fn may_match(&self, a: &ArgMatches) -> bool {
+        let holds = |owner: &str| {
+            let owner = owner.to_ascii_lowercase();
+            let folder = self.folder.to_ascii_lowercase();
+            folder.is_empty()
+                || self
+                    .parent()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&owner))
+                || owner
+                    .strip_prefix(&folder)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let filters = filters(a);
+        strarg(a, "forge").is_none_or(|f| self.forge == f)
+            && (filters.is_empty()
+                || filters
+                    .iter()
+                    .any(|f| self.forge.eq_ignore_ascii_case(f) || holds(f)))
+    }
+}
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 fn inspect(
     out: &mut Layout,
@@ -114,25 +153,36 @@ fn inspect(
             .push((path, format!("is deeper than {MAX_DEPTH} levels")));
         return None;
     }
-    if path.join(".git").symlink_metadata().is_ok() {
+    let marker = path.join(".git").symlink_metadata();
+    if marker.is_ok() {
         if depth < 2 {
             out.hints
                 .push((path, "is a repo with no namespace above it".into()));
         } else {
             out.repos.push(Repo {
                 forge: alias.into(),
-                owner: rel
-                    .parent()
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/"),
+                owner: slashed(rel.parent().unwrap()),
                 name: rel.file_name().unwrap().to_string_lossy().into(),
                 path,
             });
         }
         return None;
     }
-    let mut dirs = fs::read_dir(&path)
+    let entries = match marker {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => fs::read_dir(&path),
+    };
+    if let Err(e) = &entries
+        && e.kind() != ErrorKind::NotFound
+    {
+        out.unreadable.push(Unreadable {
+            forge: alias.into(),
+            path: path.clone(),
+            error: e.to_string(),
+            folder: slashed(rel),
+        });
+    }
+    let mut dirs = entries
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
@@ -325,21 +375,24 @@ pub fn invalidate() -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
-pub fn matches(mut repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Vec<Repo> {
-    let filters = a
-        .try_get_many::<String>("filter")
+fn filters(a: &ArgMatches) -> Vec<&str> {
+    a.try_get_many::<String>("filter")
         .ok()
         .flatten()
         .into_iter()
         .flatten()
-        .filter(|v| !v.trim().is_empty())
-        .collect::<Vec<_>>();
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+pub fn matches(mut repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Vec<Repo> {
+    let filters = filters(a);
     repos.retain(|r| {
         strarg(a, "forge").is_none_or(|f| r.forge == f)
             && (filters.is_empty()
-                || filters.iter().any(|f| {
-                    r.owner.eq_ignore_ascii_case(f.trim()) || r.forge.eq_ignore_ascii_case(f.trim())
-                }))
+                || filters
+                    .iter()
+                    .any(|f| r.owner.eq_ignore_ascii_case(f) || r.forge.eq_ignore_ascii_case(f)))
     });
     if let Some(q) = query.filter(|s| !s.is_empty()) {
         rank(repos, q)

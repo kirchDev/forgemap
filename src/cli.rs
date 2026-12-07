@@ -34,6 +34,7 @@ pub fn command() -> Command {
         .subcommand(profile())
         .subcommand(self_update())
         .subcommand(shell_init())
+        .subcommand(stats())
         .subcommand(status())
         .subcommand(sync())
         .subcommand(validate())
@@ -250,6 +251,27 @@ fn sync() -> Command {
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
         .arg(flag("cache", "Use the scanned-repos cache"))
         .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
+
+fn stats() -> Command {
+    Command::new("stats")
+        .about("Show repository counts and disk usage per forge and namespace, largest first")
+        .arg(option("forge", "Restrict to a single forge alias"))
+        .arg(
+            option(
+                "filter",
+                "Restrict to an exact owner or forge name (repeatable)",
+            )
+            .action(ArgAction::Append),
+        )
+        .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
         .arg(
             option(
                 "config",

@@ -2975,6 +2975,135 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.cli("sync", "--dry-run", "--forge", "hub").stdout,
                          "Would fetch team/shared\n")
 
+    def disk_usage(self, path):
+        return int(subprocess.check_output(["du", "-sk", path], text=True).split()[0]) * 1024
+
+    def deny(self, path):
+        mode = path.stat().st_mode
+        path.chmod(0)
+        self.addCleanup(path.chmod, mode)
+        if os.access(path, os.R_OK):
+            self.skipTest("this user can read every folder")
+
+    def test_stats_totals_repositories_per_forge_and_namespace_largest_first(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {
+                "hub": {"type": "github", "host": "github.com", "dir": "github"},
+                "lab": {"type": "gitlab", "host": "gitlab.com", "dir": "gitlab"},
+            },
+        }))
+        sizes = {"github/alpha/tiny": 1, "github/team/small": 2, "github/team/large": 3,
+                 "gitlab/group/sub/huge": 9}
+        for path, mib in sizes.items():
+            repo = self.repo(path)
+            (repo / ".gitignore").write_text("build/\n")
+            (repo / "build").mkdir()
+            (repo / "build/output").write_bytes(os.urandom(mib << 20))
+        used = {path: self.disk_usage(self.root / path) for path in sizes}
+
+        stats = json.loads(self.cli("stats", "--format=json").stdout)
+        self.assertEqual((stats["repositories"], stats["bytes"], stats["complete"]),
+                         (4, sum(used.values()), True))
+        self.assertEqual(stats["unreadable"], [])
+        self.assertEqual([(f["forge"], f["repositories"]) for f in stats["forges"]],
+                         [("lab", 1), ("hub", 3)])
+        team, alpha = stats["forges"][1]["namespaces"]
+        self.assertEqual((team["owner"], team["repositories"], team["bytes"]),
+                         ("team", 2, used["github/team/small"] + used["github/team/large"]))
+        self.assertEqual(alpha["owner"], "alpha")
+        self.assertEqual([row["repo"] for row in team["repos"]], ["large", "small"])
+        self.assertEqual(team["repos"][0], {
+            "forge": "hub", "owner": "team", "repo": "large",
+            "localPath": str(self.root / "github/team/large"),
+            "bytes": used["github/team/large"], "error": None,
+        })
+        self.assertIn("repositories: 4", self.cli("stats", "--format=yaml").stdout)
+
+        pretty = self.cli("stats").stdout
+        order = [pretty.index(name) for name in ["lab", "huge", "hub", "team", "large", "small",
+                                                 "alpha", "tiny", "Total"]]
+        self.assertEqual(order, sorted(order))
+        self.assertRegex(pretty, r"team  2 repositories  5\.\d MiB\n")
+        self.assertRegex(pretty, r"Total  4 repositories  15\.\d MiB\n")
+
+        for selection, count in [(["--forge", "hub"], 3), (["--filter", "TEAM"], 2),
+                                 (["--filter", "alpha", "--filter", "lab"], 2),
+                                 (["--query", "huge"], 1), (["--query", "absent"], 0)]:
+            chosen = json.loads(self.cli("stats", "--format=json", *selection).stdout)
+            self.assertEqual(chosen["repositories"], count, selection)
+        self.assertEqual((chosen["bytes"], chosen["complete"], chosen["forges"]), (0, True, []))
+        self.assertIn("No repos", self.cli("stats", "--query", "absent").stderr)
+
+    def test_stats_counts_what_lies_below_the_main_checkout_once(self):
+        def payload(path):
+            path.write_bytes(os.urandom(4 << 20))
+
+        repo = self.repo("comGithub/team/project")
+        payload(repo / "data")
+        os.link(repo / "data", repo / "same-data")
+        payload(self.root / "elsewhere")
+        (repo / "link").symlink_to(self.root / "elsewhere")
+        (repo / "folder-link").symlink_to(self.root, target_is_directory=True)
+        for checkout in [repo / ".worktrees/inside", self.root / "outside"]:
+            self.git(repo, "worktree", "add", "-q", "--detach", checkout)
+            payload(checkout / "data")
+        detached = self.root / "comGithub/team/detached"
+        self.git(self.root, "init", "-q", "--separate-git-dir", self.root / "store", detached)
+        payload(self.root / "store/data")
+
+        rows = json.loads(self.cli("stats", "--format=json").stdout)["forges"][0]["namespaces"][0]["repos"]
+        self.assertEqual([row["repo"] for row in rows], ["project", "detached"])
+        self.assertEqual(rows[0]["bytes"], self.disk_usage(repo))
+        self.assertEqual(rows[0]["bytes"] >> 20, 8)
+        self.assertLess(rows[1]["bytes"], 1 << 20)
+
+    def test_stats_marks_totals_incomplete_when_a_folder_cannot_be_read(self):
+        good = self.repo("comGithub/team/good")
+        partial = self.repo("comGithub/team/partial")
+        self.repo("comGithub/other/fine")
+        (partial / "private").mkdir()
+        self.deny(partial / "private")
+
+        out = self.cli("stats", "--format=json", code=1)
+        stats = json.loads(out.stdout)
+        self.assertEqual((stats["repositories"], stats["complete"]), (3, False))
+        owners = {n["owner"]: n for n in stats["forges"][0]["namespaces"]}
+        self.assertTrue(owners["other"]["complete"])
+        self.assertFalse(owners["team"]["complete"])
+        self.assertEqual(owners["team"]["bytes"], self.disk_usage(good))
+        unknown = owners["team"]["repos"][1]
+        self.assertEqual((unknown["repo"], unknown["bytes"]), ("partial", None))
+        self.assertIn(str(partial / "private"), unknown["error"])
+        pretty = self.cli("stats", code=1).stdout
+        self.assertIn("partial  unknown size", pretty)
+        self.assertRegex(pretty, r"Total  3 repositories  .* \(incomplete\)")
+        only = json.loads(self.cli("stats", "--query", "partial", "--format=json", code=1).stdout)
+        self.assertIsNone(only["bytes"])
+        self.cli("stats", "--filter", "other")
+
+    def test_stats_reports_folders_that_may_hide_repositories(self):
+        self.repo("comGithub/other/fine")
+        self.repo("comGithub/team/good")
+        hidden = self.repo("comGithub/team/hidden")
+        self.deny(hidden)
+        namespace = self.repo("comGithub/closed/project").parent
+        self.deny(namespace)
+
+        out = self.cli("stats", "--format=json", code=1)
+        stats = json.loads(out.stdout)
+        self.assertEqual((stats["repositories"], stats["complete"]), (2, False))
+        self.assertCountEqual([row["localPath"] for row in stats["unreadable"]],
+                              [str(hidden), str(namespace)])
+        self.assertFalse(stats["forges"][0]["complete"])
+        complete = {n["owner"]: n["complete"] for n in stats["forges"][0]["namespaces"]}
+        self.assertEqual(complete, {"other": True, "team": False})
+        self.assertIn(str(hidden), self.cli("stats", "--filter", "team", code=1).stderr)
+        closed = self.cli("stats", "--filter", "Closed", "--format=json", code=1)
+        self.assertIsNone(json.loads(closed.stdout)["bytes"])
+        self.assertIn(str(namespace), closed.stderr)
+        self.assertNotIn(str(hidden), closed.stderr)
+        self.assertEqual(self.cli("stats", "--filter", "other").stderr, "")
+
     def test_sync_reports_failed_fetch_and_fast_forwards_from_local_remote(self):
         seed = self.repo("upstream")
         local = self.root / "comGithub/team/checkout"

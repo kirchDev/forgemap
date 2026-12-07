@@ -18,6 +18,7 @@ mod self_update;
 #[cfg(test)]
 mod self_update_tests;
 mod shell;
+mod stats;
 mod update_check;
 mod update_files;
 mod version;
@@ -46,6 +47,7 @@ fn run() -> Result<()> {
         "clone" => git::clone_repos(&profile::load(a)?, a),
         "status" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "status"),
         "status" => git::statuses(&profile::load(a)?, a),
+        "stats" => stats::run(&profile::load(a)?, a),
         "sync" => git::sync(&profile::load(a)?, a),
         "validate" => inspect::validate(&Loaded::load(a)?, a),
         "info" => inspect::info(a),
