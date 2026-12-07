@@ -2,6 +2,7 @@ use crate::{
     config::{Loaded, strarg},
     git::{checkout_bytes, checkout_git, checkout_path, git},
     layout::{self, Repo},
+    platform,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -10,7 +11,6 @@ use std::{
     ffi::OsStr,
     fs,
     io::IsTerminal,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -55,7 +55,7 @@ pub fn ensure_no_nested_checkouts(root: &Path, allowed: &[PathBuf]) -> Result<()
             .with_context(|| format!("Cannot inspect {} for nested checkouts", dir.display()))?;
         for entry in entries {
             let entry = entry?;
-            if entry.file_name() == ".git" {
+            if platform::is_git_marker(&entry.file_name()) {
                 ensure!(
                     dir == root || allowed.contains(&dir),
                     "{} contains nested checkout {}",
@@ -72,7 +72,7 @@ pub fn ensure_no_nested_checkouts(root: &Path, allowed: &[PathBuf]) -> Result<()
 
 /// Return the relative paths of this repository's nested worktrees that can move with it.
 pub fn nested_to_repair(root: &Path) -> Result<Vec<PathBuf>> {
-    let root = root.canonicalize()?;
+    let root = platform::canonicalize(root)?;
     let common = git_common(&root)?;
     let allowed = records(&root)?
         .into_iter()
@@ -99,7 +99,7 @@ pub fn records(repo: &Path) -> Result<Vec<Checkout>> {
             let path = record[0]
                 .strip_prefix(b"worktree ")
                 .context("Invalid worktree list")?;
-            let path = PathBuf::from(OsStr::from_bytes(path));
+            let path = platform::git_path(path);
             let mut tree = Checkout {
                 path,
                 branch: None,
@@ -146,7 +146,7 @@ pub fn layout_parent(ctx: &Loaded, trees: &[Checkout]) -> Result<Option<Repo>> {
     Ok(trees.iter().find_map(|tree| {
         repos
             .iter()
-            .find(|r| r.path.canonicalize().is_ok_and(|p| p == tree.path))
+            .find(|r| platform::canonicalize(&r.path).is_ok_and(|p| p == tree.path))
             .cloned()
     }))
 }
@@ -164,7 +164,7 @@ fn select<'a>(
         .collect();
     let mut matched = choices;
     if let Some(q) = filter.filter(|q| !q.is_empty()) {
-        let path = Path::new(q).canonicalize().ok();
+        let path = platform::canonicalize(Path::new(q)).ok();
         if let Some(t) = matched.iter().find(|t| {
             t.branch.as_deref() == Some(q)
                 || t.path == Path::new(q)
@@ -196,7 +196,7 @@ fn select<'a>(
 
 pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
     if Path::new(query).is_absolute() {
-        let path = Path::new(query).canonicalize()?;
+        let path = platform::canonicalize(Path::new(query))?;
         let layout = layout::scan_quietly(ctx)?;
         for repo in &layout.repos {
             if let Ok(trees) = records(&repo.path)
@@ -307,9 +307,11 @@ fn exclude_dir(repo: &Path, directory: &Path) -> Result<()> {
         !relative.as_os_str().is_empty(),
         "Worktree directory must differ from the main checkout"
     );
-    let name = relative
-        .to_str()
-        .context("Unsupported worktree directory")?;
+    let name = platform::git_text(
+        relative
+            .to_str()
+            .context("Unsupported worktree directory")?,
+    );
     ensure!(!name.contains(['\n', '\r']), "Invalid worktree directory");
     let mut pattern = String::from("/");
     for c in name.chars() {
@@ -395,25 +397,25 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         .find(|p| p.exists())
         .context("Worktree directory has no existing parent")?;
     ensure!(
-        !ancestor.canonicalize()?.starts_with(&metadata),
+        !platform::canonicalize(ancestor)?.starts_with(&metadata),
         "Cannot create a worktree inside Git metadata"
     );
     std::fs::create_dir_all(&directory)?;
-    let directory = directory.canonicalize()?;
+    let directory = platform::canonicalize(&directory)?;
     ensure!(
         !directory.starts_with(&metadata),
         "Cannot create a worktree inside Git metadata"
     );
-    let dest = directory.join(branch);
+    let dest = platform::native(directory.join(branch));
     let parent = dest
         .ancestors()
         .find(|p| p.exists())
         .context("Missing checkout parent")?;
     ensure!(
-        parent.canonicalize()?.starts_with(&directory),
+        platform::canonicalize(parent)?.starts_with(&directory),
         "Branch path leaves the configured worktree directory"
     );
-    exclude_dir(&repo.path.canonicalize()?, &directory)?;
+    exclude_dir(&platform::canonicalize(&repo.path)?, &directory)?;
     let mut args = vec![OsStr::new("worktree"), OsStr::new("add")];
     if !existing {
         if !remote_refs.is_empty() {
@@ -476,7 +478,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     };
     let paths: HashMap<_, _> = repos
         .iter()
-        .filter_map(|r| r.path.canonicalize().ok().map(|p| (p, r)))
+        .filter_map(|r| platform::canonicalize(&r.path).ok().map(|p| (p, r)))
         .collect();
     let mut seen = HashSet::new();
     let mut rows = vec![];

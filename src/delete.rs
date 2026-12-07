@@ -2,7 +2,7 @@ use crate::{
     config::{Loaded, flag, strarg},
     git::{checkout_path, git, remote},
     layout::{self, Repo},
-    tags,
+    platform, tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -36,7 +36,7 @@ struct Evaluation {
 }
 
 fn inspect(p: &Path) -> Result<Vec<Tree>> {
-    let root = p.canonicalize()?;
+    let root = platform::canonicalize(p)?;
     let mut records = crate::worktrees::records(p)?;
     if records.first().is_none_or(|t| t.path != root) {
         // A linked checkout owns only its own working directory.
@@ -238,7 +238,7 @@ impl Evaluation {
     fn nested_gate(&self) -> Option<String> {
         let inspected: Vec<_> = self.trees.iter().map(|t| t.path.clone()).collect();
         let check = || -> Result<()> {
-            let root = self.repo.path.canonicalize()?;
+            let root = platform::canonicalize(&self.repo.path)?;
             let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
             for dir in std::iter::once(&root).chain(external) {
                 crate::worktrees::ensure_no_nested_checkouts(dir, &inspected)?;
@@ -296,14 +296,18 @@ impl Evaluation {
         if keep_frozen && tags::frozen(&self.repo.path)? {
             return Ok(false);
         }
-        for t in now.trees.iter().filter(|t| t.external) {
+        let external = || now.trees.iter().filter(|t| t.external);
+        for path in external().map(|t| &t.path).chain([&self.repo.path]) {
+            platform::ensure_unused(path)?;
+        }
+        for t in external() {
             remove_worktree(
                 &self.repo.path,
                 &t.path,
                 t.dirty && flag(a, "include-dirty"),
             )?;
         }
-        fs::remove_dir_all(&self.repo.path)?;
+        platform::remove_tree(&self.repo.path)?;
         layout::invalidate()?;
         Ok(true)
     }
@@ -398,6 +402,7 @@ pub fn remove_checkout(
         &format!("Type \"yes\" to remove {}", selected.path.display()),
     )? {
         let dirty = evaluate_target()?;
+        platform::ensure_unused(&selected.path)?;
         remove_worktree(&repo.path, &selected.path, dirty)?;
         layout::invalidate()?;
         removed = true;

@@ -1,3 +1,4 @@
+use crate::platform;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use indexmap::{IndexMap, IndexSet};
@@ -144,7 +145,7 @@ impl Default for Config {
 /// Resolve symbolic links in the part of a path that exists.
 pub fn physical(path: &Path) -> PathBuf {
     for dir in path.ancestors() {
-        if let (Ok(mut real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
+        if let (Ok(mut real), Ok(rest)) = (platform::canonicalize(dir), path.strip_prefix(dir)) {
             for part in rest.components() {
                 if part == Component::ParentDir {
                     real.pop();
@@ -174,7 +175,8 @@ impl std::fmt::Display for Overlap<'_> {
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let (a, b) = (platform::folded(a), platform::folded(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 impl Config {
@@ -276,12 +278,7 @@ pub struct Loaded {
 }
 /// The current directory must never stand in for the home directory.
 pub fn home() -> Result<PathBuf> {
-    let home = env::var_os("HOME");
-    #[cfg(windows)]
-    let home = home.or_else(|| env::var_os("USERPROFILE"));
-    home.map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("HOME is unset or not an absolute path")
+    platform::home().context(platform::NO_HOME)
 }
 /// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
 /// the global config, so it is ignored.
@@ -289,6 +286,7 @@ fn config_home() -> Result<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+        .map(platform::native)
         .map_or_else(|| Ok(home()?.join(".config")), Ok)
 }
 /// The user-level config directory. Fails without a home directory.
@@ -298,6 +296,7 @@ pub fn global_dir() -> Result<PathBuf> {
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
 pub fn check_placement(path: &Path) -> Result<()> {
+    platform::check_names(path)?;
     let Ok(base) = config_home() else {
         return Ok(());
     };
@@ -369,9 +368,9 @@ impl Loaded {
     fn find(explicit: Option<&Path>, start: &Path) -> Result<(Option<PathBuf>, &'static str)> {
         let cwd = env::current_dir()?;
         let (file, source) = if let Some(p) = explicit {
-            (Some(cwd.join(p)), "flag")
+            (Some(platform::native(cwd.join(p))), "flag")
         } else if let Some(p) = env::var_os("FORGEMAP_CONFIG") {
-            (Some(cwd.join(p)), "env")
+            (Some(platform::native(cwd.join(p))), "env")
         } else {
             let mut found = None;
             for d in start.ancestors() {
@@ -436,7 +435,7 @@ impl Loaded {
     }
     /// The directory that holds the namespaces of a forge.
     pub fn forge_dir(&self, forge: &Forge) -> Result<PathBuf> {
-        Ok(self.forge_root(forge)?.join(&forge.dir))
+        Ok(platform::native(self.forge_root(forge)?.join(&forge.dir)))
     }
     pub fn overlaps(&self) -> Result<Vec<String>> {
         let found = self.cfg.overlaps(&self.dir)?;
@@ -457,7 +456,7 @@ fn expand(base: &Path, root: &Path) -> Result<PathBuf> {
     } else {
         base.join(root)
     };
-    Ok(std::path::absolute(path)?)
+    Ok(platform::native(std::path::absolute(path)?))
 }
 pub fn print_json(value: Value) -> Result<()> {
     let mut out = std::io::stdout().lock();

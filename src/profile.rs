@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Loaded, Profile, flag, strarg},
-    git, layout,
+    git, layout, platform,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -8,7 +8,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{IsTerminal, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -152,12 +151,10 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                 "Invalid profile forge host"
             );
             let root = ctx.forge_root(forge)?;
-            let root = root.canonicalize().unwrap_or(root);
+            let root = platform::canonicalize(&root).unwrap_or(root);
             let path = root.join(&forge.dir).join(prefix);
-            let path = path
-                .to_str()
-                .context("Profile path is not UTF-8")?
-                .trim_end_matches('/');
+            let path = platform::git_text(path.to_str().context("Profile path is not UTF-8")?);
+            let path = path.trim_end_matches('/');
             let escape = |s: &str| {
                 s.replace('\\', "\\\\")
                     .replace('[', "\\[")
@@ -168,17 +165,20 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                 buf.push_str(&format!(
                     "[includeIf {}]\n\tpath = {}\n",
                     quote(&cond)?,
-                    quote(
+                    quote(&platform::git_text(
                         generation
                             .join(format!("profiles/{name}.inc"))
                             .to_str()
                             .context("Profile path is not UTF-8")?
-                    )?
+                    ))?
                 ));
                 Ok(())
             };
             for suffix in ["*/**/.git", "*/**/.git/worktrees/**"] {
-                append(&mut local, format!("gitdir:{}/{suffix}", escape(path)))?;
+                append(
+                    &mut local,
+                    format!("{}:{}/{suffix}", platform::GITDIR, escape(path)),
+                )?;
             }
             let host = escape(&forge.host);
             let endpoint = url::Url::parse(&format!("https://{}/", forge.host))?;
@@ -284,25 +284,19 @@ fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> 
     Ok(())
 }
 
-pub fn others_can_write(file: &fs::Metadata) -> bool {
-    file.permissions().mode() & 0o022 != 0
-}
-
 fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     // Git runs commands named in these files, so no other user may change them.
     let base = config::global_dir()?;
     let dir = base.join("git");
     let private = |path: &Path| -> Result<bool> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
-        Ok(!others_can_write(&path.metadata()?))
+        platform::create_dir(path, 0o700)?;
+        Ok(!platform::dir_exposed(path)?)
     };
     ensure!(
         private(&base)?,
-        "{} is writable by other users. Run `chmod go-w` on it, review its files and their permissions, delete its `git` directory if there is one and try again",
-        base.display()
+        "{} is writable by other users. First {} it. Then review its files and their permissions, delete its `git` directory if there is one and try again",
+        base.display(),
+        platform::PROTECT
     );
     ensure!(
         private(&dir)?,
@@ -310,7 +304,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         dir.display()
     );
     // The files inside follow the umask, so the directory has to keep others out.
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    platform::restrict_dir(&dir)?;
     supported_git()?;
     let lock = crate::update_files::open_plain(&dir.join("apply.lock"), true)
         .context("Could not open the profile generation lock")?;
@@ -330,7 +324,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let stage = tempfile::Builder::new()
         .prefix("generation-")
         .tempdir_in(&dir)?;
-    let entries = files(ctx, stage.path())?;
+    let entries = files(ctx, platform::profile_dir(stage.path(), &current))?;
     fs::create_dir(stage.path().join("profiles"))?;
     for (name, text) in &entries {
         fs::write(stage.path().join(name), text)?;
@@ -343,7 +337,8 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         )?;
     }
     let include = current.join("rules.inc");
-    let value = include.to_str().context("Profile path is not UTF-8")?;
+    let value = platform::git_text(include.to_str().context("Profile path is not UTF-8")?);
+    let value = value.as_str();
     let list = git::tool("git")
         .args([
             "config",
@@ -376,15 +371,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                     .default(false)
                     .interact()?)
     };
-    let swap = tempfile::tempdir_in(&dir)?;
-    let link = swap.path().join("current");
-    symlink(
-        stage
-            .path()
-            .file_name()
-            .context("Missing generation name")?,
-        &link,
-    )?;
+    let activation = platform::Activation::prepare(stage, &current)?;
     if add {
         git::git(
             Path::new("."),
@@ -400,7 +387,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if already_current {
         return report();
     }
-    if let Err(e) = fs::rename(&link, &current) {
+    if let Err(e) = activation.apply() {
         if add {
             git::git(
                 Path::new("."),
@@ -416,7 +403,6 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
         return Err(e.into());
     }
-    let _ = stage.keep();
     report()
 }
 
@@ -446,7 +432,7 @@ fn stale(ctx: &Loaded) -> Result<bool> {
     {
         return Ok(false);
     }
-    let Ok(generation) = current.canonicalize() else {
+    let Ok(generation) = platform::active_profile_dir(&current) else {
         return Ok(true);
     };
     let expected = files(ctx, &generation)?;
@@ -483,7 +469,7 @@ fn local_exception(repo: &Path, name: Option<&str>) -> Result<()> {
         .parent()
         .context("Missing profile directory")?
         .to_owned();
-    let prefix = dir.to_str().context("Profile path is not UTF-8")?;
+    let prefix = platform::git_text(dir.to_str().context("Profile path is not UTF-8")?);
     let mut pattern = String::from("^");
     for c in prefix.chars() {
         if r"\.^$|()[]{}*+?".contains(c) {
@@ -502,7 +488,7 @@ fn local_exception(repo: &Path, name: Option<&str>) -> Result<()> {
                 "--local",
                 "--replace-all",
                 "include.path",
-                p.to_str().unwrap(),
+                &platform::git_text(p.to_str().unwrap()),
                 &pattern,
             ],
         )?;
@@ -581,13 +567,13 @@ struct Description {
 }
 
 fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
-    let common = crate::worktrees::git_common(repo)?.canonicalize()?;
+    let common = platform::canonicalize(&crate::worktrees::git_common(repo)?)?;
     let mut warnings = Vec::new();
     let mut names = BTreeSet::new();
     let mut managed = false;
     for forge in ctx.cfg.forges.values() {
         let root = ctx.forge_root(forge)?;
-        let root = root.canonicalize().unwrap_or(root);
+        let root = platform::canonicalize(&root).unwrap_or(root);
         if let Some(owner) = common
             .strip_prefix(root.join(&forge.dir))
             .ok()
@@ -725,7 +711,7 @@ pub fn validate(ctx: &Loaded, repos: &[layout::Repo]) -> Vec<String> {
     // An external clone is not in the layout scan. Also diagnose the repository
     // validate was invoked in when a remote rule could apply to it.
     if let Ok(path) = git::git(Path::new("."), &["rev-parse", "--show-toplevel"]) {
-        let path = PathBuf::from(path);
+        let path = platform::git_path(path.as_bytes());
         if !dirs.contains(&path) {
             dirs.push(path);
         }

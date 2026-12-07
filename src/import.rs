@@ -2,6 +2,7 @@ use crate::{
     config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
+    platform,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -34,7 +35,7 @@ fn discover(server: &Path, p: &Path, out: &mut Vec<Repo>) -> Result<()> {
     if depth >= 2 && (marker || children.is_empty()) {
         out.push(Repo {
             forge: server.file_name().unwrap().to_string_lossy().into(),
-            owner: rel.parent().unwrap().to_string_lossy().into(),
+            owner: layout::slashed(rel.parent().unwrap()),
             name: p.file_name().unwrap().to_string_lossy().into(),
             path: p.into(),
         });
@@ -146,7 +147,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         matches!(format, "json" | "yaml" | "pretty"),
         "Invalid format"
     );
-    let root = std::path::absolute(a.get_one::<PathBuf>("path").unwrap())?;
+    let root = platform::native(std::path::absolute(a.get_one::<PathBuf>("path").unwrap())?);
     let configured = if config::discover(&root)?.is_some() {
         config::Loaded::load_from(a, &root)?
     } else {
@@ -257,7 +258,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
                 .map(|(owner, name)| format!("{owner}/{name}"));
             match &slug {
                 Some(slug) if *slug != r.slug() => {
-                    let fix = Fix::Move(&r.path, root.join(&r.forge).join(slug));
+                    let fix = Fix::Move(&r.path, platform::native(root.join(&r.forge).join(slug)));
                     let mut msg = finding(
                         "origin-mismatch",
                         format!("folder {} != origin {slug}", r.slug()),

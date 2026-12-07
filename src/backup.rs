@@ -3,6 +3,7 @@ use crate::{
     discovery, git,
     layout::{self, Repo},
     output::printable,
+    platform,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -165,7 +166,7 @@ fn record(ctx: &Loaded, repo: &Repo) -> Result<((String, String), Entry)> {
 fn write(path: &Path, text: &str) -> Result<()> {
     let exists = path.symlink_metadata().is_ok();
     let target = if exists {
-        path.canonicalize()?
+        platform::canonicalize(path)?
     } else {
         std::path::absolute(path)?
     };

@@ -26,6 +26,7 @@ pub fn target() -> Option<&'static str> {
         ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
 }
@@ -381,7 +382,7 @@ fn unpack(archive: &[u8]) -> Result<Vec<u8>, Failure> {
         .transpose()
         .map_err(bad)?
         .ok_or_else(|| Failure::Archive("empty archive".into()))?;
-    if entry.path().map_err(bad)?.as_ref() != std::path::Path::new("forgemap")
+    if entry.path().map_err(bad)?.as_ref() != std::path::Path::new(crate::install::PROGRAM)
         || !entry.header().entry_type().is_file()
         || entry.size() > ARCHIVE_LIMIT
     {

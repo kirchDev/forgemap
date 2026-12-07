@@ -1,4 +1,7 @@
-use crate::config::{flag, home, strarg};
+use crate::{
+    config::{flag, home, strarg},
+    platform,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use std::{env, fs, io::Write, path::Path};
@@ -34,6 +37,7 @@ fn completion(shell: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
 pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
     let default = env::var("SHELL").unwrap_or_default();
     let exe = Path::new(&default).file_name().and_then(|v| v.to_str());
+    let exe = exe.map(|name| name.strip_suffix(".exe").unwrap_or(name));
     let powershell = exe
         .filter(|exe| {
             ["pwsh", "pwsh.exe", "powershell", "powershell.exe"]
@@ -240,7 +244,9 @@ if ($caller) {{
         None => &["pwsh", "powershell"],
     };
     for exe in candidates {
-        let out = match std::process::Command::new(exe)
+        let search = env::var_os("PATH").unwrap_or_default();
+        let program = platform::program(exe.as_ref(), &env::current_dir()?, &search);
+        let out = match std::process::Command::new(program)
             .args([
                 "-NoLogo",
                 "-NoProfile",
