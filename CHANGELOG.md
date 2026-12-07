@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.0](https://github.com/kirchDev/forgemap/compare/v0.16.0...v0.17.0) (2026-12-07)
+
+
+### Features
+
+* **clone:** load repositories faster and accept several namespaces ([a2d4ecb](https://github.com/kirchDev/forgemap/commit/a2d4ecbee6c44b8b0db0cd3ea929e5927a68a6e6))
+* **clone:** load repositories faster and accept several namespaces ([572729e](https://github.com/kirchDev/forgemap/commit/572729ea3a5f35d5c7762faf256e561346a97a6f))
+
 ## [0.16.0](https://github.com/kirchDev/forgemap/compare/v0.15.0...v0.16.0) (2026-12-07)
 
 
