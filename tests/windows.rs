@@ -594,7 +594,7 @@ fn powershell_enters_a_checkout_with_any_name() {
         // The code page of an English or German console.
         let check = "\n[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850)\n\
             $found = (TabExpansion2 'fm cd team/Gr' 13).CompletionMatches[0].ListItemText\n\
-            fm cd $found\n\
+            fm cd $found.Substring(5)\n\
             [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n";
         fs::write(&script, wrapper + check).unwrap();
         let mut command = f.command(shell);
