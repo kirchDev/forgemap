@@ -4,7 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -273,7 +273,11 @@ fn executable(path: &Path) -> bool {
 fn switch(install: &Install, latest: &str) -> Result<()> {
     install.check_manager()?;
     let dir = standalone_dir().context("No absolute HOME for standalone installation")?;
-    fs::create_dir_all(&dir)?;
+    // A umask such as 002 would share the new directories, which private_dir refuses.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&dir)?;
     let dir = private_dir(&dir)?;
     let target = dir.join("forgemap");
     let mut on_path = false;

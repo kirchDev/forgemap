@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -194,6 +195,8 @@ struct Fixture {
     binary: PathBuf,
     env: Vec<(&'static str, PathBuf)>,
     path: Vec<PathBuf>,
+    /// The updater's umask, when it is not this process's own.
+    umask: Option<u32>,
 }
 
 impl Fixture {
@@ -205,6 +208,7 @@ impl Fixture {
             binary: root.join(binary),
             path: vec![root.join("tools")],
             env: vec![],
+            umask: None,
             _temp: temp,
             root,
         };
@@ -333,6 +337,15 @@ impl Fixture {
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&self.root)
             .stdin(Stdio::null());
+        if let Some(umask) = self.umask {
+            // SAFETY: umask is async-signal-safe and cannot fail.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::umask(umask as libc::mode_t);
+                    Ok(())
+                });
+            }
+        }
         command
     }
 
@@ -1108,4 +1121,43 @@ fn a_failed_switch_keeps_the_npm_install() {
         assert!(fixture.root.join("prefix/bin/forgemap").exists());
         fixture.assert_untouched(message);
     }
+}
+
+#[test]
+fn switching_creates_a_private_standalone_directory_under_any_umask() {
+    for umask in [0o002, 0o022, 0o077] {
+        let mut fixture = Fixture::npm_global();
+        fixture.umask = Some(umask);
+        fixture.manager("npm", "root -g", "prefix/lib/node_modules", REMOVE_NPM);
+        let release = Release::new();
+        let (server, _) = serve(release.publish());
+
+        let (code, screen) = choose_standalone(&fixture, &server, &release.key);
+
+        assert_eq!(code, Some(0), "{umask:03o}: {screen}");
+        for created in [".local", ".local/bin"] {
+            let mode = fs::metadata(fixture.root.join(created)).unwrap().mode();
+            let expected = 0o755 & !umask;
+            assert_eq!(mode & 0o777, expected, "{umask:03o}: {created}");
+        }
+    }
+}
+
+#[test]
+fn switching_refuses_a_shared_standalone_directory_and_keeps_its_mode() {
+    let fixture = Fixture::npm_global();
+    fixture.manager("npm", "root -g", "prefix/lib/node_modules", REMOVE_NPM);
+    fixture.dir(".local/bin");
+    let shared = fixture.root.join(".local/bin");
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+    let release = Release::new();
+    let (server, _) = serve(release.publish());
+
+    let (code, screen) = choose_standalone(&fixture, &server, &release.key);
+
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(screen.contains("is writable by other users"), "{screen}");
+    assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o777, 0o775);
+    assert_eq!(fixture.manager_calls(), ["npm root -g"]);
+    fixture.assert_untouched("shared directory");
 }
