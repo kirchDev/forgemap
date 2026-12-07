@@ -43,7 +43,9 @@ On macOS and Linux, install with Homebrew.
 brew install kirchdev/tap/forgemap
 ```
 
-You can also install a signed standalone binary with curl and minisign, or use Cargo or npm. The [distribution guide](docs/distribution.md#installation) documents supported platforms and release verification.
+On Windows x64, use npm or Cargo, as shown below. WSL is not needed. See [forgemap on Windows](docs/1.getting-started/2.use-forgemap-on-windows.md).
+
+On macOS and Linux you can also install a signed standalone binary with curl and minisign, or use Cargo or npm. The [distribution guide](docs/distribution.md#installation) documents supported platforms and release verification.
 
 With curl and minisign on PATH, set `commit` to the trusted full release commit SHA and `version` to the matching numeric version.
 
@@ -176,6 +178,7 @@ forgemap open --print gitlab:org/app      # print the URL, even before cloning
 ```
 
 - **WSL** → launches `explorer.exe` against `\\wsl$\<distro>\…`, Explorer opens the folder
+- **Windows** → `explorer.exe <path>`, and the default browser for `--web`
 - **macOS** → `open <path>` (Finder)
 - **Linux** → `xdg-open <path>`
 - **`--editor`** → runs `$VISUAL`, then `$EDITOR`, with the checkout path and waits for it
@@ -384,7 +387,7 @@ forges:
 
 Discovery accepts `.yaml`, `.yml`, and `.json`. Keep one config file per directory. For an existing TS or JS config, migrate it with the published S0 CLI before upgrading. Run `npx --yes --package=forgemap@0.14.0 -- forgemap config migrate` on your trusted config. S0 preserves a sibling backup. The Rust CLI accepts declarative data and the npm package supplies a launcher. The former `.` and `./config` JavaScript exports have been removed.
 
-The config is discovered by walking **up** from your current directory (so `forgemap cd` works from inside any clone, not just the root), then falling back to a global `$XDG_CONFIG_HOME/forgemap/forgemap.config.*` (i.e. `~/.config/forgemap/`) so commands work from anywhere. Override with `--config <path>` or the `FORGEMAP_CONFIG` env var.
+The config is discovered by walking **up** from your current directory (so `forgemap cd` works from inside any clone, not just the root), then falling back to a global `$XDG_CONFIG_HOME/forgemap/forgemap.config.*` (i.e. `~/.config/forgemap/`, on Windows `%USERPROFILE%\.config\forgemap\`) so commands work from anywhere. Override with `--config <path>` or the `FORGEMAP_CONFIG` env var.
 
 > [!TIP]
 > Already have a directory full of repos? Skip writing this by hand — `forgemap import <path>` derives `root` + `forges` from the existing layout.
