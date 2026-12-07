@@ -972,6 +972,19 @@ Get-Content -LiteralPath $PROFILE
             "Invalid shell function", self.cli("shell-init", "--name", "a b", code=1).stderr
         )
 
+    def test_global_config_ignores_an_empty_or_relative_xdg_directory(self):
+        planted = self.root / "forgemap/forgemap.config.json"
+        planted.parent.mkdir()
+        planted.write_text("{}")
+        config = self.home / ".config/forgemap/forgemap.config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text("{}")
+        for value, expected in (("", config), (".", config), (str(self.root), planted)):
+            with self.subTest(value=value):
+                self.env["XDG_CONFIG_HOME"] = value
+                info = json.loads(self.cli("info", "--json").stdout)
+                self.assertEqual(info["config"]["file"], str(expected))
+
     def test_config_edits_and_rejected_writes(self):
         self.cli("config", "init")
         config = self.root / "forgemap.config.yaml"

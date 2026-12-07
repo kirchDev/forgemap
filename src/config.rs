@@ -253,9 +253,12 @@ pub fn home() -> Result<PathBuf> {
     let home = home.or_else(|| env::var_os("USERPROFILE"));
     home.map(PathBuf::from).context("HOME is unset")
 }
+/// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
+/// the global config, so it is ignored.
 pub fn global_dir() -> Result<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .unwrap_or(home()?.join(".config"));
     Ok(base.join("forgemap"))
 }
