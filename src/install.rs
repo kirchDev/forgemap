@@ -12,6 +12,7 @@ use serde::Serialize;
 pub enum Kind {
     Curl,
     Cargo,
+    Homebrew,
     NpmGlobal,
     PnpmGlobal,
     YarnGlobal,
@@ -57,6 +58,15 @@ pub fn has_receipt(binary: &Path) -> bool {
         }
         _ => false,
     }
+}
+
+/// The full name, so that `brew` never picks a formula of another tap.
+const FORMULA: &str = "kirchdev/tap/forgemap";
+
+/// The rack `<prefix>/Cellar/forgemap` of a keg's `<version>/bin/forgemap`, whatever the prefix.
+fn homebrew_rack(binary: &Path) -> Option<&Path> {
+    let rack = binary.ancestors().nth(3)?;
+    (binary.ends_with("bin/forgemap") && rack.ends_with("Cellar/forgemap")).then_some(rack)
 }
 
 fn generation(s: &str) -> bool {
@@ -151,6 +161,8 @@ impl Install {
                 .map_or(Kind::Unknown, |root| managed_kind(shim, root))
         } else if binary.components().any(|c| c.as_os_str() == "node_modules") {
             Kind::Unknown
+        } else if homebrew_rack(&binary).is_some() {
+            Kind::Homebrew
         } else if binary.ends_with("forgemap")
             && cargo
                 .and_then(|p| p.join("bin").canonicalize().ok())
@@ -173,12 +185,19 @@ impl Install {
             kind,
             Kind::Cargo
                 | Kind::Curl
+                | Kind::Homebrew
                 | Kind::BunGlobal
                 | Kind::NpmGlobal
                 | Kind::PnpmGlobal
                 | Kind::YarnGlobal
                 | Kind::Volta
-        ) && writable(wrapper.as_deref().and_then(Path::parent).unwrap_or(dir));
+        ) && writable(
+            wrapper
+                .as_deref()
+                .and_then(Path::parent)
+                .or_else(|| homebrew_rack(&binary))
+                .unwrap_or(dir),
+        );
         Ok(Self {
             kind,
             binary,
@@ -196,15 +215,20 @@ impl Install {
             Kind::YarnGlobal => Some("yarn"),
             Kind::Volta => Some("volta"),
             Kind::Cargo => Some("cargo"),
+            Kind::Homebrew => Some("brew"),
             _ => None,
         }
     }
 
     pub fn source(&self) -> &'static str {
-        if self.manager().is_some() && self.kind != Kind::Cargo {
-            "npm"
-        } else {
-            "github"
+        match self.kind {
+            Kind::Homebrew => "homebrew",
+            Kind::NpmGlobal
+            | Kind::PnpmGlobal
+            | Kind::BunGlobal
+            | Kind::YarnGlobal
+            | Kind::Volta => "npm",
+            _ => "github",
         }
     }
 
@@ -215,6 +239,7 @@ impl Install {
             Kind::Ephemeral => "This one-off cache is discarded after the run",
             Kind::Unknown => "The install layout was not recognised",
             Kind::Cargo => "Cargo's bin directory",
+            Kind::Homebrew => "Homebrew's Cellar",
             Kind::Curl => "The standalone install directory",
             Kind::Volta => "Volta's package image",
             Kind::NpmGlobal => "npm's global node_modules",
@@ -251,6 +276,8 @@ impl Install {
             Kind::Volta => &["install"],
             Kind::YarnGlobal => &["global", "add"],
             Kind::Cargo => &["install", "--locked"],
+            // A formula has one version, the tap's.
+            Kind::Homebrew => return vec!["upgrade".into(), FORMULA.into()],
             _ => return vec![],
         };
         words
@@ -263,6 +290,10 @@ impl Install {
     pub fn command(&self, version: Option<&str>) -> Option<String> {
         if self.kind == Kind::Curl {
             return Some("forgemap self-update".into());
+        }
+        if self.kind == Kind::Homebrew {
+            // `brew upgrade` alone may use a copy of the tap that is a day old.
+            return Some(format!("brew update && brew upgrade {FORMULA}"));
         }
         let manager = self.manager()?;
         // With no advertised version offline, delegate resolution to the same updater.
@@ -283,15 +314,21 @@ impl Install {
     }
 
     // Before allowing a global mutation, ask the manager on PATH which prefix it owns.
-    pub fn check_manager(&self) -> Result<()> {
+    // Returns the launcher that outlives an update where the manager names one.
+    pub fn check_manager(&self) -> Result<Option<PathBuf>> {
         let (args, relative): (&[&str], &str) = match self.kind {
             Kind::NpmGlobal | Kind::PnpmGlobal => (&["root", "-g"], "forgemap"),
             Kind::YarnGlobal => (&["global", "dir"], "node_modules/forgemap"),
             Kind::Volta => (&["which", "forgemap"], ""),
             Kind::BunGlobal => (&["pm", "bin", "-g"], "forgemap"),
-            _ => return Ok(()),
+            Kind::Homebrew => (&["--prefix", FORMULA], "bin/forgemap"),
+            _ => return Ok(None),
         };
-        let result = Command::new(self.manager().unwrap()).args(args).output()?;
+        let manager = self.manager().unwrap();
+        let result = Command::new(manager)
+            .args(args)
+            .output()
+            .with_context(|| format!("Could not run {manager}"))?;
         let answer = PathBuf::from(std::str::from_utf8(&result.stdout)?.trim());
         ensure!(
             result.status.success() && answer.is_absolute(),
@@ -302,6 +339,8 @@ impl Install {
             self.owns_entry(&answer)
         } else if self.kind == Kind::BunGlobal {
             self.owns_entry(&target)
+        } else if self.kind == Kind::Homebrew {
+            target.canonicalize().ok().as_ref() == Some(&self.binary)
         } else {
             target.canonicalize().ok().as_ref() == self.wrapper.as_ref()
         };
@@ -309,7 +348,7 @@ impl Install {
             owned,
             "The package manager on PATH owns a different install"
         );
-        Ok(())
+        Ok((self.kind == Kind::Homebrew).then_some(target))
     }
 
     pub fn owns_entry(&self, entry: &Path) -> bool {

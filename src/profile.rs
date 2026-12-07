@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{IsTerminal, Write},
-    os::unix::fs::symlink,
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -279,9 +279,29 @@ fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> 
 }
 
 fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    // Git runs commands named in these files, so no other user may change them.
+    let base = user_dir()?;
+    let dir = base.join("git");
+    let private = |path: &Path| -> Result<bool> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        Ok(path.metadata()?.permissions().mode() & 0o022 == 0)
+    };
+    ensure!(
+        private(&base)?,
+        "{} is writable by other users. Run `chmod go-w` on it, review its files and their permissions, delete its `git` directory if there is one and try again",
+        base.display()
+    );
+    ensure!(
+        private(&dir)?,
+        "{} is writable by other users. Delete it and run `forgemap profile apply` again",
+        dir.display()
+    );
+    // The files inside follow the umask, so the directory has to keep others out.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     supported_git()?;
-    let dir = user_dir()?.join("git");
-    fs::create_dir_all(&dir)?;
     let lock = crate::update_files::open_plain(&dir.join("apply.lock"), true)
         .context("Could not open the profile generation lock")?;
     lock.lock()?;

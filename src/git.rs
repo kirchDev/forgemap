@@ -31,6 +31,40 @@ pub fn parallel<T: Sync, U: Send>(
     })
 }
 
+/// Hand out one item at a time, so a slow repository occupies a single worker.
+/// Results keep the order of the items.
+fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let queue = std::sync::Mutex::new(items.iter().enumerate());
+    let results = std::sync::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let Some((i, item)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = f(item);
+                    results.lock().unwrap().push((i, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// The worker limit shared by `sync` and batch clones.
+fn worker_limit(a: &ArgMatches) -> Result<usize> {
+    if flag(a, "sequential") {
+        return Ok(1);
+    }
+    Ok(strarg(a, "concurrency")
+        .unwrap_or("4")
+        .parse::<usize>()?
+        .max(1))
+}
+
 pub fn current_checkout() -> Result<PathBuf> {
     let mut path = std::env::current_dir()?;
     let ascent = git(&path, &["rev-parse", "--show-cdup"])?;
@@ -117,8 +151,11 @@ fn git_stdout(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Re
     Ok(out.stdout)
 }
 
-pub fn adapter(f: &Forge) -> Result<Command> {
-    let mut c = match f.kind.as_str() {
+const BATCH_SSH: &str = "ssh -oBatchMode=yes -oConnectTimeout=5";
+
+/// The forge's CLI with the user's own Git and SSH environment, prompts included.
+fn forge_command(f: &Forge) -> Result<Command> {
+    Ok(match f.kind.as_str() {
         "github" => {
             let mut cmd = Command::new("gh");
             cmd.env("GH_HOST", &f.host);
@@ -131,9 +168,13 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         }
         "git" => Command::new("git"),
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
-    };
+    })
+}
+
+pub fn adapter(f: &Forge) -> Result<Command> {
+    let mut c = forge_command(f)?;
     c.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=5");
+        .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
 /// Network commands must finish even when an SSH helper is hung. Temporary
@@ -302,8 +343,151 @@ pub enum CloneMode {
     Discovery,
 }
 
-pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Result<Repo> {
+/// How a clone shares the terminal with the rest of its batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CloneIo<'a> {
+    /// The only clone running: progress and questions go to the terminal.
+    Terminal,
+    /// One of several: output is held until the clone ends, questions fail it.
+    /// Carries the SSH program for users who configured none.
+    Captured(Option<&'a Path>),
+}
+
+/// Git resolves GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH. Only Git can
+/// look up core.sshCommand, since an includeIf may match the new repository alone.
+/// So the non-interactive default takes the last place, which holds a program
+/// without options. The name tells Git that it accepts OpenSSH options.
+fn batch_ssh() -> Option<(tempfile::TempDir, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+    // Created private: with a permissive umask, others could replace the program.
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .ok()?;
+    let program = dir.path().join("ssh");
+    let script = format!("#!/bin/sh\n[ $# -gt 0 ] || exit 0\nexec {BATCH_SSH} \"$@\"\n");
+    fs::write(&program, script).ok()?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).ok()?;
+    // Temporary directories may forbid execution. Plain ssh still works then.
+    success(Command::new(&program).output()).then_some((dir, program))
+}
+
+/// Make every question fail. Parallel clones cannot share one terminal.
+fn refuse_prompts(cmd: &mut Command, ssh: Option<&Path>) {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GH_PROMPT_DISABLED", "1")
+        // glab renamed the variable; older versions only read the short one.
+        .env("GLAB_NO_PROMPT", "1")
+        .env("NO_PROMPT", "1")
+        // SSH opens /dev/tty itself. A failing askpass also stops a custom
+        // SSH command, which may not accept OpenSSH options.
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "force");
+    if let Some(program) = ssh {
+        cmd.env("GIT_SSH", program);
+    }
+}
+
+/// Messages of Git and OpenSSH when a prompt was needed but not allowed.
+fn needed_prompt(output: &str) -> bool {
+    let output = output.to_lowercase();
+    [
+        "terminal prompts disabled",
+        "unable to read askpass response",
+        "host key verification failed",
+        // With the list of methods: a file system error has none.
+        "permission denied (",
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+}
+
+/// Run a clone without letting its output mix with the other workers'.
+fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
+    use std::io::{Read, Seek, Write};
+    refuse_prompts(cmd, ssh);
+    eprintln!("Cloning {label}");
+    // A file instead of a pipe: an SSH connection kept open in the background
+    // would hold the pipe and block the worker after the clone is done.
+    let mut file = tempfile::tempfile()?;
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file.try_clone()?)
+        .status()?;
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let output = String::from_utf8_lossy(&bytes);
+    let block: String = output
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("Cloning into '"))
+        .map(|line| format!("{label}: {line}\n"))
+        .collect();
+    std::io::stderr().lock().write_all(block.as_bytes())?;
+    ensure!(
+        status.success() || !needed_prompt(&output),
+        "Clone failed. It may need a password, passphrase or host key confirmation: \
+         run it again with --sequential to answer prompts"
+    );
+    ensure!(status.success(), "Clone failed");
+    Ok(())
+}
+
+/// Create the missing parents of a destination. Returns the folders this call
+/// made, deepest first, and leaves out any that another process made meanwhile.
+fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
+    let parent = path.parent().unwrap();
+    let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
+    let mut created = Vec::new();
+    for dir in missing.into_iter().rev() {
+        if fs::create_dir(dir).is_ok() {
+            created.insert(0, dir.to_owned());
+        }
+    }
+    fs::create_dir_all(parent)?;
+    Ok(created)
+}
+
+/// Run a clone with progress and prompts on the terminal, and nothing on stdout.
+fn terminal_clone(cmd: &mut Command, repo: &Repo, branch: Option<&str>) -> Result<()> {
+    let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
+    let Some(branch) = branch else {
+        ensure!(status.success(), "Clone failed");
+        return Ok(());
+    };
+    ensure!(
+        status.success(),
+        "Cannot clone branch {branch} of {}. Check that the branch exists \
+         and that you can access the repository",
+        repo.qualified()
+    );
+    require_branch(repo, branch)
+}
+
+/// `git clone --branch` also accepts a tag and detaches HEAD. Remove that fresh clone.
+fn require_branch(repo: &Repo, branch: &str) -> Result<()> {
+    if checkout_git(&repo.path, &["rev-parse", "--symbolic-full-name", "HEAD"])? == "HEAD" {
+        fs::remove_dir_all(&repo.path)
+            .with_context(|| format!("Cannot remove {}", repo.path.display()))?;
+        bail!("{branch} is not a branch of {}", repo.qualified());
+    }
+    Ok(())
+}
+
+pub fn clone_one(
+    ctx: &Loaded,
+    s: &str,
+    a: &ArgMatches,
+    mode: CloneMode,
+    io: CloneIo,
+) -> Result<Repo> {
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
+    let branch = strarg(a, "branch");
     let verify_path = mode == CloneMode::Single || crate::output::structured(a);
     let parsed = layout::parse(s)?;
     let r = parsed.resolve(ctx)?;
@@ -332,6 +516,9 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
             verify_clone_path(ctx, &r)?;
         }
         eprintln!("Already cloned at {}", r.path.display());
+        if let Some(branch) = branch {
+            eprintln!("The branch was not switched to {branch}");
+        }
         return Ok(r);
     }
     let protocol = protocol
@@ -340,7 +527,7 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
     let slug = r.slug();
     let prefix = ssh_alias.map(|_| alias_prefix(s)).transpose()?;
     let alias_url = prefix.as_ref().map(|p| format!("{p}{slug}.git"));
-    let mut c = adapter(f)?;
+    let mut c = forge_command(f)?;
     let target = if let Some(prefix) = &prefix {
         alias_clone_target(&mut c, f, prefix, &slug)?
     } else {
@@ -354,19 +541,31 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
             _ => bail!("Invalid clone protocol"),
         }
     };
-    fs::create_dir_all(r.path.parent().unwrap())?;
+    let created = create_parents(&r.path)?;
     if f.kind != "git" {
         c.arg("repo");
     }
-    ensure!(
-        c.arg("clone")
-            .arg(&target)
-            .arg(&r.path)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()?
-            .success(),
-        "Clone failed"
-    );
+    c.arg("clone").arg(&target).arg(&r.path);
+    if let Some(branch) = branch {
+        // gh and glab hand everything after -- to git clone. One argument keeps
+        // a name with a leading dash from being read as an option.
+        if f.kind != "git" {
+            c.arg("--");
+        }
+        c.arg(format!("--branch={branch}"));
+    }
+    let cloned = match io {
+        CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
+        CloneIo::Captured(ssh) => captured_clone(&mut c, &r.qualified(), ssh),
+    };
+    // Other clones of a batch may need the same folders, but a branch is for one clone.
+    if cloned.is_err() && branch.is_some() {
+        for dir in created {
+            // Fails on a folder with content, which stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    cloned?;
     if let Some(url) = alias_url
         && url != target
     {
@@ -380,7 +579,44 @@ pub fn clone_one(ctx: &Loaded, s: &str, a: &ArgMatches, mode: CloneMode) -> Resu
     Ok(r)
 }
 
+/// Group the clones that may run at the same time. Equal and nested destinations
+/// share a group and keep their input order, because the outcome of one decides
+/// the other. Casing is ignored, as some forges and filesystems do.
+fn clone_groups(targets: &[Option<Repo>]) -> Vec<Vec<usize>> {
+    let mut groups = Vec::new();
+    let mut paths = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        match target {
+            Some(repo) => {
+                paths.push((PathBuf::from(repo.path.to_string_lossy().to_lowercase()), i))
+            }
+            None => groups.push(vec![i]),
+        }
+    }
+    // Paths order by component, so everything below a destination follows it directly.
+    paths.sort();
+    let mut top: Option<PathBuf> = None;
+    for (path, i) in paths {
+        if top.as_ref().is_some_and(|top| path.starts_with(top)) {
+            groups.last_mut().unwrap().push(i);
+        } else {
+            groups.push(vec![i]);
+            top = Some(path);
+        }
+    }
+    for group in &mut groups {
+        group.sort_unstable();
+    }
+    groups.sort_unstable();
+    groups
+}
+
 pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    ensure!(
+        strarg(a, "branch").is_none() || a.get_many::<String>("slug").is_some_and(|s| s.len() == 1),
+        "--branch works with exactly one repository. Pass a single slug"
+    );
+    let workers = worker_limit(a)?;
     let mut failed = 0;
     let mut results = Vec::new();
     let (slugs, mode, incomplete) = match a.get_many::<String>("slug") {
@@ -390,7 +626,7 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             } else {
                 CloneMode::Batch
             };
-            (slugs.cloned().collect(), mode, false)
+            (slugs.cloned().collect::<Vec<_>>(), mode, false)
         }
         None => {
             let (slugs, incomplete) = crate::discovery::select(ctx, a)?;
@@ -408,9 +644,45 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             (slugs, CloneMode::Discovery, incomplete)
         }
     };
-    for (index, s) in slugs.iter().enumerate() {
-        let res = clone_one(ctx, s, a, mode);
-        match res {
+    let ssh;
+    let io = if slugs.len() == 1 || flag(a, "sequential") {
+        CloneIo::Terminal
+    } else {
+        ssh = batch_ssh();
+        CloneIo::Captured(ssh.as_ref().map(|(_, program)| program.as_path()))
+    };
+    let targets: Vec<_> = slugs
+        .iter()
+        .map(|s| layout::parse(s).and_then(|slug| slug.resolve(ctx)).ok())
+        .collect();
+    let groups = if flag(a, "sequential") {
+        (0..slugs.len()).map(|i| vec![i]).collect()
+    } else {
+        clone_groups(&targets)
+    };
+    let mut clones: Vec<_> = pool(&groups, workers, |group| {
+        group
+            .iter()
+            .map(|&i| {
+                let result = clone_one(ctx, &slugs[i], a, mode, io);
+                if let Err(e) = &result {
+                    // Name the resolved repository: the input may carry credentials.
+                    match &targets[i] {
+                        _ if mode == CloneMode::Single => eprintln!("{e}"),
+                        Some(repo) => eprintln!("{}: {e}", repo.qualified()),
+                        None => eprintln!("Repository argument {}: {e}", i + 1),
+                    }
+                }
+                (i, result)
+            })
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    clones.sort_by_key(|(i, _)| *i);
+    for (index, result) in clones {
+        match result {
             Ok(repo) if crate::output::structured(a) => {
                 results.push(json!({"slug":repo.qualified(),"path":repo.path.to_str()}))
             }
@@ -418,11 +690,6 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             Ok(_) => (),
             Err(e) => {
                 results.push(json!({"index":index,"error":e.to_string()}));
-                if mode == CloneMode::Discovery {
-                    eprintln!("{s}: {e}");
-                } else {
-                    eprintln!("{e}");
-                }
                 failed += 1
             }
         }
@@ -558,7 +825,7 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<&'sta
     let result = network(
         checkout_command(&repo.path)?
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=5")
+            .env("GIT_SSH_COMMAND", BATCH_SSH)
             .args(args),
     );
     ensure!(
@@ -572,46 +839,25 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let repos = rows(ctx, a)?;
     let pull = flag(a, "pull");
     let dry_run = flag(a, "dry-run");
-    let workers = if flag(a, "sequential") {
-        1
-    } else {
-        strarg(a, "concurrency")
-            .unwrap_or("4")
-            .parse::<usize>()?
-            .max(1)
-    };
-    let workers = workers.min(repos.len());
+    let workers = worker_limit(a)?;
     let mut slug_counts = HashMap::new();
     for repo in &repos {
         *slug_counts
             .entry((&repo.owner, &repo.name))
             .or_insert(0usize) += 1;
     }
-    let queue = std::sync::Mutex::new(repos.iter().enumerate());
-    let results = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let Some((i, r)) = queue.lock().unwrap().next() else {
-                        break;
-                    };
-                    let slug = if slug_counts[&(&r.owner, &r.name)] > 1 {
-                        r.qualified()
-                    } else {
-                        r.slug()
-                    };
-                    let result = sync_repo(r, &slug, pull, dry_run);
-                    results.lock().unwrap().push((i, slug, result));
-                }
-            });
-        }
+    let results = pool(&repos, workers, |r| {
+        let slug = if slug_counts[&(&r.owner, &r.name)] > 1 {
+            r.qualified()
+        } else {
+            r.slug()
+        };
+        let result = sync_repo(r, &slug, pull, dry_run);
+        (slug, result)
     });
-    let mut results = results.into_inner().unwrap();
-    results.sort_by_key(|r| r.0);
     let mut report = vec![];
     let mut failed = false;
-    for (_, slug, result) in results {
+    for (slug, result) in results {
         match result {
             Ok(action) => {
                 if crate::output::structured(a) {

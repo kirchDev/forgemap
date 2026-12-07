@@ -34,16 +34,16 @@
     "lint": "cargo clippy --locked --all-targets -- -D warnings",
     "typecheck": "cargo check --locked --all-targets",
     "test": "cargo test --locked",
-    "test:coverage": "mkdir -p coverage && cargo llvm-cov --locked --lcov --output-path coverage/lcov.info --fail-under-lines 78",
+    "test:coverage": "mkdir -p coverage && cargo llvm-cov --locked --lcov --output-path coverage/lcov.info --fail-under-lines 88",
     "bench": "cargo bench --locked --bench scan",
     "prepare": "husky"
   },
   "devDependencies": {
-    "@commitlint/cli": "^21.2.4",
-    "@commitlint/config-conventional": "^21.2.4",
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
     "husky": "^9.1.7",
-    "lint-staged": "^17.6.1",
-    "oxfmt": "0.79.0"
+    "lint-staged": "^17.6.3",
+    "oxfmt": "0.81.0"
   },
   "engines": {
     "node": ">=24"

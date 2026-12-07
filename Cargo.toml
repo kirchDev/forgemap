@@ -34,7 +34,7 @@ serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 url = "2"
 yaml-edit = "0.3.6"
 
@@ -53,7 +53,12 @@ pubkey = "RWRMjvTj3cu1Frih5D4u4rY328gfVMxtlmRGNa+4onyKK2RpDAekUNp3"
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
+minisign = "0.10"
 
 [[bench]]
 name = "scan"
 harness = false
+
+# The updater hashes the whole executable, and its tests update a debug build.
+[profile.dev.package.sha2]
+opt-level = 3

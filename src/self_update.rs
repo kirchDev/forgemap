@@ -4,7 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,6 +90,11 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
         println!("forgemap v{VERSION} is up to date (latest: v{latest}).");
         return Ok(0);
     }
+    if install.kind == Kind::Homebrew && outdated != Some(true) {
+        bail!(
+            "The tap holds forgemap v{latest}, which is older than v{VERSION}, and `brew upgrade` cannot downgrade. Nothing was changed. To go back, run `brew uninstall forgemap`, `brew update` and `brew install kirchdev/tap/forgemap`."
+        );
+    }
     println!("forgemap v{VERSION} → v{latest}");
     if let Some(cmd) = command {
         println!("  command   {cmd}");
@@ -162,26 +167,43 @@ fn path_entries() -> impl Iterator<Item = PathBuf> {
 }
 
 fn update_managed(install: &Install, latest: &str) -> Result<i32> {
-    install.check_manager()?;
+    let stable = install.check_manager()?;
     // A generation-based manager may replace the whole image. Re-run the
     // stable launcher which belonged to this install before the command.
-    let launcher = path_entries()
-        .find(|p| install.owns_entry(p))
+    let launcher = stable
+        .or_else(|| path_entries().find(|p| install.owns_entry(p)))
         .or_else(|| install.shim.clone())
         .unwrap_or_else(|| install.binary.clone());
-    let status = Command::new(install.manager().context("missing manager")?)
-        .args(install.args(latest))
-        .status()?;
+    let manager = install.manager().context("missing manager")?;
+    let homebrew = install.kind == Kind::Homebrew;
+    if homebrew {
+        let status = Command::new(manager).arg("update").status()?;
+        if !status.success() {
+            return Ok(status.code().unwrap_or(1));
+        }
+    }
+    let mut update = Command::new(manager);
+    update.args(install.args(latest));
+    if homebrew {
+        update.env("HOMEBREW_NO_ASK", "1"); // the user has already confirmed
+    }
+    let status = update.status()?;
     if !status.success() {
         return Ok(status.code().unwrap_or(1));
     }
     let found = reported_version(&launcher).unwrap_or_else(|e| format!("unavailable ({e})"));
+    let hint = if homebrew {
+        "The formula may be pinned (`brew unpin forgemap`)."
+    } else {
+        "A release-age gate such as minimumReleaseAge may have kept an older version."
+    };
+    // `brew` installs what the tap holds by now, which may be newer than the lookup.
     ensure!(
-        found == latest,
-        "Expected forgemap {latest}, but {} reports {found}. A release-age gate such as minimumReleaseAge may have kept an older version.",
+        found == latest || (homebrew && is_outdated(latest, &found)),
+        "Expected forgemap {latest}, but {} reports {found}. {hint}",
         launcher.display()
     );
-    println!("Updated forgemap to v{latest}.");
+    println!("Updated forgemap to v{found}.");
     Ok(0)
 }
 
@@ -256,7 +278,11 @@ fn executable(path: &Path) -> bool {
 fn switch(install: &Install, latest: &str) -> Result<()> {
     install.check_manager()?;
     let dir = standalone_dir().context("No absolute HOME for standalone installation")?;
-    fs::create_dir_all(&dir)?;
+    // A umask such as 002 would share the new directories, which private_dir refuses.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&dir)?;
     let dir = private_dir(&dir)?;
     let target = dir.join("forgemap");
     let mut on_path = false;

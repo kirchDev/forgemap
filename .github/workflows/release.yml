@@ -19,6 +19,10 @@ concurrency:
 #   2. binaries   the four archives, built from the tag
 #   3. assets     sign, checksum, attest, attach to the draft, publish it
 #   4. crate, npm publish to crates.io and npm
+#      homebrew   commit the new version to kirchDev/homebrew-tap
+#
+# The jobs of step 4 do not wait for each other, so one that fails stops none
+# of the others.
 #
 # A run that stops leaves only a draft. Re-running failed jobs of the same run
 # skips what a registry already holds.
@@ -28,6 +32,10 @@ env:
   # minisign secret key matching minisign.pub, without a password
   # (`minisign -G -W`). The zero id stops every release before signing.
   MINISIGN_SECRET_KEY_BWS_ID: 5bccd3e9-7f53-4e59-b300-b517002add3d
+  # The kirchDev Release App and the Bitwarden item holding its key, as in
+  # _release-please.yml. Neither is a secret.
+  RELEASE_APP_CLIENT_ID: Iv23li3hNqtsZ8fDlwqH
+  RELEASE_APP_PEM_BWS_ID: 3a3459f0-c986-4ff3-a36b-b4550012d41e
 
 jobs:
   release-please:
@@ -234,7 +242,7 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
       # No `registry-url`: Trusted Publishing needs no token placeholder.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -302,3 +310,102 @@ jobs:
           }
           for dir in dist/npm/forgemap-*/; do publish "${dir%/}"; done
           publish dist/npm/forgemap
+
+  # Homebrew checks the SHA-256 in the formula and nothing else, so the
+  # signatures are checked here, on the public files `brew` will download.
+  # Safe to re-run at any time: it needs no artifact of this run, and it never
+  # takes the formula back to an older version.
+  homebrew:
+    name: Update the Homebrew formula
+    needs: [release-please, assets]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.release-please.outputs.tag-name }}
+      TAP: kirchDev/homebrew-tap
+      FORMULA: Formula/forgemap.rb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Verify the public archives and write the formula
+        id: formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          skip() { echo "::notice::$1"; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || skip "$TAG is a prerelease. The tap carries stable versions only."
+
+          key="$PWD/minisign.pub"
+          mkdir -p dist/homebrew && cd dist/homebrew
+          gh release download "$TAG" --clobber --pattern 'forgemap-*.tar.gz*' --pattern 'SHA256SUMS*'
+          verify() {
+            minisign -V -q -p "$key" -m "$1" -x "$1.sig"
+            test "$(sed -n 's/^trusted comment: //p' "$1.sig")" = "forgemap tag=${TAG} file=$1 sha256=$(sha256sum "$1" | cut -d ' ' -f 1)" ||
+              fail "$1 is signed for another release."
+          }
+          verify SHA256SUMS
+
+          gh api "repos/$TAP/contents/$FORMULA?ref=main" > current.json
+          jq -r .content current.json | base64 -d > current.rb
+          current=$(grep -oE '/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/' current.rb | cut -d / -f 4 | sort -Vu | tail -n 1) ||
+            fail "$TAP/$FORMULA names no forgemap release."
+          test "$(printf '%s\n' "$current" "$TAG" | sort -V | tail -n 1)" = "$TAG" || skip "The tap already carries $current, which is newer than $TAG."
+
+          cp current.rb next.rb
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+            f="forgemap-${target}.tar.gz"
+            verify "$f"
+            sum=$(awk -v f="$f" '$2 == f { print $1 }' SHA256SUMS)
+            test "$sum" = "$(sha256sum "$f" | cut -d ' ' -f 1)" || fail "$f does not match SHA256SUMS."
+            sed -i -E "\\|/$f\"|{s|/download/v[^/]+/|/download/$TAG/|;n;s|sha256 \"[0-9a-f]+\"|sha256 \"$sum\"|}" next.rb
+            # Exactly one url for this archive, with its checksum on the next line.
+            if [ "$(grep -cF "/$f\"" next.rb)" -ne 1 ] ||
+              ! grep -A1 -F "/releases/download/$TAG/$f\"" next.rb | grep -qF "sha256 \"$sum\""; then
+              fail "$TAP/$FORMULA does not have the expected lines for $f."
+            fi
+          done
+          diff -u current.rb next.rb && skip "The tap already carries $TAG."
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      # From here on only: the key is a step output for the token step, and the
+      # token can write to the tap's contents and nowhere else.
+      - name: Read the Release App key
+        id: key
+        if: steps.formula.outputs.changed == 'true'
+        uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
+        with:
+          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
+          cloud_region: eu
+          set_env: false
+          secrets: |
+            ${{ env.RELEASE_APP_PEM_BWS_ID }} > RELEASE_APP_PEM
+      - name: Mint a token for the tap
+        id: token
+        if: steps.formula.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ env.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ steps.key.outputs.RELEASE_APP_PEM }}
+          owner: kirchDev
+          repositories: homebrew-tap
+          permission-contents: write
+      # Through the API, so GitHub signs the commit as the release bot. `sha`
+      # names the file that was read: a formula changed since then is refused.
+      - name: Commit the formula to the tap
+        if: steps.formula.outputs.changed == 'true'
+        working-directory: dist/homebrew
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -euo pipefail
+          jq -n --arg message "feat(forgemap): update to ${TAG#v}" \
+            --arg content "$(base64 -w0 next.rb)" --arg sha "$(jq -r .sha current.json)" \
+            '{message: $message, content: $content, sha: $sha, branch: "main"}' |
+            gh api -X PUT "repos/$TAP/contents/$FORMULA" --input - --jq .commit.html_url

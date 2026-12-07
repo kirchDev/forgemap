@@ -251,7 +251,14 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     eprintln!("Created {}", repo.qualified());
     if clone {
-        let cloned = git::clone_one(ctx, input, a, git::CloneMode::Single).with_context(|| {
+        let cloned = git::clone_one(
+            ctx,
+            input,
+            a,
+            git::CloneMode::Single,
+            git::CloneIo::Terminal,
+        )
+        .with_context(|| {
             format!(
                 "Repository created. To finish cloning, run forgemap clone {}",
                 repo.qualified()

@@ -12,6 +12,7 @@ const RELEASE_KEY_FILE: &str = include_str!("../minisign.pub");
 
 const API: &str = "https://api.github.com/repos/kirchDev/forgemap";
 const DOWNLOADS: &str = "https://github.com/kirchDev/forgemap/releases/download";
+const TAP: &str = "https://raw.githubusercontent.com/kirchDev/homebrew-tap/main";
 /// How long asking for the latest version may take, redirects included.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long downloading an archive, its SHA256SUMS and its signature may
@@ -50,6 +51,9 @@ pub(crate) const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
 /// The most the unpacked tar stream may weigh, headers, long names and
 /// every other entry included: the binary plus room for the rest.
 const UNPACKED_LIMIT: u64 = ARCHIVE_LIMIT + METADATA_LIMIT;
+
+#[cfg(test)]
+pub(crate) const TEST_KEY_VAR: &str = "FORGEMAP_TEST_RELEASE_KEY";
 
 const API_VAR: &str = "FORGEMAP_API_URL";
 const DOWNLOAD_VAR: &str = "FORGEMAP_DOWNLOAD_URL";
@@ -250,6 +254,23 @@ pub fn latest_version(source: &str) -> Result<String, Failure> {
             .map(str::to_owned)
             .ok_or_else(|| Failure::Network("the registry named no release version".into()));
     }
+    if source == "homebrew" {
+        let url = format!("{}/Formula/forgemap.rb", base("FORGEMAP_TAP_URL", TAP));
+        let body = get(
+            &agent(),
+            &url,
+            "text/plain",
+            METADATA_LIMIT,
+            Instant::now() + LOOKUP_TIMEOUT,
+        )?;
+        // Homebrew reads the formula's version from its download URLs too.
+        return String::from_utf8_lossy(&body)
+            .split_once(&format!("{DOWNLOADS}/v"))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .and_then(|(version, _)| crate::version::release_version(version))
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::Network(format!("{url} named no release version")));
+    }
     let url = format!("{}/releases/latest", base(API_VAR, API));
     let body = get(
         &agent(),
@@ -279,6 +300,12 @@ pub fn key_blocker() -> Option<String> {
 }
 
 fn release_key() -> Result<minisign_verify::PublicKey, Failure> {
+    // Unit-test builds only: the throwaway key their loopback releases are signed with.
+    #[cfg(test)]
+    if let Ok(line) = std::env::var(TEST_KEY_VAR) {
+        return minisign_verify::PublicKey::from_base64(&line)
+            .map_err(|e| Failure::NoKey(e.to_string()));
+    }
     let line = RELEASE_KEY_FILE.lines().nth(1).unwrap_or("");
     if line.contains("PLACEHOLDER") {
         return Err(Failure::NoKey(
@@ -435,6 +462,10 @@ impl std::error::Error for Failure {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_shipped_release_key_is_usable() {
+        assert_eq!(key_blocker(), None);
+    }
     #[test]
     fn default_npm_registry_is_an_allowed_lookup() {
         assert!(
