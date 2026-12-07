@@ -22,7 +22,7 @@ Register-ArgumentCompleter -Native -CommandName 'FORGEMAP_WRAPPER' -ScriptBlock 
     $encoding = $null
     try {
         # Windows would read the UTF-8 names in the code page of the console.
-        if ($env:OS -eq 'Windows_NT') {
+        if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
             try {
                 $console = [Console]::OutputEncoding
                 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)

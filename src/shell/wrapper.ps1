@@ -9,7 +9,7 @@ function FORGEMAP_WRAPPER {
     }
     # Windows would read the UTF-8 paths in the code page of the console.
     $encoding = $null
-    if ($env:OS -eq 'Windows_NT') {
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
         try {
             $previous = [Console]::OutputEncoding
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
