@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, flag, strarg},
+    config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, bitbucket_host, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
     platform,
@@ -167,7 +167,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
             let h = if h.eq_ignore_ascii_case(AZURE_SSH_HOST) {
                 AZURE_HOST
             } else {
-                h
+                bitbucket_host(h)
             };
             *hosts.entry(h.to_owned()).or_default() += 1;
         }

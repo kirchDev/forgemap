@@ -259,6 +259,7 @@ impl Evaluation {
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
             && !(f.is_azure() && slug.matches_host(f))
+            && !slug.on_bitbucket_ssh(f)
         {
             return Some("remote unreachable".into());
         }

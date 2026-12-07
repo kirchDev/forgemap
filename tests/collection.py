@@ -1399,6 +1399,151 @@ exec /usr/bin/git "$@\"""")
         self.assertIn("dev.azure.com", self.cli("forge", "edit", "az", "--host", "azure.example", code=1).stderr)
         self.cli("validate")
 
+    def bitbucket_config(self, forges=None, **extra):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"root": "repos", "defaultForge": "bb", "forges": {
+            "bb": {"type": "git", "host": "bitbucket.org", "dir": "bb", **extra}, **(forges or {}),
+        }}))
+        return self.root / "repos/bb"
+
+    def bitbucket_server(self):
+        """Answer every SSH connection and log its host."""
+        served = self.repo("served")
+        self.tool("ssh", f"""for arg; do case "$arg" in *@*) echo "$arg" >> '{self.root}/cloned' ;; esac; done
+exec git-upload-pack '{served}'""")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+
+    def test_bitbucket_clones_from_the_ssh_host(self):
+        self.tool("git", f"""if [ "$1" = clone ]; then
+  /usr/bin/git init -q "$3" && exec /usr/bin/git -C "$3" remote add origin "$2"
+fi
+exec /usr/bin/git "$@\"""")
+        new = "git@ssh.bitbucket.org:team/app.git"
+        web = "https://bitbucket.org/team/app.git"
+        for aliases in ([], ["ssh.bitbucket.org", "bb-work"]):
+            base = self.bitbucket_config(aliases=aliases, host="Bitbucket.org" if aliases else "bitbucket.org")
+            cases = [
+                (("bb:team/app",), new),
+                (("https://bitbucket.org/team/app",), new),
+                (("git@bitbucket.org:team/app.git",), new),
+                (("ssh://git@bitbucket.org/team/app.git",), new),
+                ((new,), new),
+                (("--https", "git@bitbucket.org:team/app.git"), web),
+            ]
+            cases += [(("me@bb-work:team/app.git",), "me@bb-work:team/app.git")] if aliases else [(("--https", new), web)]
+            for args, url in cases:
+                with self.subTest(args=args, aliases=aliases):
+                    self.assertEqual(self.cli("path", args[-1]).stdout, f"{base / 'team/app'}\n")
+                    self.assertEqual(self.cli("clone", *args).stdout, f"{base / 'team/app'}\n")
+                    origin = self.git(base / "team/app", "remote", "get-url", "origin")
+                    self.assertEqual(origin.lower(), url)
+                    remove_tree(base)
+        self.cli("path", "https://ssh.bitbucket.org/team/app", code=1)
+
+        # Bitbucket Data Center has one host.
+        base = self.bitbucket_config(host="bitbucket.example:7990")
+        self.cli("clone", "bb:team/app")
+        self.assertEqual(self.git(base / "team/app", "remote", "get-url", "origin"),
+                         "git@bitbucket.example:team/app.git")
+        self.cli("path", "git@ssh.bitbucket.example:team/app.git", code=1)
+        self.cli("path", new, code=1)
+
+    def test_bitbucket_forge_that_names_the_ssh_host_comes_first(self):
+        named = {"type": "git", "host": "bitbucket.org", "dir": "named", "aliases": ["ssh.bitbucket.org"]}
+        for forge in (named, {**named, "host": "ssh.bitbucket.org", "aliases": []}):
+            with self.subTest(forge=forge):
+                base = self.bitbucket_config({"named": forge})
+                origin = "git@ssh.bitbucket.org:team/app.git"
+                self.assertEqual(self.cli("path", origin).stdout, f"{self.root / 'repos/named/team/app'}\n")
+                # A checkout stays in its own forge.
+                checkout = self.repo(base / "team/app", origin)
+                self.assertIn("already", self.cli("move", "--no-remote-check", cwd=checkout).stdout)
+                remove_tree(base)
+
+    def test_bitbucket_checkouts_match_with_both_hosts(self):
+        base = self.bitbucket_config()
+        self.bitbucket_server()
+        for host in ("bitbucket.org", "ssh.bitbucket.org"):
+            for command in (("delete", "bb:team/app"), ("cleanup",)):
+                with self.subTest(host=host, command=command):
+                    origin = f"git@{host}:team/app.git"
+                    checkout = self.repo(base / "wrong/app", origin)
+                    checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+                    self.assertIn("folder disagrees with origin",
+                                  [c["message"] for c in checks if c["name"] == "origin layout"][0])
+                    self.cli("move", "--no-remote-check", cwd=checkout)
+                    checkout = base / "team/app"
+                    self.assertEqual(self.git(checkout, "config", "remote.origin.url"), origin)
+                    checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+                    self.assertNotIn("origin layout", [c["name"] for c in checks])
+                    self.cli(*command, "--yes")
+                    self.assertFalse(checkout.exists())
+                    # The check asks the host in origin.
+                    self.assertEqual(set(self.cloned()), {f"git@{host}"})
+                    (self.root / "cloned").unlink()
+
+    def test_bitbucket_import_counts_both_hosts_as_one(self):
+        self.repo("collection/bb/team/old", "git@bitbucket.org:team/old.git")
+        for name in ("new", "newer"):
+            self.repo(f"collection/bb/team/{name}", f"git@ssh.bitbucket.org:team/{name}.git")
+        report = json.loads(self.cli("import", "collection", "--format=json", "--no-remote-check").stdout)
+        self.assertEqual(report["derived"]["forges"], {"bb": {"type": "git", "host": "bitbucket.org", "dir": "bb"}})
+        for repo in report["repos"]:
+            self.assertEqual([f["kind"] for f in repo["findings"]], ["remote-check-skipped"])
+
+    def test_bitbucket_backup_and_restore_use_one_host(self):
+        base = self.bitbucket_config()
+        self.bitbucket_server()
+        self.repo(base / "team/old", "git@bitbucket.org:team/old.git")
+        self.repo(base / "team/new", "git@ssh.bitbucket.org:team/new.git")
+        self.cli("backup", "repos.json")
+        entries = json.loads((self.root / "repos.json").read_text())["repositories"]
+        self.assertEqual([(e["host"], e["name"]) for e in entries], [("bitbucket.org", "new"), ("bitbucket.org", "old")])
+        remove_tree(base)
+        self.backup_file(("bitbucket.org", "team", "old"), ("ssh.bitbucket.org", "team", "new"))
+        self.cli("restore", "repos.json", "--yes")
+        for name in ("old", "new"):
+            self.assertEqual(self.git(base / "team" / name, "remote", "get-url", "origin"),
+                             f"git@ssh.bitbucket.org:team/{name}.git")
+
+    def test_bitbucket_profiles_apply_to_both_hosts(self):
+        config = self.root / "forgemap.config.json"
+        self.bitbucket_config(profile="team")
+        data = json.loads(config.read_text())
+        data["profiles"] = {"team": {"user.name": "Team"}}
+        config.write_text(json.dumps(data))
+        self.cli("profile", "apply", "--yes")
+        for i, origin in enumerate(("git@bitbucket.org:team/app.git", "git@ssh.bitbucket.org:team/app.git",
+                                    "ssh://git@ssh.bitbucket.org/team/app.git")):
+            with self.subTest(origin=origin):
+                outside = self.repo(f"outside/{i}", origin)
+                self.assertEqual(self.git(outside, "config", "user.name"), "Team")
+                report = json.loads(self.cli("profile", "show", "--format=json", cwd=outside).stdout)
+                self.assertEqual(report["identity"]["profiles"], ["team"])
+
+    def test_bitbucket_hooks_treat_both_hosts_as_one(self):
+        self.bitbucket_server()
+        ssh = "ssh.bitbucket.org"
+        for hook, host, alias, address, expected in (
+            ("bitbucket.org", "bitbucket.org", None, "bb:team/app", True),
+            ("bitbucket.org", "bitbucket.org", None, "git@bitbucket.org:team/app.git", True),
+            ("bitbucket.org", "bitbucket.org", ssh, f"git@{ssh}:team/app.git", True),
+            (ssh, "bitbucket.org", None, "bb:team/app", True),
+            ("bitbucket.org", "bitbucket.org", None, "bb:other/app", False),
+            # Another alias or host still needs the user-level config.
+            ("bitbucket.org", "bitbucket.org", "project-ssh", "git@project-ssh:team/app.git", False),
+            ("bitbucket.org", "evil.example", ssh, f"git@{ssh}:team/app.git", False),
+            ("bitbucket.org", "evil.example", None, "bb:team/app", False),
+            ("bitbucket.org", "ssh.bitbucket.org.evil.example", None, "bb:team/app", False),
+            ("bitbucket.example", "ssh.bitbucket.example", None, "bb:team/app", False),
+        ):
+            with self.subTest(hook=hook, host=host, alias=alias, address=address):
+                self.hooks({"host": hook, "namespace": "team", "run": ["note", "ran"]})
+                base = self.bitbucket_config(host=host, aliases=[alias] if alias else [])
+                self.cli("clone", address)
+                self.assertEqual(self.noted(), ["app ran"] if expected else [])
+                remove_tree(base)
+
     def test_open_preserves_literal_dash_in_plain_git_namespace(self):
         config = self.root / "forgemap.config.json"
         config.write_text(json.dumps({"forges": {"plain": {
