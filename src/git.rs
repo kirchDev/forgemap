@@ -10,7 +10,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Output, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 /// Read independent repository state concurrently while retaining scan order in reports.
@@ -198,21 +198,37 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
-/// Collect the output of a command without stdin. Files instead of pipes: a full
-/// pipe blocks the child, and a background process can hold one open after it exits.
-pub fn collect(
-    command: &mut Command,
-    wait: impl FnOnce(&mut Child) -> std::io::Result<ExitStatus>,
-) -> std::io::Result<Output> {
-    use std::io::{Read, Seek};
+/// Network commands must finish even when an SSH helper is hung. Temporary
+/// output files also avoid a full pipe blocking the child before it exits.
+pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
+    use std::{
+        io::{Read, Seek},
+        os::unix::process::CommandExt,
+        time::{Duration, Instant},
+    };
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()?;
-    let status = wait(&mut child)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            // The unreaped child owns this group, including any ssh/credential helper.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     stdout.rewind()?;
     stderr.rewind()?;
     let mut out = Vec::new();
@@ -223,31 +239,6 @@ pub fn collect(
         status,
         stdout: out,
         stderr: err,
-    })
-}
-
-/// Network commands must finish even when an SSH helper is hung.
-pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
-    use std::{
-        os::unix::process::CommandExt,
-        time::{Duration, Instant},
-    };
-    collect(command.process_group(0), |child| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(status);
-            }
-            if Instant::now() >= deadline {
-                // The unreaped child owns this group, including any ssh/credential helper.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                child.wait()?;
-                return Err(std::io::ErrorKind::TimedOut.into());
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
     })
 }
 pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {

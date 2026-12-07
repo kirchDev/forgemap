@@ -10,9 +10,9 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    io::{self, Write},
-    os::unix::process::ExitStatusExt,
-    process::{Command, Output},
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    process::{Command, Output, Stdio},
     sync::Mutex,
 };
 
@@ -87,24 +87,88 @@ fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, &str)]) -> Result<Op
     ] {
         program.env_remove(key);
     }
-    git::collect(&mut program, |child| child.wait())
+    collect(&mut program)
         .with_context(|| format!("Cannot run {}", command[0].display()))
         .map(Some)
 }
 
-/// Keep the streams apart. Stderr names the repository on every line, because
-/// the heading is missing when only stdout is redirected.
-fn print(run: &Run) -> io::Result<()> {
-    let slug = run.repo.qualified();
+/// Read what is in a pipe now, without waiting for more. Returns the number of bytes.
+fn read_available(pipe: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) -> io::Result<usize> {
+    let mut ready: libc::c_int = 0;
+    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut ready) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    pipe.take(ready as u64).read_to_end(into)
+}
+
+/// Collect everything a program writes until it exits. A background process can
+/// hold the pipes open and keep writing, so the end of the streams is not awaited.
+/// Files would not do: a program that opens /dev/stdout truncates them.
+fn collect(command: &mut Command) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut polled = [out.as_raw_fd(), err.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // Checked before reading: what the program wrote is in the pipes by then.
+        let status = if polled.iter().all(|p| p.fd < 0) {
+            Some(child.wait()?)
+        } else {
+            child.try_wait()?
+        };
+        let read = [
+            read_available(&mut out, &mut stdout)?,
+            read_available(&mut err, &mut stderr)?,
+        ];
+        if let Some(status) = status {
+            return Ok(Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        for (p, read) in polled.iter_mut().zip(read) {
+            // poll skips negative descriptors. A closed pipe would always be ready.
+            if read == 0 && p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                p.fd = -1;
+            }
+            p.revents = 0;
+        }
+        // The timeout notices an exit while a background process holds the pipes.
+        if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 10) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn print_stdout(run: &Run) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "==> {slug} <==")?;
+    writeln!(stdout, "==> {} <==", run.repo.qualified())?;
     if let Ok(out) = &run.outcome {
         stdout.write_all(&out.stdout)?;
         if !out.stdout.is_empty() && !out.stdout.ends_with(b"\n") {
             writeln!(stdout)?;
         }
     }
-    stdout.flush()?;
+    stdout.flush()
+}
+
+/// Name the repository on every line, because the heading is missing when only
+/// stdout is redirected.
+fn print_stderr(run: &Run) -> io::Result<()> {
+    let slug = run.repo.qualified();
     let mut lines = Vec::new();
     if let Ok(out) = &run.outcome {
         for line in out.stderr.split_inclusive(|byte| *byte == b'\n') {
@@ -131,14 +195,21 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .collect();
     let workers = git::worker_limit(a)?;
     let repos = git::rows(ctx, a)?;
-    // A closed pipe must not decide which repositories the program reaches.
+    // A closed stdout must not decide which repositories the program reaches, nor
+    // hide the failures.
     let mut printed = Ok(());
+    let mut reported = Ok(());
     let runs = run(&repos, workers, &command, &[], |run| {
-        if !structured(a) && printed.is_ok() {
-            printed = print(run);
+        if structured(a) {
+            return;
+        }
+        if printed.is_ok() {
+            printed = print_stdout(run).map_err(Into::into);
+        }
+        if reported.is_ok() {
+            reported = print_stderr(run);
         }
     });
-    printed?;
     if structured(a) {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let rows: Vec<_> = runs
@@ -155,7 +226,7 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 })
             })
             .collect();
-        report(a, json!(rows))?;
+        printed = report(a, json!(rows));
     } else if runs.is_empty() {
         eprintln!("No repos selected.");
     }
@@ -165,5 +236,6 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         "Failed in {failed} of {} repositories",
         runs.len()
     );
-    Ok(())
+    reported?;
+    printed
 }

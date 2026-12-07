@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -4492,6 +4493,64 @@ basename "$PWD"
 """)
         out = self.cli("exec", "--concurrency", "2", "--", "meet")
         self.assertEqual(out.stdout.splitlines()[1::2], ["a", "b", "c"])
+
+    def exec_rows(self, script):
+        out = self.cli("exec", "--format", "json", "--", "sh", "-c", script)
+        return [(row["stdout"], row["stderr"]) for row in json.loads(out.stdout)]
+
+    def test_exec_keeps_output_when_the_program_reopens_its_streams(self):
+        self.repo("comGithub/team/a")
+        self.assertEqual(
+            self.exec_rows("echo one >&2; echo two | tee /dev/stderr; echo three >&2"),
+            [("two\n", "one\ntwo\nthree\n")],
+        )
+        self.assertEqual(self.exec_rows("echo one; echo two > /dev/stdout; echo three"),
+                         [("one\ntwo\nthree\n", "")])
+
+    def test_exec_keeps_output_while_a_background_process_writes(self):
+        for i in range(10):
+            self.repo(f"comGithub/team/r{i}")
+        rows = self.exec_rows(
+            "echo first; (i=0; while [ $i -lt 20000 ]; do echo late; i=$((i+1)); done) & echo last"
+        )
+        self.assertEqual(len(rows), 10)
+        for stdout, _ in rows:
+            self.assertTrue(stdout.startswith("first\n"), stdout[:40])
+            self.assertIn("last\n", stdout)
+
+    def test_exec_does_not_wait_for_a_background_process(self):
+        self.repo("comGithub/team/a")
+        (stdout, _), = self.exec_rows("sleep 25 & echo $!")
+        # Fails if the process has already ended.
+        os.kill(int(stdout), signal.SIGTERM)
+
+    def test_exec_reads_large_output_on_both_streams(self):
+        self.repo("comGithub/team/a")
+        self.repo("comGithub/team/b")
+        rows = self.exec_rows("""head -c 5000000 /dev/zero | tr '\\0' o &
+head -c 5000000 /dev/zero | tr '\\0' e >&2
+wait""")
+        self.assertEqual([(len(o), set(o), len(e), set(e)) for o, e in rows],
+                         [(5000000, {"o"}, 5000000, {"e"})] * 2)
+
+    def test_exec_reports_failures_after_stdout_is_closed(self):
+        self.repo("comGithub/team/a")
+        self.repo("comGithub/team/b")
+        for flags in [(), ("--format", "json")]:
+            reader, writer = os.pipe()
+            os.close(reader)
+            out = subprocess.run(
+                [os.environ["FORGEMAP_FIXTURE_BINARY"], "exec", *flags, "--",
+                 "sh", "-c", "echo out; echo note >&2; exit 3"],
+                env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                stdout=writer, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+            os.close(writer)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("Failed in 2 of 2", out.stderr)
+            if not flags:
+                for slug in ["github:team/a", "github:team/b"]:
+                    self.assertIn(f"{slug}: note\n{slug}: Exited with code 3\n", out.stderr)
 
     def test_exec_accepts_an_empty_selection_and_requires_a_program(self):
         self.repo("comGithub/team/a")
