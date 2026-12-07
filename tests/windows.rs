@@ -591,7 +591,10 @@ fn powershell_enters_a_checkout_with_any_name() {
     for shell in ["pwsh", "powershell"] {
         let wrapper = f.cli(&["shell-init", "powershell", "--name", "fm"]);
         let script = f.dir.path().join("check.ps1");
-        let check = "\nfm cd tool\nfm cd Gr\n\
+        // The code page of an English or German console.
+        let check = "\n[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850)\n\
+            $found = (TabExpansion2 'fm cd team/Gr' 13).CompletionMatches[0].ListItemText\n\
+            fm cd $found\n\
             [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n";
         fs::write(&script, wrapper + check).unwrap();
         let mut command = f.command(shell);

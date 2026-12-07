@@ -19,7 +19,16 @@ Register-ArgumentCompleter -Native -CommandName 'FORGEMAP_WRAPPER' -ScriptBlock 
         }
     }
     $previous = $env:FORGEMAP_COMPLETE
+    $encoding = $null
     try {
+        # Windows would read the UTF-8 names in the code page of the console.
+        if ($env:OS -eq 'Windows_NT') {
+            try {
+                $console = [Console]::OutputEncoding
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                $encoding = $console
+            } catch { }
+        }
         $env:FORGEMAP_COMPLETE = 'powershell'
         $binary = Get-Command forgemap -CommandType Application | Select-Object -First 1
         & $binary.Source '--' @words 2>$null | ForEach-Object {
@@ -35,6 +44,7 @@ Register-ArgumentCompleter -Native -CommandName 'FORGEMAP_WRAPPER' -ScriptBlock 
             }
         }
     } finally {
+        if ($encoding) { [Console]::OutputEncoding = $encoding }
         $env:FORGEMAP_COMPLETE = $previous
     }
 }
