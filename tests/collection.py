@@ -1610,6 +1610,43 @@ forges:
                     self.cli("forge", *repair)
                     self.assertEqual(self.cli("list").stdout.splitlines(), [str(repo)])
 
+    def test_forge_remove_works_in_every_overlapping_config(self):
+        hub = {"type": "github", "host": "github.com", "dir": "comGithub"}
+        lab = {"type": "gitlab", "host": "lab.example", "dir": "lab"}
+        layouts = [{"lab": lab, "github": hub, "comGithub": hub},
+                   {"first": hub, "second": hub, "third": hub}]
+        for forges in layouts:
+            for root in ({}, {"root": "."}):
+                for ext in ("json", "yaml"):
+                    config = self.root / f"forgemap.config.{ext}"
+                    for key in forges:
+                        with self.subTest(forges=list(forges), root=root, key=key, ext=ext):
+                            entries = {k: {**f, **root} for k, f in forges.items()}
+                            text = json.dumps({"defaultForge": "x", "forges": entries})
+                            if ext == "yaml":
+                                text = "defaultForge: x\nforges:\n" + "".join(
+                                    f"  {k}:\n" + "".join(f"    {n}: {v}\n" for n, v in f.items())
+                                    for k, f in entries.items())
+                            config.write_text(text)
+                            self.cli("forge", "edit", list(forges)[1], "--host", "new.example")
+                            self.cli("forge", "remove", key)
+                            left = re.findall(r'^ +"?(\w+)"?: *\{?$', config.read_text(), re.M)
+                            self.assertEqual([k for k in left if k != "forges"],
+                                             [k for k in forges if k != key])
+                    config.unlink()
+
+    def test_forge_commands_never_create_the_config_of_the_environment(self):
+        absent = self.root / "absent.yaml"
+        self.env["FORGEMAP_CONFIG"] = str(absent)
+        add = ("add", "hub", "--type", "github", "--dir", "hub")
+        for args in (add, ("edit", "hub", "--dir", "x"), ("remove", "hub")):
+            self.assertIn(f"{absent}: No such file", self.cli("forge", *args, code=1).stderr)
+            self.assertFalse(absent.exists())
+        # Only an explicit --config names a file to create.
+        named = self.root / "named.yaml"
+        self.cli("forge", *add, "--config", named)
+        self.assertTrue(named.exists())
+
     def test_import_skips_a_directory_around_an_existing_forge(self):
         config = self.root / "forgemap.config.json"
         config.write_text(json.dumps({"defaultForge": "deep", "forges": {

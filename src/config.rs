@@ -158,6 +158,21 @@ fn physical(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
+/// Two forge keys with their directories.
+struct Overlap<'a>([(&'a str, PathBuf); 2]);
+
+impl std::fmt::Display for Overlap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let [(a, first), (b, second)] = &self.0;
+        write!(
+            f,
+            "Directories of forges {a} and {b} overlap: {} and {}",
+            first.display(),
+            second.display()
+        )
+    }
+}
+
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
@@ -184,18 +199,14 @@ impl Config {
             .collect()
     }
 
-    /// One message for each pair of forges with identical or nested directories.
-    fn overlaps(&self, base: &Path) -> Result<Vec<String>> {
+    /// The pairs of forges with identical or nested directories.
+    fn overlaps(&self, base: &Path) -> Result<Vec<Overlap<'_>>> {
         let dirs = self.forge_dirs(base)?;
         let mut found = Vec::new();
         for (i, (key, dir)) in dirs.iter().enumerate() {
             for (other, taken) in &dirs[..i] {
                 if overlap(dir, taken) {
-                    found.push(format!(
-                        "Directories of forges {other} and {key} overlap: {} and {}",
-                        taken.display(),
-                        dir.display()
-                    ));
+                    found.push(Overlap([(*other, taken.clone()), (*key, dir.clone())]));
                 }
             }
         }
@@ -206,10 +217,12 @@ impl Config {
     fn validate_edit(&self, before: &Config, base: &Path) -> Result<()> {
         self.validate_forges()?;
         let known = before.overlaps(base)?;
-        match self.overlaps(base)?.iter().find(|o| !known.contains(o)) {
-            Some(new) => bail!("{new}"),
-            None => Ok(()),
+        for new in self.overlaps(base)? {
+            let [a, b] = &new.0;
+            let old = known.iter().any(|o| o.0.contains(a) && o.0.contains(b));
+            ensure!(old, "{new}");
         }
+        Ok(())
     }
 
     fn validate_forges(&self) -> Result<()> {
@@ -393,7 +406,8 @@ impl Loaded {
         Ok(self.forge_root(forge)?.join(&forge.dir))
     }
     pub fn overlaps(&self) -> Result<Vec<String>> {
-        self.cfg.overlaps(&self.dir)
+        let found = self.cfg.overlaps(&self.dir)?;
+        Ok(found.iter().map(ToString::to_string).collect())
     }
     /// The distinct roots in use, in forge order.
     pub fn roots(&self) -> Result<IndexSet<PathBuf>> {
@@ -499,18 +513,17 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         .get_one::<PathBuf>("config")
         .map(std::path::absolute)
         .transpose()?;
-    let path = if action == "add" && explicit.as_ref().is_some_and(|p| !p.exists()) {
-        explicit
+    let missing = explicit.as_ref().filter(|p| action == "add" && !p.exists());
+    let (p, creating) = if let Some(p) = missing {
+        (p.clone(), true)
     } else {
         // Not loaded, because an edit can repair a config that does not load.
-        Loaded::find(explicit.as_deref(), &env::current_dir()?)?.0
+        match Loaded::find(explicit.as_deref(), &env::current_dir()?)?.0 {
+            Some(p) => (p, false),
+            None if action == "add" => (env::current_dir()?.join("forgemap.config.yaml"), true),
+            None => bail!("No config file found. Run forgemap config init."),
+        }
     };
-    let p = match path {
-        Some(p) => p,
-        None if action == "add" => env::current_dir()?.join("forgemap.config.yaml"),
-        None => bail!("No config file found. Run forgemap config init."),
-    };
-    let creating = !p.exists();
     let (text, before) = if creating {
         ensure!(
             matches!(p.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")),
@@ -518,7 +531,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         );
         (String::new(), json!({"root":".","forges":{}}))
     } else {
-        let text = fs::read_to_string(&p)?;
+        let text = fs::read_to_string(&p).with_context(|| p.display().to_string())?;
         let before = read(&p, &text)?;
         (text, before)
     };
@@ -541,7 +554,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         .context("Expected forges mapping")?;
     match action {
         "remove" => {
-            ensure!(forges.remove(&key).is_some(), "Unknown forge {key}");
+            ensure!(forges.shift_remove(&key).is_some(), "Unknown forge {key}");
             if let Some(other) = strarg(a, "default") {
                 ensure!(forges.contains_key(other), "Unknown forge {other}");
                 after["defaultForge"] = json!(other);
@@ -621,7 +634,12 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         _ => unreachable!(),
     }
     let base = p.parent().context("missing parent")?;
-    Config::deserialize(&after)?.validate_edit(&Config::deserialize(&before)?, base)?;
+    let edited = Config::deserialize(&after)?;
+    if action == "remove" {
+        edited.validate_forges()?;
+    } else {
+        edited.validate_edit(&Config::deserialize(&before)?, base)?;
+    }
     if tty
         && !flag(a, "yes")
         && !dialoguer::Confirm::new()
