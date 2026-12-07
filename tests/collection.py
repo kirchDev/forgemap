@@ -3302,6 +3302,246 @@ exit 255""")
                 self.assertNotIn("secret", out.stderr)
                 self.assertIn("2 clone(s) failed", out.stderr)
 
+    def backup_config(self, **extra):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {
+                "github": {"type": "github", "host": "github.com", "dir": "hub", "aliases": ["hub-work"]},
+                "lab": {"type": "gitlab", "host": "lab.example:8443", "dir": "lab"},
+            },
+            **extra,
+        }))
+
+    def backup_file(self, *entries, **extra):
+        keys = ("host", "namespace", "name")
+        path = self.root / "repos.json"
+        path.write_text(json.dumps(
+            {"version": 1, "repositories": [dict(zip(keys, e)) for e in entries], **extra}
+        ))
+        return path
+
+    def clone_doubles(self):
+        # Both CLIs take `repo clone <slug> <path>`.
+        for name, host in (("gh", "github.com"), ("glab", "lab.example")):
+            self.tool(name, f"""echo "$3" >> "{self.root}/cloned"
+case "$3" in *broken*) echo unavailable >&2; exit 1;; esac
+git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
+
+    def cloned(self):
+        log = self.root / "cloned"
+        return sorted(log.read_text().splitlines()) if log.exists() else []
+
+    def test_backup_records_only_identities_and_restores_under_another_root(self):
+        self.backup_config()
+        api = self.repo("hub/team/api", "git@hub-work:team/api.git")
+        self.git(api, "worktree", "add", "-qb", "topic", str(self.root / "hub/team/api-topic"))
+        self.repo("hub/team/web", "https://user:s3cret@github.com/team/web.git")
+        self.repo("lab/group/sub/tool", "https://lab.example:8443/group/sub/tool.git")
+        # The origin counts, not a folder that drifted from it.
+        self.repo("hub/another/place", "git@github.com:another/real.git")
+        self.cli("backup", "repos.json")
+        text = (self.root / "repos.json").read_text()
+        self.assertEqual(json.loads(text), {"version": 1, "repositories": [
+            {"host": "github.com", "namespace": "another", "name": "real"},
+            {"host": "github.com", "namespace": "team", "name": "api"},
+            {"host": "github.com", "namespace": "team", "name": "web"},
+            {"host": "lab.example:8443", "namespace": "group/sub", "name": "tool"},
+        ]})
+        report = json.loads(self.cli("backup", "repos.json", "--format=json").stdout)
+        self.assertEqual(report, {"path": "repos.json", "repositories": 4})
+        self.assertEqual((self.root / "repos.json").read_text(), text)
+
+        other = self.root / "other"
+        other.mkdir()
+        (other / "forgemap.config.json").write_text(json.dumps({
+            "root": "code",
+            "defaultForge": "gh",
+            "forges": {
+                "gh": {"type": "github", "host": "github.com", "dir": "g"},
+                "gl": {"type": "gitlab", "host": "lab.example:8443", "dir": "l"},
+            },
+        }))
+        self.clone_doubles()
+        out = self.cli("restore", "../repos.json", "--yes", cwd=other)
+        self.assertEqual(out.stdout, "")
+        for path in ("g/another/real", "g/team/api", "g/team/web", "l/group/sub/tool"):
+            self.assertTrue((other / "code" / path / ".git").exists(), path)
+        # Nothing is missing any more, so there is nothing to confirm or clone.
+        self.cli("restore", "../repos.json", cwd=other)
+        self.assertEqual(len(self.cloned()), 4)
+
+    def test_backup_and_restore_azure_names_with_spaces(self):
+        config = {"defaultForge": "az", "forges": {
+            "az": {"type": "azure-devops", "host": "dev.azure.com", "dir": "az"},
+        }}
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        self.repo("az/org/My Project/App", "git@ssh.dev.azure.com:v3/org/My%20Project/App")
+        self.cli("backup", "repos.json")
+        backup = json.loads((self.root / "repos.json").read_text())
+        self.assertEqual(backup["repositories"], [
+            {"host": "dev.azure.com", "namespace": "org/My Project", "name": "App"},
+        ])
+        other = self.root / "other"
+        other.mkdir()
+        config["protocol"] = "https"
+        (other / "forgemap.config.json").write_text(json.dumps(config))
+        seed = self.repo("seed")
+        url = "https://dev.azure.com/org/My%20Project/_git/App"
+        git = shutil.which("git", path=self.env["PATH"])
+        self.tool("git", f"""if [ "$1" = clone ]; then
+  test "$2" = "{url}" || exit 9
+  {git} clone -q "{seed}" "$3" && exec {git} -C "$3" remote set-url origin "$2"
+fi
+exec {git} "$@" """)
+        self.cli("restore", "../repos.json", "--yes", cwd=other)
+        self.assertTrue((other / "az/org/My Project/App/.git").exists())
+        for namespace, name in (("org/My%20Project", "App"), ("org/..", "App"), ("org", "App")):
+            self.backup_file(("dev.azure.com", namespace, name))
+            self.cli("restore", "repos.json", "--yes", code=1)
+
+    def test_failed_backup_keeps_the_previous_file(self):
+        self.backup_config()
+        target = self.root / "repos.json"
+        target.write_text("previous")
+        self.assertIn("No matching repos", self.cli("backup", "repos.json", code=1).stderr)
+        self.repo("hub/team/api", "git@github.com:team/api.git")
+        local = self.repo("hub/team/local")
+        foreign = self.repo("hub/team/foreign", "https://user:s3cret@elsewhere.example/team/foreign")
+        out = self.cli("backup", "repos.json", code=1)
+        self.assertIn("github:team/local: ", out.stderr)
+        self.assertIn("github:team/foreign: No forge configured", out.stderr)
+        self.assertIn("2 of 3 repositories could not be recorded", out.stderr)
+        self.assertNotIn("s3cret", out.stderr)
+        self.assertEqual(target.read_text(), "previous")
+        shutil.rmtree(local)
+        shutil.rmtree(foreign)
+        # A forge folder that cannot be listed must not count as an empty one.
+        (self.root / "lab").write_text("")
+        self.assertIn("Cannot read", self.cli("backup", "repos.json", code=1).stderr)
+        self.assertEqual(target.read_text(), "previous")
+        (self.root / "lab").unlink()
+        self.cli("backup", str(self.root / "hub"), code=1)
+        self.cli("backup", "missing/repos.json", code=1)
+        target.chmod(0o640)
+        (self.root / "link.json").symlink_to(target)
+        self.cli("backup", "link.json")
+        self.assertTrue((self.root / "link.json").is_symlink())
+        self.assertEqual(json.loads(target.read_text())["version"], 1)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+    def test_restore_checks_the_whole_file_before_cloning(self):
+        self.backup_config()
+        self.clone_doubles()
+        good = ("github.com", "team", "api")
+        for bad in (
+            ("github.com", "..", "api"),
+            ("github.com", "team", "../../escape"),
+            ("github.com", "/etc", "api"),
+            ("github.com", "", "api"),
+            ("github.com", "team/sub", "api"),
+            ("github.com", "team", "api.git"),
+            ("github.com", "team", "api "),
+            ("github.com", "-u", "api"),
+            ("github.com", ".git", "api"),
+            ("lab.example:8443", "group/.GIT", "hooks"),
+            ("lab.example", "group", "tool"),
+            ("hub-work", "team", "api"),
+            ("user@github.com", "team", "api"),
+            ("elsewhere.example", "team", "api"),
+        ):
+            self.backup_file(good, bad)
+            out = self.cli("restore", "repos.json", "--yes", code=1)
+            self.assertIn("Repository 2: ", out.stderr, bad)
+            self.assertIn("Nothing was cloned", out.stderr)
+        for extra, message in (
+            ({"version": 2, "later": True}, "version 2 is not supported"),
+            ({"version": None}, "version is missing"),
+            ({"url": "https://github.com/team/api"}, "unknown field"),
+        ):
+            self.backup_file(good, **extra)
+            self.assertIn(message, self.cli("restore", "repos.json", "--yes", code=1).stderr)
+        (self.root / "repos.json").write_text("[")
+        self.cli("restore", "repos.json", "--yes", code=1)
+        self.backup_file(good)
+        self.assertIn("without --yes", self.cli("restore", "repos.json", code=1).stderr)
+        self.assertEqual(self.cloned(), [])
+        self.assertFalse((self.root / "hub").exists())
+
+    def test_restore_verifies_existing_clones_and_continues_after_failures(self):
+        self.backup_config()
+        self.clone_doubles()
+        kept = self.repo("hub/team/kept", "git@hub-work:Team/kept.git")
+        self.repo("hub/team/wrong", "git@github.com:team/different.git")
+        self.backup_file(
+            ("github.com", "team", "broken"),
+            ("github.com", "team", "kept"),
+            ("github.com", "team", "wrong"),
+            ("GitHub.com", "team", "new"),
+            ("github.com", "Team", "New"),
+            ("lab.example:8443", "group/sub", "tool"),
+        )
+        out = self.cli("restore", "repos.json", "--yes", "--format=json", code=1)
+        rows = json.loads(out.stdout)
+        self.assertEqual([row.get("slug") for row in rows], [
+            None, "github:team/kept", None, "github:team/new", "lab:group/sub/tool",
+        ])
+        self.assertEqual(rows[1]["path"], str(kept))
+        self.assertIn("github:team/wrong: Origin at", out.stderr)
+        self.assertIn("2 clone(s) failed", out.stderr)
+        self.assertEqual(self.cloned(), ["group/sub/tool", "team/broken", "team/new"])
+        # The origin is checked without structured output as well, and a repeat
+        # only tries what is still missing.
+        again = self.cli("restore", "repos.json", "--yes", "--sequential", code=1)
+        self.assertIn("github:team/wrong: Origin at", again.stderr)
+        self.assertEqual(self.cloned().count("team/new"), 1)
+        self.assertEqual(self.cloned().count("team/broken"), 2)
+
+    def test_restore_chooses_between_forges_on_one_host(self):
+        def config(default):
+            forges = {
+                key: {"type": "github", "host": "github.com", "dir": key}
+                for key in ("private", "work")
+            }
+            forges["lab"] = {"type": "gitlab", "host": "lab.example", "dir": "lab"}
+            (self.root / "forgemap.config.json").write_text(
+                json.dumps({"defaultForge": default, "forges": forges})
+            )
+
+        self.clone_doubles()
+        self.repo("private/team/here", "git@github.com:team/here.git")
+        self.backup_file(("github.com", "team", "here"), ("github.com", "team", "new"))
+        config("lab")
+        out = self.cli("restore", "repos.json", "--yes", code=1)
+        self.assertIn("Repository 2: Multiple forges match this host: private, work", out.stderr)
+        self.assertEqual(self.cloned(), [])
+        config("work")
+        self.cli("restore", "repos.json", "--yes")
+        self.assertEqual(self.cloned(), ["team/new"])
+        self.assertTrue((self.root / "work/team/new/.git").exists())
+
+    def test_restore_asks_once(self):
+        import pty
+
+        self.backup_config()
+        self.clone_doubles()
+        self.backup_file(("github.com", "team", "api"), ("github.com", "team", "web"))
+        for answer, expected in ((b"n", []), (b"y", ["team/api", "team/web"])):
+            master, slave = pty.openpty()
+            self.addCleanup(os.close, master)
+            os.write(master, answer)
+            out = subprocess.run(
+                [os.environ["FORGEMAP_FIXTURE_BINARY"], "restore", "repos.json"],
+                cwd=self.root,
+                env={**self.env, "TERM": "xterm"},
+                stdin=slave,
+                stderr=slave,
+                stdout=subprocess.PIPE,
+                timeout=30,
+            )
+            os.close(slave)
+            self.assertEqual((out.returncode, out.stdout), (0, b""))
+            self.assertIn(b"Clone 2 repositories?", os.read(master, 65536))
+            self.assertEqual(self.cloned(), expected)
+
     def test_layout_validation_reports_unowned_and_overdeep_markers(self):
         self.tool("gh", "exit 0")
         (self.root / "comGithub/orphan/.git").mkdir(parents=True)

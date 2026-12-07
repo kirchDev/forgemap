@@ -238,7 +238,7 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
     Ok((choose(&repos, &forks, all, flag(args, "yes"))?, incomplete))
 }
 
-fn choose(
+pub fn choose(
     repos: &[layout::Repo],
     forks: &HashSet<String>,
     all: bool,

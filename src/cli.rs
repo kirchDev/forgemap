@@ -18,6 +18,7 @@ pub fn command() -> Command {
                 .value_parser(["json", "yaml"]),
         )
         .subcommand(worktree())
+        .subcommand(backup())
         .subcommand(cd())
         .subcommand(cleanup())
         .subcommand(clone())
@@ -34,6 +35,7 @@ pub fn command() -> Command {
         .subcommand(path())
         .subcommand(pick())
         .subcommand(profile())
+        .subcommand(restore())
         .subcommand(self_update())
         .subcommand(shell_init())
         .subcommand(stats())
@@ -42,6 +44,51 @@ pub fn command() -> Command {
         .subcommand(validate())
         .subcommand(config())
         .subcommand(forge())
+}
+
+fn backup() -> Command {
+    Command::new("backup")
+        .about("Write the list of cloned repositories to a file")
+        .arg(
+            Arg::new("file")
+                .help("JSON file to create or replace")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
+
+fn restore() -> Command {
+    Command::new("restore")
+        .about("Clone the repositories from a backup file that are missing in the layout")
+        .arg(
+            Arg::new("file")
+                .help("File written by forgemap backup")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(flag("yes", "Skip the confirmation prompt"))
+        .arg(option(
+            "concurrency",
+            "Number of parallel clones (default: 4)",
+        ))
+        .arg(flag(
+            "sequential",
+            "Clone one repo at a time and allow prompts (overrides --concurrency)",
+        ))
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
 }
 
 fn worktree() -> Command {

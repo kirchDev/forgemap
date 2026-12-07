@@ -89,7 +89,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, stats, import, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
 
 ### Create a repository
 
@@ -216,6 +216,16 @@ forgemap stats --format json         # sizes as whole bytes
 ```
 
 The size is the disk space used below the main checkout, with `.git`, ignored files and worktrees inside it. If a folder cannot be read, its size is unknown, the totals are marked incomplete and the command exits 1. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#see-what-uses-the-disk).
+
+### Back up and restore the list — `backup`, `restore`
+
+```bash
+forgemap backup ~/dotfiles/repos.json    # record host, namespace and name of every clone
+forgemap restore ~/dotfiles/repos.json   # clone what is missing, after one confirmation
+forgemap restore repos.json --yes        # unattended
+```
+
+The file holds no URLs, credentials or local paths, so it works on a machine with another root. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#move-the-collection-to-another-machine).
 
 ### Adopt an existing layout — `import`
 

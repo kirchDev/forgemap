@@ -1,4 +1,5 @@
 mod agents;
+mod backup;
 mod cli;
 mod completion;
 mod create;
@@ -45,6 +46,8 @@ fn run() -> Result<()> {
         "cleanup" => delete::cleanup(&profile::load(a)?, a),
         "move" => moves::run(&profile::load(a)?, a),
         "import" => import::run(a),
+        "backup" => backup::backup(&profile::load(a)?, a),
+        "restore" => backup::restore(&profile::load(a)?, a),
         "create" => create::run(&profile::load(a)?, a),
         "fork" => fork::run(&profile::load(a)?, a),
         "clone" => git::clone_repos(&profile::load(a)?, a),

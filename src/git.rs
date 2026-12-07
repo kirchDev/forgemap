@@ -54,7 +54,7 @@ pub fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U +
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// The worker limit shared by `sync`, `exec` and batch clones.
+/// The worker limit shared by `sync`, `exec`, `restore` and batch clones.
 pub fn worker_limit(a: &ArgMatches) -> Result<usize> {
     if flag(a, "sequential") {
         return Ok(1);
@@ -372,6 +372,7 @@ pub enum CloneMode {
     Single,
     Batch,
     Discovery,
+    Restore,
 }
 
 /// How a clone shares the terminal with the rest of its batch.
@@ -555,7 +556,8 @@ pub fn clone_one(
     let size = [("shallow", "--depth=1"), ("partial", "--filter=blob:none")]
         .into_iter()
         .find(|(name, _)| flag(a, name));
-    let verify_path = mode == CloneMode::Single || crate::output::structured(a);
+    let verify_path =
+        matches!(mode, CloneMode::Single | CloneMode::Restore) || crate::output::structured(a);
     let parsed = layout::parse(s)?;
     let r = parsed.resolve(ctx)?;
     let r = if mode == CloneMode::Discovery {
@@ -694,8 +696,6 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         "--branch works with exactly one repository. Pass a single slug"
     );
     let workers = worker_limit(a)?;
-    let mut failed = 0;
-    let mut results = Vec::new();
     let (slugs, mode, incomplete) = match a.get_many::<String>("slug") {
         Some(slugs) => {
             let mode = if slugs.len() == 1 {
@@ -721,6 +721,21 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             (slugs, CloneMode::Discovery, incomplete)
         }
     };
+    clone_batch(ctx, a, &slugs, mode, workers)?;
+    ensure!(!incomplete, "Repository discovery was incomplete");
+    Ok(())
+}
+
+/// Clone every slug, continue after a failure and report the results in input order.
+pub fn clone_batch(
+    ctx: &Loaded,
+    a: &ArgMatches,
+    slugs: &[String],
+    mode: CloneMode,
+    workers: usize,
+) -> Result<()> {
+    let mut failed = 0;
+    let mut results = Vec::new();
     let ssh;
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
@@ -773,7 +788,6 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     crate::output::result(a, json!(results))?;
     ensure!(failed == 0, "{failed} clone(s) failed");
-    ensure!(!incomplete, "Repository discovery was incomplete");
     Ok(())
 }
 fn dirty(path: &Path) -> Result<bool> {

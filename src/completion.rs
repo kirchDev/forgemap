@@ -96,7 +96,7 @@ fn decorate(cmd: Command, parent: &str) -> Command {
         }
         match id {
             "out" | "path" | "dir" => arg.value_hint(ValueHint::DirPath),
-            "config" => arg.value_hint(ValueHint::FilePath),
+            "config" | "file" => arg.value_hint(ValueHint::FilePath),
             _ => arg,
         }
     })
