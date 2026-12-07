@@ -43,6 +43,8 @@ use windows_sys::Win32::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
+        IO::DeviceIoControl,
+        Ioctl::FSCTL_SET_REPARSE_POINT,
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
         Pipes::PeekNamedPipe,
         Threading::{
@@ -57,12 +59,12 @@ pub const NO_HOME: &str = "Neither HOME nor USERPROFILE is an absolute path";
 pub const PROTECT: &str = "remove the write access of other users and groups with `icacls` from";
 /// Whether a package manager can replace forgemap while it runs.
 pub const REPLACES_RUNNING_PROGRAM: bool = false;
+/// Whether `git worktree remove` deletes links to folders and not what they lead to.
+/// Before 2.54, Git for Windows empties the target of a junction. Later versions leave
+/// the junction behind and still report success.
+pub const GIT_DELETES_LINKS: bool = false;
 
 fn absolute(name: &str) -> Option<PathBuf> {
-    /// Whether `git worktree remove` deletes links to folders and not what they lead to.
-    /// Before 2.54, Git for Windows empties the target of a junction. Later versions leave
-    /// the junction behind and still report success.
-    pub const GIT_DELETES_LINKS: bool = false;
     env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -817,8 +819,6 @@ fn make_deletable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Fail if a program uses the folder in a way that would stop its deletion half way.
-/// Windows does not rename such a folder, so this moves it aside and back.
 /// Undo a rename. A virus scanner or an indexer can open a file in a folder just after
 /// it got a new name, and lets go of it soon.
 fn move_back(from: &Path, to: &Path) -> io::Result<()> {
@@ -832,6 +832,8 @@ fn move_back(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Fail if a program uses the folder in a way that would stop its deletion half way.
+/// Windows does not rename such a folder, so this moves it aside and back.
 pub fn ensure_unused(path: &Path) -> Result<()> {
     leave(path);
     let stage = tempfile::Builder::new()
@@ -879,50 +881,100 @@ pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
     Some((dir, program))
 }
 
-/// The folder that the active Git rules name.
+/// The folder that the active Git rules name, spelled like `current`.
 pub fn active_profile_dir(current: &Path) -> io::Result<PathBuf> {
-    current.metadata().map(|_| current.to_owned())
+    current.metadata()?;
+    let generation = fs::read_link(current)?;
+    Ok(current.with_file_name(generation.file_name().unwrap_or_default()))
 }
 
-/// Generated Git profile files, ready to become the active ones.
+/// Generated Git profile files, ready to become the active ones. `current` is a junction,
+/// because symbolic links need a privilege on Windows.
 pub struct Activation {
     stage: tempfile::TempDir,
     current: PathBuf,
+    /// A new junction, if there is none yet.
+    first: Option<tempfile::TempDir>,
 }
 
 impl Activation {
     /// Do everything that can fail before the active files change.
     pub fn prepare(stage: tempfile::TempDir, current: &Path) -> io::Result<Self> {
-        fs::create_dir_all(current.join("profiles"))?;
+        let first = match current.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => None,
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} is not a link. Delete it and try again",
+                    current.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let dir = tempfile::tempdir_in(current.parent().unwrap())?;
+                let link = dir.path().join("current");
+                fs::create_dir(&link)?;
+                set_junction(&link, stage.path())?;
+                Some(dir)
+            }
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             stage,
             current: current.to_owned(),
+            first,
         })
     }
 
-    /// Replace the files one by one. The profiles come first and unused ones go last, so
-    /// that the active rules never name a missing file.
+    /// One system call changes the rules and every profile together.
     pub fn apply(self) -> io::Result<()> {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(self.stage.path().join("profiles"))? {
-            names.push(entry?.file_name());
+        match &self.first {
+            Some(dir) => rename_new(&dir.path().join("current"), &self.current)?,
+            None => set_junction(&self.current, self.stage.path())?,
         }
-        let profiles = self.current.join("profiles");
-        for name in &names {
-            let staged = self.stage.path().join("profiles").join(name);
-            fs::rename(staged, profiles.join(name))?;
-        }
-        for name in ["rules.inc", "source"] {
-            fs::rename(self.stage.path().join(name), self.current.join(name))?;
-        }
-        for entry in fs::read_dir(profiles)? {
-            let entry = entry?;
-            if !names.contains(&entry.file_name()) {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        let _ = self.stage.keep();
         Ok(())
     }
+}
+
+/// Make an empty folder a junction, or give a junction another target.
+fn set_junction(link: &Path, target: &Path) -> io::Result<()> {
+    let target = std::path::absolute(target)?;
+    let shown: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let name: Vec<u16> = r"\??\"
+        .encode_utf16()
+        .chain(shown.iter().copied())
+        .collect();
+    let bytes = |text: &[u16]| {
+        u16::try_from(text.len() * 2).map_err(|_| io::Error::other("The path is too long"))
+    };
+    let (name_bytes, shown_bytes) = (bytes(&name)?, bytes(&shown)?);
+    // Offset and length of both names, which follow with a null character each.
+    let mut data = vec![0, name_bytes, name_bytes + 2, shown_bytes];
+    data.extend(name);
+    data.push(0);
+    data.extend(shown);
+    data.push(0);
+    let tag = 0xA000_0003_u32; // IO_REPARSE_TAG_MOUNT_POINT
+    let mut buffer = vec![tag as u16, (tag >> 16) as u16, bytes(&data)?, 0];
+    buffer.extend(data);
+    let link = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)?;
+    let mut returned = 0;
+    // SAFETY: the handle is open, and the buffer has the size that is passed along. It
+    // holds a REPARSE_DATA_BUFFER for a mount point.
+    check(unsafe {
+        DeviceIoControl(
+            link.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            size_of_val(&*buffer) as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -943,6 +995,86 @@ mod tests {
             assert_eq!(plain(path), None, "{path}");
         }
         assert_eq!(native("C:/a/./b//c/".into()).as_os_str(), r"C:\a\b\c");
+    }
+
+    #[test]
+    fn a_failed_replacement_brings_the_old_program_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("forgemap.exe");
+        fs::write(&target, "old").unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        io::Write::write_all(&mut staged, b"new").unwrap();
+        let staged = staged.into_temp_path();
+        // Without FILE_SHARE_DELETE the new program cannot be renamed.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&staged)
+            .unwrap();
+        replace_program(staged, &target).unwrap_err();
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!target.with_extension("exe.old").exists());
+        drop(held);
+    }
+
+    #[test]
+    fn moving_back_waits_for_a_program_that_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("file"), "text").unwrap();
+        let held = File::open(from.join("file")).unwrap();
+        rename_new(&from, &to).unwrap_err();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        move_back(&from, &to).unwrap();
+        release.join().unwrap();
+        assert!(to.join("file").is_file());
+    }
+
+    /// Git reads the rules and the profiles through `current`.
+    #[test]
+    fn profiles_switch_together_and_without_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current");
+        let generation = |text: &str| {
+            let stage = tempfile::tempdir_in(dir.path()).unwrap();
+            fs::create_dir(stage.path().join("profiles")).unwrap();
+            for file in ["rules.inc", "profiles/work.inc"] {
+                fs::write(stage.path().join(file), text).unwrap();
+            }
+            Activation::prepare(stage, &current).unwrap()
+        };
+        let active = |file: &str| fs::read_to_string(current.join(file)).unwrap();
+
+        drop(generation("never"));
+        assert!(current.symlink_metadata().is_err());
+        generation("0").apply().unwrap();
+        // Stopped after everything is written and before the switch.
+        drop(generation("never"));
+        assert_eq!(active("rules.inc"), "0");
+
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut last = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for file in ["rules.inc", "profiles/work.inc"] {
+                        let now = active(file).parse::<u32>().unwrap();
+                        assert!(now >= last, "{file} is from before the switch");
+                        last = now;
+                    }
+                }
+            });
+            for number in 1..200 {
+                generation(&number.to_string()).apply().unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(active("profiles/work.inc"), "199");
+        assert!(active_profile_dir(&current).unwrap().is_dir());
     }
 
     #[test]

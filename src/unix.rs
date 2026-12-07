@@ -392,11 +392,6 @@ pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
         .then_some((dir, program))
 }
 
-/// The folder that the generated Git rules name for the profiles of `stage`.
-pub fn profile_dir<'a>(stage: &'a Path, _current: &'a Path) -> &'a Path {
-    stage
-}
-
 /// The folder that the active Git rules name.
 pub fn active_profile_dir(current: &Path) -> io::Result<PathBuf> {
     current.canonicalize()

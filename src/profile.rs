@@ -99,7 +99,21 @@ fn render_profile(name: &str, values: &Profile, consent: &Profile) -> Result<Str
     Ok(result)
 }
 
+/// Each profile needs a file of its own, also where names ignore case or are reserved.
+fn check_file_names(ctx: &Loaded) -> Result<()> {
+    let mut files = BTreeMap::new();
+    for name in ctx.cfg.profiles.keys() {
+        let file = PathBuf::from(format!("{name}.inc"));
+        platform::check_names(&file).with_context(|| format!("Invalid profile name {name}"))?;
+        if let Some(other) = files.insert(platform::folded(&file), name) {
+            bail!("Profiles {other} and {name} differ only in case. Rename one of them");
+        }
+    }
+    Ok(())
+}
+
 fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
+    check_file_names(ctx)?;
     let mut result = BTreeMap::new();
     let consent = trusted_values()?;
     for (name, values) in &ctx.cfg.profiles {
@@ -285,6 +299,7 @@ fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> 
 }
 
 fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    check_file_names(ctx)?;
     // Git runs commands named in these files, so no other user may change them.
     let base = config::global_dir()?;
     let dir = base.join("git");
@@ -324,7 +339,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let stage = tempfile::Builder::new()
         .prefix("generation-")
         .tempdir_in(&dir)?;
-    let entries = files(ctx, platform::profile_dir(stage.path(), &current))?;
+    let entries = files(ctx, stage.path())?;
     fs::create_dir(stage.path().join("profiles"))?;
     for (name, text) in &entries {
         fs::write(stage.path().join(name), text)?;
@@ -523,13 +538,29 @@ fn query(repo: &Path, args: &[&str]) -> Result<Vec<String>> {
         .collect())
 }
 
-fn selected<'a>(forge: &'a config::Forge, owner: &Path) -> Option<&'a str> {
+/// A folder in the form that compares like the `gitdir` condition of the rules. Git
+/// ignores the case of ASCII letters only.
+fn as_gitdir(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) if platform::GITDIR.ends_with("/i") => text.to_ascii_lowercase().into(),
+        _ => path.to_owned(),
+    }
+}
+
+/// The profile of a namespace. `form` turns a prefix into the form that `owner` has.
+fn selected<'a>(
+    forge: &'a config::Forge,
+    owner: &Path,
+    form: fn(&Path) -> PathBuf,
+) -> Option<&'a str> {
     forge
         .namespaces
         .iter()
         .filter_map(|(prefix, ns)| {
             let name = ns.profile.as_deref()?;
-            owner.starts_with(prefix).then_some((prefix.len(), name))
+            owner
+                .starts_with(form(Path::new(prefix)))
+                .then_some((prefix.len(), name))
         })
         .max_by_key(|(length, _)| *length)
         .map(|(_, name)| name)
@@ -574,12 +605,12 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
     for forge in ctx.cfg.forges.values() {
         let root = ctx.forge_root(forge)?;
         let root = platform::canonicalize(&root).unwrap_or(root);
-        if let Some(owner) = common
-            .strip_prefix(root.join(&forge.dir))
+        if let Some(owner) = as_gitdir(&common)
+            .strip_prefix(as_gitdir(&root.join(&forge.dir)))
             .ok()
             .and_then(Path::parent)
             .and_then(Path::parent)
-            && let Some(n) = selected(forge, owner)
+            && let Some(n) = selected(forge, owner, as_gitdir)
         {
             managed = true;
             names.insert(n);
@@ -611,7 +642,11 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
                     .to_str()
                     .filter(|_| f.is_azure())
                     .and_then(layout::percent_decode);
-                if let Some(n) = selected(f, decoded.as_deref().map_or(owner, Path::new)) {
+                if let Some(n) = selected(
+                    f,
+                    decoded.as_deref().map_or(owner, Path::new),
+                    Path::to_owned,
+                ) {
                     names.insert(n);
                 }
             }
@@ -638,7 +673,11 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
         .and_then(|s| s.to_str())
     {
         names.clear();
-        names.insert(n);
+        let known = ctx.cfg.profiles.keys();
+        let known = known
+            .map(String::as_str)
+            .find(|k| platform::same_name(k, n));
+        names.insert(known.unwrap_or(n));
     }
     let mut keys: BTreeSet<&str> = ["user.name", "user.email", "user.signingkey"]
         .into_iter()
