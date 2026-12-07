@@ -2492,6 +2492,45 @@ exec git-upload-pack '{self.root}/served'""")
         for line in calls():
             self.assertRegex(line, r"^my-ssh force -i work ")
 
+    def test_parallel_clone_uses_the_ssh_command_git_resolves(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "plain",
+            "forges": {"plain": {"type": "git", "host": "git.example", "dir": "plain"}},
+        }))
+        self.repo("served")
+        for name in ("ssh", "my-ssh", "other-ssh"):
+            self.tool(name, f"""echo "${{0##*/}} $SSH_ASKPASS_REQUIRE $*" >> calls
+exec git-upload-pack '{self.root}/served'""")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        user = self.home / ".gitconfig"
+        ssh = "[core]\nsshCommand = my-ssh -i work\n"
+        (self.home / "work").write_text(ssh)
+        injected = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.sshCommand",
+            "GIT_CONFIG_VALUE_0": "my-ssh -i work",
+        }
+        # Git only applies this include once the new repository exists.
+        include = f'[includeIf "gitdir:{self.root}/plain/include/"]\npath = work\n'
+        base = self.env
+        for owner, config, env, expected in (
+            ("global", ssh, {}, "my-ssh force -i work "),
+            ("program", "", {"GIT_SSH": "my-ssh"}, "my-ssh force "),
+            ("include", include, {}, "my-ssh force -i work "),
+            ("elsewhere", include, {}, "ssh force -oBatchMode=yes -oConnectTimeout=5 "),
+            ("injected", "", injected, "my-ssh force -i work "),
+            ("both", ssh, {"GIT_SSH": "other-ssh"}, "my-ssh force -i work "),
+        ):
+            with self.subTest(owner=owner):
+                user.write_text(config)
+                self.env = {**base, **env}
+                self.cli("clone", f"{owner}/a", f"{owner}/b")
+                lines = (self.root / "calls").read_text().splitlines()
+                (self.root / "calls").unlink()
+                self.assertGreaterEqual(len(lines), 2)
+                for line in lines:
+                    self.assertTrue(line.startswith(expected), line)
+
     def test_layout_validation_reports_unowned_and_overdeep_markers(self):
         self.tool("gh", "exit 0")
         (self.root / "comGithub/orphan/.git").mkdir(parents=True)

@@ -345,15 +345,34 @@ pub enum CloneMode {
 
 /// How a clone shares the terminal with the rest of its batch.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CloneIo {
+pub enum CloneIo<'a> {
     /// The only clone running: progress and questions go to the terminal.
     Terminal,
     /// One of several: output is held until the clone ends, questions fail it.
-    Captured,
+    /// Carries the SSH program for users who configured none.
+    Captured(Option<&'a Path>),
+}
+
+/// Git resolves GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH. Only Git can
+/// look up core.sshCommand, since an includeIf may match the new repository alone.
+/// So the non-interactive default takes the last place, which holds a program
+/// without options. The name tells Git that it accepts OpenSSH options.
+fn batch_ssh() -> Option<(tempfile::TempDir, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+    let dir = tempfile::tempdir().ok()?;
+    let program = dir.path().join("ssh");
+    let script = format!("#!/bin/sh\n[ $# -gt 0 ] || exit 0\nexec {BATCH_SSH} \"$@\"\n");
+    fs::write(&program, script).ok()?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).ok()?;
+    // Temporary directories may forbid execution. Plain ssh still works then.
+    success(Command::new(&program).output()).then_some((dir, program))
 }
 
 /// Make every question fail. Parallel clones cannot share one terminal.
-fn refuse_prompts(cmd: &mut Command) {
+fn refuse_prompts(cmd: &mut Command, ssh: Option<&Path>) {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GH_PROMPT_DISABLED", "1")
@@ -361,11 +380,11 @@ fn refuse_prompts(cmd: &mut Command) {
         .env("GLAB_NO_PROMPT", "1")
         .env("NO_PROMPT", "1")
         // SSH opens /dev/tty itself. A failing askpass also stops a custom
-        // GIT_SSH_COMMAND, which may not accept OpenSSH options.
+        // SSH command, which may not accept OpenSSH options.
         .env("SSH_ASKPASS", "false")
         .env("SSH_ASKPASS_REQUIRE", "force");
-    if std::env::var_os("GIT_SSH_COMMAND").is_none_or(|v| v.is_empty()) {
-        cmd.env("GIT_SSH_COMMAND", BATCH_SSH);
+    if let Some(program) = ssh {
+        cmd.env("GIT_SSH", program);
     }
 }
 
@@ -384,9 +403,9 @@ fn needed_prompt(output: &str) -> bool {
 }
 
 /// Run a clone without letting its output mix with the other workers'.
-fn captured_clone(cmd: &mut Command, label: &str) -> Result<()> {
+fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
     use std::io::{Read, Seek, Write};
-    refuse_prompts(cmd);
+    refuse_prompts(cmd, ssh);
     eprintln!("Cloning {label}");
     // A file instead of a pipe: an SSH connection kept open in the background
     // would hold the pipe and block the worker after the clone is done.
@@ -533,7 +552,7 @@ pub fn clone_one(
     }
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
-        CloneIo::Captured => captured_clone(&mut c, &r.qualified()),
+        CloneIo::Captured(ssh) => captured_clone(&mut c, &r.qualified(), ssh),
     };
     // Other clones of a batch may need the same folders, but a branch is for one clone.
     if cloned.is_err() && branch.is_some() {
@@ -621,10 +640,12 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             (slugs, CloneMode::Discovery, incomplete)
         }
     };
+    let ssh;
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
-        CloneIo::Captured
+        ssh = batch_ssh();
+        CloneIo::Captured(ssh.as_ref().map(|(_, program)| program.as_path()))
     };
     let targets: Vec<_> = slugs
         .iter()
