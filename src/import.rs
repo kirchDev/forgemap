@@ -126,6 +126,14 @@ impl Fix<'_> {
                     return Ok(false);
                 }
                 config::check_placement(to)?;
+                for dir in to.ancestors().skip(1).take_while(|dir| *dir != root) {
+                    ensure!(
+                        dir.join(".git").symlink_metadata().is_err(),
+                        "Cannot put a checkout at {}: {} is a repository",
+                        to.display(),
+                        dir.display()
+                    );
+                }
                 // The imported directory decides the place, not a config.
                 ensure!(
                     !config::enters_settings(to, root),

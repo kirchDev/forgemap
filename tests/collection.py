@@ -5030,6 +5030,16 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertEqual(self.cloned(), [])
         self.cli("clone", "other/tool", cwd=project)
 
+    def test_import_does_not_move_a_repository_into_another_one(self):
+        outer = self.home / "work/hub/other"
+        outer.mkdir(parents=True)
+        self.git(outer, "init", "-q")
+        path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
+        args = ("import", "--fix", "--no-remote-check", "--no-write-config", str(self.home / "work"))
+        self.assertIn(f"{outer} is a repository", self.cli(*args, code=1).stderr)
+        self.assertTrue((path / ".git").exists())
+        self.assertEqual([entry.name for entry in outer.iterdir()], [".git"])
+
     def linked_homes(self):
         """Give the home directory hidden links, and yield each with its target."""
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
