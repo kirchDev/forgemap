@@ -48,7 +48,7 @@ pub fn launcher() -> &'static [u8] {
     static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
     PROGRAM.get_or_init(|| {
         let git = Command::new("git").arg("--exec-path").output().unwrap();
-        // <install>/mingw64/libexec/git-core
+        // <install>/<system>/libexec/git-core
         let core = String::from_utf8(git.stdout).unwrap();
         let install = Path::new(core.trim()).ancestors().nth(3).unwrap();
         let dir = tempfile::tempdir().unwrap();

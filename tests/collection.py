@@ -20,7 +20,9 @@ WINDOWS = os.name == "nt"
 BASH = "bash"
 if WINDOWS:
     # System32 can hold a bash.exe that starts WSL.
-    GIT_HOME = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[2]
+    # <install>/<system>/libexec/git-core, where the system is mingw64 or a newer one.
+    GIT_SYSTEM = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[1]
+    GIT_HOME = GIT_SYSTEM.parent
     BASH = str(GIT_HOME / "usr/bin/bash.exe")
     # Shell scripts must not get Windows line endings.
     Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
@@ -83,8 +85,8 @@ class Collection(unittest.TestCase):
         if WINDOWS:
             system = Path(os.environ["SystemRoot"])
             # Without MSYSTEM, Git puts its own ssh in front of the double.
-            self.env["MSYSTEM"] = "MINGW64"
-            paths = [self.tools, GIT_HOME / "mingw64/bin", GIT_HOME / "usr/bin", system / "System32", system,
+            self.env["MSYSTEM"] = GIT_SYSTEM.name.upper()
+            paths = [self.tools, GIT_SYSTEM / "bin", GIT_HOME / "usr/bin", system / "System32", system,
                      Path(shutil.which("gh")).parent]
             self.env["PATH"] = os.pathsep.join(map(str, paths))
             for name in ("SystemRoot", "TEMP", "TMP", "PATHEXT"):
@@ -108,7 +110,8 @@ class Collection(unittest.TestCase):
     def tool(self, name, body):
         path = self.tools / name
         if WINDOWS:
-            body = body.replace("/usr/bin/git", "/mingw64/bin/git").replace("command -p git", "/mingw64/bin/git")
+            git = f"/{GIT_SYSTEM.name}/bin/git"
+            body = body.replace("/usr/bin/git", git).replace("command -p git", git)
             shutil.copy(os.environ["FORGEMAP_FIXTURE_LAUNCHER"], f"{path}.exe")
         path.write_text("#!/bin/sh\n" + TOOL_PATHS + body + "\n")
         path.chmod(0o755)
