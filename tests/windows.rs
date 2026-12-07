@@ -735,7 +735,8 @@ fn a_silent_ssh_server_does_not_hang_parallel_clones() {
     }
     assert_eq!(child.wait().unwrap().code(), Some(1));
     let errors = fs::read_to_string(f.home.join("ssh-errors")).unwrap();
-    assert_eq!(errors.matches("timed out").count(), 2, "{errors}");
+    let timeouts = errors.matches("timed out during banner exchange").count();
+    assert_eq!(timeouts, 2, "{errors}");
 }
 
 #[test]
