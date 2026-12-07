@@ -258,7 +258,7 @@ impl Fixture {
 
 fn nested(root: &Path, checkout: &Path) -> String {
     format!(
-        "{} contains nested checkout {}",
+        "{} contains another repository or checkout at {}. Move or delete it first",
         root.display(),
         checkout.display()
     )
@@ -473,6 +473,69 @@ fn committed_bare_repositories_block_only_with_local_changes() {
     f.assert_kept(&nested(&repo, &data), &INCLUDE_ALL);
     fs::write(data.join("HEAD"), head).unwrap();
 
+    let delete = f.cli(&["delete", "github:tools/parent", "--yes"]);
+    let err = String::from_utf8_lossy(&delete.stderr);
+    assert!(delete.status.success() && !repo.exists(), "{err}");
+}
+
+#[test]
+fn committed_links_do_not_cover_the_data_of_a_bare_repository() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "/cache/\n").unwrap();
+    let data = repo.join("data/sample");
+    f.git(&repo, &["init", "-q", "--bare", data.to_str().unwrap()]);
+    for dir in ["objects/pack", "refs/heads"] {
+        fs::write(data.join(dir).join("keep"), "").unwrap();
+    }
+    let cache = repo.join("cache");
+    fs::create_dir(&cache).unwrap();
+    for part in ["objects", "refs", "objects/pack", "refs/heads"] {
+        let store = cache.join("store");
+        fs::rename(data.join(part), &store).unwrap();
+        std::os::unix::fs::symlink(&store, data.join(part)).unwrap();
+        f.publish(&repo);
+        f.assert_kept(&nested(&repo, &data), &INCLUDE_ALL);
+        fs::remove_file(data.join(part)).unwrap();
+        fs::rename(&store, data.join(part)).unwrap();
+    }
+}
+
+#[test]
+fn a_bare_repository_in_the_root_of_a_checkout_blocks_deletion() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(
+        repo.join(".gitignore"),
+        "/.worktrees/\n/.gitignore\n/HEAD\n/config\n/objects/\n/refs/\n",
+    )
+    .unwrap();
+    let topic = repo.join(".worktrees/topic");
+    let path = topic.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+    fs::copy(repo.join(".gitignore"), topic.join(".gitignore")).unwrap();
+    for root in [&topic, &repo] {
+        let fresh = f.dir.path().join("fresh");
+        f.git(&repo, &["init", "-q", "--bare", fresh.to_str().unwrap()]);
+        for part in ["HEAD", "config", "objects", "refs"] {
+            fs::rename(fresh.join(part), root.join(part)).unwrap();
+        }
+        fs::remove_dir_all(fresh).unwrap();
+        f.assert_kept(&nested(&repo, root), &INCLUDE_ALL);
+        for part in ["objects", "refs"] {
+            fs::remove_dir_all(root.join(part)).unwrap();
+        }
+    }
+
+    // Committed files with these names do not block, whatever else is ignored.
+    fs::write(repo.join(".gitignore"), "/.worktrees/\n/cache/\n").unwrap();
+    fs::create_dir(repo.join("cache")).unwrap();
+    fs::write(repo.join("cache/file"), "").unwrap();
+    for dir in ["objects", "refs"] {
+        fs::create_dir(repo.join(dir)).unwrap();
+        fs::write(repo.join(dir).join("keep"), "").unwrap();
+    }
+    f.publish(&repo);
     let delete = f.cli(&["delete", "github:tools/parent", "--yes"]);
     let err = String::from_utf8_lossy(&delete.stderr);
     assert!(delete.status.success() && !repo.exists(), "{err}");

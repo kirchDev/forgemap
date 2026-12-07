@@ -65,7 +65,7 @@ const GIT_DATA: [&str; 5] = ["logs", "modules", "objects", "refs", "worktrees"];
 fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
     let nested = |dir: &Path| {
         format!(
-            "{} contains nested checkout {}",
+            "{} contains another repository or checkout at {}. Move or delete it first",
             root.display(),
             dir.display()
         )
@@ -96,7 +96,7 @@ fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
                 pending.push(entry.path());
             }
         }
-        if removal && bare_parts == 3 && !metadata && !known(&dir) && is_bare(&dir) {
+        if removal && bare_parts == 3 && !metadata && is_bare(&dir) {
             let owner = allowed
                 .iter()
                 .map(PathBuf::as_path)
@@ -115,27 +115,37 @@ fn is_bare(dir: &Path) -> bool {
     !dir.join("HEAD").is_dir() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
-/// Whether a folder holds only unchanged files of the current commit, like the test
-/// data of a Git tool. The checkout around it then covers its content.
+/// Whether a bare repository consists only of unchanged files of the current commit,
+/// like the test data of a Git tool. The checkout around it then covers its content.
 fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
-    let spec = |path: &Path| -> Result<_> {
+    // In the root of a checkout, the other files belong to the checkout.
+    let parts: &[&str] = if dir == checkout {
+        &["HEAD", "objects", "packed-refs", "refs", "reftable"]
+    } else {
+        &[""]
+    };
+    let mut specs = vec![std::ffi::OsString::from("--")];
+    for part in parts {
         let mut spec = std::ffi::OsString::from(":(literal)");
-        spec.push(path.strip_prefix(checkout)?);
-        Ok(spec)
+        spec.push(dir.strip_prefix(checkout)?.join(part));
+        specs.push(spec);
+    }
+    let run = |args: &[&str]| {
+        let args = args.iter().map(OsStr::new);
+        let args: Vec<_> = args.chain(specs.iter().map(|s| s.as_os_str())).collect();
+        checkout_git(checkout, &args)
     };
-    let run = |args: &[&str], spec: &OsStr| {
-        let mut all: Vec<_> = args.iter().map(OsStr::new).collect();
-        all.extend([OsStr::new("--"), spec]);
-        checkout_git(checkout, &all)
-    };
-    let status = [
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-        "--ignored",
-    ];
-    Ok(!run(&["ls-files"], &spec(&dir.join("HEAD"))?)?.is_empty()
-        && run(&status, &spec(dir)?)?.is_empty())
+    let files = run(&["ls-files", "--stage"])?;
+    // A symbolic link can lead to data that is not committed.
+    let complete = !files.is_empty() && !files.lines().any(|file| file.starts_with("120000 "));
+    Ok(complete
+        && run(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+        ])?
+        .is_empty())
 }
 
 /// Return the relative paths of this repository's nested worktrees that can move with it.
