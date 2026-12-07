@@ -297,28 +297,73 @@ impl Evaluation {
             return Ok(false);
         }
         let external = || now.trees.iter().filter(|t| t.external);
+        let force = |t: &Tree| t.dirty && flag(a, "include-dirty");
+        for t in external() {
+            check_worktree(&self.repo.path, &t.path, force(t))?;
+        }
         for path in external().map(|t| &t.path).chain([&self.repo.path]) {
             platform::ensure_unused(path)?;
         }
         for t in external() {
-            remove_worktree(
-                &self.repo.path,
-                &t.path,
-                t.dirty && flag(a, "include-dirty"),
-            )?;
+            remove_worktree(&self.repo.path, &t.path, force(t))?;
         }
         platform::remove_tree(&self.repo.path)?;
         layout::invalidate()?;
         Ok(true)
     }
 }
+/// The refusals of `git worktree remove`, for systems where Git must not delete the files.
+fn check_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    if platform::GIT_DELETES_LINKS {
+        return Ok(());
+    }
+    let records = crate::worktrees::records(repo)?;
+    let record = records.iter().skip(1).find(|record| record.path == path);
+    let path = path.display();
+    let record = record.with_context(|| format!("{path} is not a linked worktree"))?;
+    ensure!(!record.locked, "Refusing to remove locked worktree {path}");
+    if force {
+        return Ok(());
+    }
+    let index = crate::git::checkout_bytes(&record.path, &["ls-files", "--stage", "-z"])?;
+    ensure!(
+        !index
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.starts_with(b"160000 ")),
+        "Refusing to remove worktree {path}: it contains submodules"
+    );
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    ensure!(
+        git(&record.path, &status)?.is_empty(),
+        "Refusing to remove worktree {path}: it contains uncommitted changes"
+    );
+    Ok(())
+}
+
 fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    if !platform::GIT_DELETES_LINKS {
+        check_worktree(repo, path, force)?;
+        // Git then finds no folder and only drops the registration. It has done so since
+        // 2.18, so its own way to delete files never matters.
+        platform::remove_tree(path)
+            .with_context(|| format!("Cannot delete all of {}", path.display()))?;
+    }
     let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
     if force {
         args.push(OsStr::new("--force"));
     }
     args.extend([OsStr::new("--"), path.as_os_str()]);
     crate::git::checkout_git(repo, &args)?;
+    ensure!(
+        matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        "Git no longer knows the worktree {}, but the folder still exists",
+        path.display()
+    );
     Ok(())
 }
 

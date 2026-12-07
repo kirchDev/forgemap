@@ -120,6 +120,11 @@ fn line(path: &Path) -> String {
     format!("{}\n", path.display())
 }
 
+fn junction(link: &Path, target: &Path) {
+    let mut mklink = Command::new("cmd");
+    text(mklink.args(["/c", "mklink", "/J"]).args([link, target]), 0);
+}
+
 /// Let everyone change a file or directory, or take that back.
 fn share(path: &Path, shared: bool) {
     let change: &[&str] = if shared {
@@ -379,18 +384,75 @@ fn deletion_removes_read_only_files_and_keeps_link_targets() {
     set_readonly(&repo.join("file"));
     set_readonly(&repo.join(".git/HEAD"));
     fs::write(repo.join(".git/info/exclude"), "junction\n").unwrap();
-    text(
-        Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .args([&repo.join("junction"), &kept]),
-        0,
-    );
+    junction(&repo.join("junction"), &kept);
     // From inside the checkout, which Windows would otherwise keep.
     let mut delete = f.forgemap();
     delete.current_dir(&repo);
     text(delete.args(["delete", "team/tool", "--yes"]), 0);
     assert!(!repo.exists());
     assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "keep");
+}
+
+/// Git for Windows before 2.54 empties the target of a junction in a worktree. Later
+/// versions leave the junction behind. Both report success.
+#[test]
+fn removing_a_worktree_deletes_junctions_and_not_their_targets() {
+    let external = ["--include-worktrees", "--yes"];
+    for (command, args) in [
+        ("worktree", &["remove", "topic", "--yes"][..]),
+        ("delete", &["team/tool", external[0], external[1]]),
+        ("cleanup", &["--days", "0", external[0], external[1]]),
+    ] {
+        let f = Fixture::new();
+        let repo = f.repo("team/tool");
+        let kept = f.dir.path().join("kept");
+        fs::create_dir_all(kept.join("deep")).unwrap();
+        fs::write(kept.join("file"), "keep").unwrap();
+        fs::write(kept.join("deep/file"), "keep").unwrap();
+        fs::write(repo.join(".git/info/exclude"), "node_modules\n").unwrap();
+        let tree = f.dir.path().join("external");
+        let path = tree.to_str().unwrap();
+        f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+        let nested = tree.join("packages/app/node_modules/@scope");
+        fs::create_dir_all(&nested).unwrap();
+        junction(&tree.join("node_modules"), &kept);
+        junction(&nested.join("linked"), &kept);
+
+        // What Git itself refuses still stops everything.
+        let run = || {
+            let mut run = f.forgemap();
+            run.current_dir(&repo).arg(command).args(args);
+            run.output().unwrap()
+        };
+        let refused = || {
+            let out = run();
+            assert!(tree.join("file").is_file() && repo.is_dir(), "{out:?}");
+            assert!(tree.join("node_modules/file").is_file(), "{out:?}");
+        };
+        f.git(&repo, &["worktree", "lock", path]);
+        refused();
+        f.git(&repo, &["worktree", "unlock", path]);
+        fs::write(tree.join("file"), "changed").unwrap();
+        refused();
+        f.git(&tree, &["checkout", "-q", "file"]);
+
+        let out = run();
+        assert!(out.status.success(), "{out:?}");
+        assert!(tree.symlink_metadata().is_err(), "{command}");
+        for file in ["file", "deep/file"] {
+            let text = fs::read_to_string(kept.join(file));
+            assert_eq!(text.unwrap(), "keep", "{command}");
+        }
+        if command == "worktree" {
+            let mut list = f.command("git");
+            list.current_dir(&repo)
+                .args(["worktree", "list", "--porcelain"]);
+            let (list, _) = text(&mut list, 0);
+            assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+        } else {
+            assert!(!repo.exists(), "{command}");
+        }
+    }
 }
 
 #[test]

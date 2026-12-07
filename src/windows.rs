@@ -59,6 +59,10 @@ pub const PROTECT: &str = "remove the write access of other users and groups wit
 pub const REPLACES_RUNNING_PROGRAM: bool = false;
 
 fn absolute(name: &str) -> Option<PathBuf> {
+    /// Whether `git worktree remove` deletes links to folders and not what they lead to.
+    /// Before 2.54, Git for Windows empties the target of a junction. Later versions leave
+    /// the junction behind and still report success.
+    pub const GIT_DELETES_LINKS: bool = false;
     env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

@@ -23,6 +23,8 @@ pub const NO_HOME: &str = "HOME is unset or not an absolute path";
 pub const PROTECT: &str = "run `chmod go-w` on";
 /// Whether a package manager can replace forgemap while it runs.
 pub const REPLACES_RUNNING_PROGRAM: bool = true;
+/// Whether `git worktree remove` deletes links to folders and not what they lead to.
+pub const GIT_DELETES_LINKS: bool = true;
 
 pub fn home() -> Option<PathBuf> {
     env::var_os("HOME")
