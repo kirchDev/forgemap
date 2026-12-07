@@ -169,6 +169,12 @@ fn storable(name: &str) -> bool {
 
 /// Refuse names that the system cannot store.
 pub fn check_names(path: &Path) -> Result<()> {
+    // `D:code` depends on the current directory of drive D, and `a:b` is read alike.
+    ensure!(
+        path.has_root() || !matches!(path.components().next(), Some(Component::Prefix(_))),
+        "Windows cannot store the name {:?}. Write a \\ after the drive, or choose another name",
+        path.display().to_string()
+    );
     for part in path.components() {
         if let Component::Normal(name) = part {
             let name = name.to_string_lossy();
@@ -291,6 +297,7 @@ fn read_available(pipe: &mut (impl Read + AsRawHandle), into: &mut Vec<u8>) -> i
 /// Collect everything a program writes until it exits. A background process can
 /// hold the pipes open and keep writing, so the end of the streams is not awaited.
 pub fn collect(command: &mut Command) -> io::Result<Output> {
+    keep_streams();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -398,7 +405,12 @@ impl Group {
 /// Let a program outlive this process and its console.
 pub fn detach(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    // A shell that reads the output of forgemap would otherwise wait for the program too.
+    keep_streams();
+}
+
+/// A new process inherits every open handle that allows it. A shell that reads the output
+/// of forgemap would then also wait for processes that stay in the background.
+fn keep_streams() {
     for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         // SAFETY: an invalid handle only makes the call fail.
         unsafe { SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0) };
