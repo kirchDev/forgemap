@@ -37,7 +37,13 @@ That's it. Every repo lands at a predictable `<root>/<forge.dir>/<namespace…>/
 
 ## 📦 Install & run
 
-After the first native release, install a signed standalone binary with curl and minisign, or install with Cargo. The [distribution guide](docs/distribution.md#installation) documents supported platforms and release verification.
+On macOS and Linux, install with Homebrew.
+
+```bash
+brew install kirchdev/tap/forgemap
+```
+
+You can also install a signed standalone binary with curl and minisign, or use Cargo or npm. The [distribution guide](docs/distribution.md#installation) documents supported platforms and release verification.
 
 With curl and minisign on PATH, set `commit` to the trusted full release commit SHA and `version` to the matching numeric version.
 
@@ -74,7 +80,7 @@ forgemap clone kirchDev/laravel-pbac     # any slug form works: owner/repo, forg
 forgemap cd laravel                      # fuzzy match → jump in; bare `forgemap cd` opens a picker
 ```
 
-Already installed? `forgemap self-update` checks the registry, tells you which package manager owns the install, and asks before running its update command.
+Already installed? `forgemap self-update` checks for a new version, tells you which package manager owns the install, and asks before running its update command.
 
 `forgemap cd` resolves the slug, walks/picks across your cloned repos, and actually changes directory because the shell wrapper from `shell-init` intercepts it before the binary runs. The wrapper also changes directory for `forgemap wt [branch]`. Use `forgemap cd owner/repo@branch` to jump directly to a linked checkout. Hacking on forgemap itself? See [CONTRIBUTING.md → Trying the CLI locally](CONTRIBUTING.md#trying-the-cli-locally).
 
@@ -283,9 +289,9 @@ forgemap self-update --json          # machine-readable: current, latest, instal
 forgemap self-update --yes           # non-interactive (scripts)
 ```
 
-Standalone installations verify the release signatures and replace the executable atomically. A Cargo install uses Cargo. An npm-family install can keep its package manager or switch interactively to a verified standalone binary. `--yes` keeps the current install method. Development builds, project-local packages, ephemeral caches, unknown layouts and unwritable installations report a blocker.
+Standalone installations verify the release signatures and replace the executable atomically. A Cargo install uses Cargo. A Homebrew install uses `brew`, and its files are never replaced directly. An npm-family install can keep its package manager or switch interactively to a verified standalone binary. `--yes` keeps the current install method. Development builds, project-local packages, ephemeral caches, unknown layouts and unwritable installations report a blocker.
 
-The npm family (including Volta) checks the npm registry. Standalone and Cargo installs check GitHub Releases. See [updating a native installation](docs/distribution.md#updating-a-native-installation) for version selection and switching channels.
+The npm family (including Volta) checks the npm registry. Standalone and Cargo installs check GitHub Releases. Homebrew installs check the formula in the [tap](https://github.com/kirchDev/homebrew-tap). See [updating a native installation](docs/distribution.md#updating-a-native-installation) for version selection and switching channels.
 
 Interactive commands can show a cached update notice on stderr once per day. A detached process refreshes the cache under `$XDG_CACHE_HOME/forgemap` (default `~/.cache/forgemap`). Set `FORGEMAP_NO_UPDATE_CHECK=1` or `NO_UPDATE_NOTIFIER=1` to disable both the notice and background refresh.
 

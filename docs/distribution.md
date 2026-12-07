@@ -6,6 +6,7 @@ The last TypeScript release is v0.14.0. Before upgrading a TypeScript or JavaScr
 
 After the first native release, choose one of these channels.
 
+- `brew install kirchdev/tap/forgemap` installs the release binary from [kirchDev/homebrew-tap](https://github.com/kirchDev/homebrew-tap) on macOS and Linux, x64 and arm64. The full name makes Homebrew trust this formula alone. Homebrew checks the archive against the SHA-256 in the formula. It does not check the minisign signature, so the release workflow verifies the signatures before it writes the checksums. Bash and fish completion come with the formula. Run `forgemap shell-init --install` for zsh completion and `forgemap cd`.
 - `npm install -g forgemap` installs the JS launcher and the exact-version optional binary for your OS and CPU. Keep optional dependencies enabled. Linux and macOS support x64 and arm64. Linux binaries link statically against musl. No npm install script runs.
 - `cargo binstall --only-signed --strategies crate-meta-data forgemap` uses the crate's release URL and embedded minisign public key. Add `--version '=X.Y.Z'` to select an exact version.
 - `cargo install --locked forgemap` builds from the crate and its lockfile.
@@ -27,11 +28,13 @@ GitHub Releases carries the four archives, the configuration schema, the install
 
 ### Updating a native installation
 
-Run `forgemap self-update --check` to look up the version for this installation. Global npm, pnpm, yarn, bun and Volta use the npm registry. Standalone and Cargo installs use GitHub Releases. `--json` reports the owner, blocker, command and version. `--check` and `--json` exit 1 when an update is available.
+Run `forgemap self-update --check` to look up the version for this installation. Global npm, pnpm, yarn, bun and Volta use the npm registry. Standalone and Cargo installs use GitHub Releases. Homebrew installs use the formula in the tap, so a release is offered once `brew` can install it. `--json` reports the owner, blocker, command and version. `--check` and `--json` exit 1 when an update is available.
 
 On a terminal the npm-family prompt offers a standalone install in `~/.local/bin`, an update with the current manager, and cancellation. The switch installs the exact registry version and verifies the signed manifest, archive and executable before removing the managed package. Put the destination on PATH first. With `--yes` the updater keeps the current install method. An unattended update requires `--yes`. A manager must install and report the requested version, including when a release-age policy applies.
 
 `--print` is offline. With a cached target it prints the pinned manager command. With no cached target it prints `forgemap self-update --yes`, which resolves and pins the version when run. Use `--force` to allow a downgrade. A standalone update stages the checked binary beside its destination and renames it into place. A custom `install.sh --dir` includes a hidden hard link identifying the install to the updater.
+
+A Homebrew install is recognised by its place in the Cellar, under any prefix. `self-update` proposes `brew update && brew upgrade kirchdev/tap/forgemap` and runs it after you confirm or with `--yes`. It first asks the `brew` on PATH whether it owns the running install. `self-update` never writes to the Cellar itself. forgemap v0.15.0 does not know Homebrew yet: its `self-update` changes nothing and reports that the install layout was not recognised. Run the `brew` command yourself to leave that version.
 
 ### Differences from v0.14.0
 
@@ -49,6 +52,7 @@ During the Rust port, `dev` keeps its release-owned npm version and manifest at 
 2. Arrange protected `npm` and `crates-io` environments with infrastructure. Configure the npm trusted publisher for **each** of `forgemap`, `@kirchdev/forgemap-linux-x64`, `@kirchdev/forgemap-linux-arm64`, `@kirchdev/forgemap-darwin-x64`, and `@kirchdev/forgemap-darwin-arm64`. Bind each to GitHub owner `kirchDev`, repository `forgemap`, workflow `release.yml`, and environment `npm`. Bind the crate `forgemap` to the same owner, repository and workflow and the `crates-io` environment. Confirm name ownership and arrange the registries' first-package bootstrap where required. Keep long-lived registry tokens out of CI.
 3. Preserve the breaking-change commit when promoting. Release-please uses the Rust strategy and bumps the npm manifest with Cargo. Its draft release keeps the previous public latest available while artifacts are prepared.
 4. For a failed publication, rerun **failed jobs of the same workflow run** within the signed artifact's 30-day retention. The npm job packs the signed artifact of that run, and both registry jobs skip a version the registry already holds. The npm launcher goes last. A release that is already public stops the assets job for maintainer inspection.
+5. The `homebrew` job commits the new version and checksums to `main` of [kirchDev/homebrew-tap](https://github.com/kirchDev/homebrew-tap) as the kirchDev Release App, with a token limited to that repository's contents. The app must be installed on the tap and allowed to push to its `main`. The job downloads the public archives and verifies them against `minisign.pub`. A failure marks the run red and leaves the npm and crates.io jobs alone. Rerun the failed job to repair it. A rerun changes nothing when the tap already carries this version or a newer one. CI in the tap then audits and installs the formula.
 
 ## Distribution review evidence
 
