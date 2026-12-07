@@ -4961,6 +4961,58 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.cli("worktree", "add", "settings", cwd=repo)
         self.assertTrue((repo / ".worktrees/settings/.git").exists())
 
+    def test_new_worktrees_do_not_leave_the_repository_through_its_links(self):
+        self.tool("gh", "exit 0")
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
+        repo = self.repo("hub/team/api", "git@github.com:team/api.git")
+        outside = self.root / "outside"
+        exclude = repo / ".git/info/exclude"
+        before = exclude.read_text() if exclude.exists() else None
+        for dir, name, branch in (
+            (".worktrees", ".worktrees", "topic"), ("a/b", "a", "topic"), ("a/b", "a/b", "topic"),
+            ("a", "a/team", "team/topic"), ("a", "a/topic", "topic"), (str(repo / "a"), "a", "topic"),
+        ):
+            for missing in (False, True):
+                with self.subTest(dir=dir, name=name, missing=missing):
+                    self.placement(".", "hub", worktrees={"dir": dir})
+                    outside.mkdir()
+                    link = repo / name
+                    link.parent.mkdir(exist_ok=True)
+                    link_dir(link, outside)
+                    if missing:
+                        outside.rmdir()
+                    out = self.cli("worktree", "add", branch, cwd=repo, code=1)
+                    self.assertIn("leads out of the repository", out.stderr)
+                    self.assertEqual(missing, not outside.exists())
+                    self.assertEqual(self.git(repo, "branch", "--list", branch), "")
+                    self.assertEqual(exclude.read_text() if exclude.exists() else None, before)
+                    if not missing:
+                        self.assertEqual(list(outside.iterdir()), [])
+                        outside.rmdir()
+                    link.unlink()
+                    if link.parent != repo:
+                        link.parent.rmdir()
+
+    def test_worktrees_can_use_links_inside_and_outside_the_repository(self):
+        self.tool("gh", "exit 0")
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
+        disk = self.root / "disk"
+        (disk / "hub").mkdir(parents=True)
+        link_dir(self.root / "linked", disk)
+        repo = self.repo("disk/hub/team/api", "git@github.com:team/api.git")
+        (repo / "inner").mkdir()
+        link_dir(repo / "link", repo / "inner")
+        (disk / "checkouts").mkdir()
+        link_dir(self.root / "checkouts", disk / "checkouts")
+        for i, (dir, place) in enumerate((
+            (".worktrees", repo / ".worktrees"), ("link", repo / "inner"),
+            ("../beside", repo.parent / "beside"), (str(self.root / "checkouts"), disk / "checkouts"),
+        )):
+            with self.subTest(dir=dir):
+                self.placement("linked", "hub", worktrees={"dir": dir})
+                self.cli("worktree", "add", f"team/topic{i}", cwd=self.root / "linked/hub/team/api")
+                self.assertTrue((place / f"team/topic{i}/.git").exists())
+
     def linked_homes(self):
         """Give the home directory hidden links, and yield each with its target."""
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")

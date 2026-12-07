@@ -1,5 +1,5 @@
 use crate::{
-    config::{Loaded, strarg},
+    config::{Loaded, link_out_of, strarg},
     git::{checkout_bytes, checkout_git, checkout_path, git},
     layout::{self, Repo},
     platform,
@@ -467,6 +467,19 @@ fn exclude_dir(repo: &Path, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A worktree leaves the repository only where the config says so.
+fn check_links(repo: &Path, dest: &Path) -> Result<()> {
+    if let Some(link) = link_out_of(repo, dest) {
+        bail!(
+            "Cannot create a worktree at {}: the link {} leads out of the repository. \
+             Remove the link, or set worktrees.dir to the folder that you want",
+            dest.display(),
+            link.display()
+        );
+    }
+    Ok(())
+}
+
 fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     ensure!(
@@ -508,7 +521,9 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         None
     };
     let directory = worktree_dir(ctx, repo)?;
-    ctx.check_placement(&directory.join(branch))?;
+    let configured = directory.join(branch);
+    ctx.check_placement(&configured)?;
+    check_links(&repo.path, &configured)?;
     let metadata = git_common(&repo.path)?;
     let ancestor = directory
         .ancestors()
@@ -525,12 +540,8 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         "Cannot create a worktree inside Git metadata"
     );
     let dest = platform::native(directory.join(branch));
-    let parent = dest
-        .ancestors()
-        .find(|p| p.exists())
-        .context("Missing checkout parent")?;
     ensure!(
-        platform::canonicalize(parent)?.starts_with(&directory),
+        link_out_of(&directory, &dest).is_none(),
         "Branch path leaves the configured worktree directory"
     );
     exclude_dir(&platform::canonicalize(&repo.path)?, &directory)?;
@@ -546,6 +557,7 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         .or(start.as_ref())
         .map_or(branch, String::as_str);
     args.extend([OsStr::new("--"), dest.as_os_str(), OsStr::new(reference)]);
+    check_links(&repo.path, &configured)?;
     checkout_git(&repo.path, &args)?;
     eprintln!("Created worktree at {}", dest.display());
     Ok(dest)
