@@ -456,6 +456,35 @@ fn removing_a_worktree_deletes_junctions_and_not_their_targets() {
     }
 }
 
+/// forgemap deletes the files itself, so it looks for other repositories once more after
+/// its last question to Git.
+#[test]
+fn a_repository_that_appears_late_keeps_its_worktree() {
+    for (command, args) in [
+        ("worktree", ["remove", "topic", "--yes"]),
+        ("delete", ["team/tool", "--include-worktrees", "--yes"]),
+    ] {
+        let f = Fixture::new();
+        let repo = f.repo("team/tool");
+        fs::write(repo.join(".git/info/exclude"), "vendor/\n").unwrap();
+        let tree = f.dir.path().join("external");
+        let path = tree.to_str().unwrap();
+        f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+        f.tool(
+            "git",
+            r#"PATH=${PATH#*:}
+case "$*" in *--ignore-submodules=none*) git init -q --bare vendor/tool ;; esac
+exec git "$@""#,
+        );
+        let mut run = f.forgemap();
+        run.current_dir(&repo).arg(command).args(args);
+        let (_, error) = text(&mut run, 1);
+        assert!(error.contains("another repository or checkout"), "{error}");
+        assert!(tree.join("vendor/tool/HEAD").is_file() && tree.join("file").is_file());
+        assert!(repo.is_dir());
+    }
+}
+
 #[test]
 fn a_checkout_in_use_is_not_deleted_in_part() {
     let f = Fixture::new();

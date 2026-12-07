@@ -298,6 +298,7 @@ impl Evaluation {
             return Ok(false);
         }
         let external = || now.trees.iter().filter(|t| t.external);
+        let inspected: Vec<_> = now.trees.iter().map(|t| t.path.clone()).collect();
         let force = |t: &Tree| t.dirty && flag(a, "include-dirty");
         for t in external() {
             check_worktree(&self.repo.path, &t.path, force(t))?;
@@ -306,7 +307,12 @@ impl Evaluation {
             platform::ensure_unused(path)?;
         }
         for t in external() {
-            remove_worktree(&self.repo.path, &t.path, force(t))?;
+            remove_worktree(&self.repo.path, &t.path, force(t), &inspected)?;
+        }
+        if !platform::GIT_DELETES_LINKS {
+            // The tests for use and the worktrees above can take a while.
+            let root = platform::canonicalize(&self.repo.path)?;
+            crate::worktrees::ensure_removable(&root, &inspected)?;
         }
         platform::remove_tree(&self.repo.path)?;
         layout::invalidate()?;
@@ -345,10 +351,11 @@ fn gone(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+fn remove_worktree(repo: &Path, path: &Path, force: bool, inspected: &[PathBuf]) -> Result<()> {
     // The folder is already gone if it was in another worktree.
     if !platform::GIT_DELETES_LINKS && !gone(path) {
         check_worktree(repo, path, force)?;
+        crate::worktrees::ensure_removable(path, inspected)?;
         // Git then finds no folder and only drops the registration. Every version that
         // forgemap works with does so: `worktree list -z` needs 2.36.
         platform::remove_tree(path)
@@ -449,7 +456,7 @@ pub fn remove_checkout(
     )? {
         let dirty = evaluate_target()?;
         platform::ensure_unused(&selected.path)?;
-        remove_worktree(&repo.path, &selected.path, dirty)?;
+        remove_worktree(&repo.path, &selected.path, dirty, &[])?;
         layout::invalidate()?;
         removed = true;
     }
