@@ -113,6 +113,7 @@ forgemap clone https://github.com/foo/bar --ssh   # SSH remote, whatever form th
 forgemap clone owner/a https://github.com/owner/b git@gitlab.com:group/c.git   # several at once, 4 in parallel
 forgemap clone owner/a owner/b --sequential   # one at a time, prompts allowed
 forgemap clone owner/a --branch next   # check out another branch, one repo only
+forgemap clone owner/a --submodules     # also fetch submodules, recursively
 
 forgemap cd kirchDev/laravel-pbac        # exact slug → direct cd
 forgemap cd laravel                      # fuzzy single match → direct cd
@@ -212,7 +213,7 @@ forgemap cleanup --days 540          # idle threshold in days (default 365)
 forgemap cleanup --include-dirty --include-unpushed --include-stashed   # also delete repos with local-only work (lost!)
 ```
 
-A repo is only deleted when it is idle for `--days`+ days (by last **local** commit), has a clean working tree, has nothing unpushed, has no stashed work, **and** its remote still exists — so everything removed is provably backed up. Repos without a remote (or with a gone/unreachable one) are never touched; empty owner directories left behind are pruned automatically. Both deletion commands inspect linked worktrees for uncommitted changes and detached HEADs for unpushed commits. External worktrees require `--include-worktrees`, which removes them through Git. Dirty or unpushed work still requires its own override. An unreadable worktree blocks deletion. Deletion needs an explicit typed `yes` (or `--yes`).
+A repo is only deleted when it is idle for `--days`+ days (by last **local** commit), has a clean working tree, has nothing unpushed, has no stashed work, **and** its remote still exists — so everything removed is provably backed up. Repos without a remote (or with a gone/unreachable one) are never touched; empty owner directories left behind are pruned automatically. Both deletion commands inspect linked worktrees for uncommitted changes and detached HEADs for unpushed commits. External worktrees require `--include-worktrees`, which removes them through Git. Dirty or unpushed work still requires its own override. An unreadable worktree blocks deletion. So does submodule data, which no flag overrides. Deletion needs an explicit typed `yes` (or `--yes`).
 
 ### Drop one repo — `delete`
 

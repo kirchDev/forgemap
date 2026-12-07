@@ -406,13 +406,25 @@ fn needed_prompt(output: &str) -> bool {
     .any(|message| output.contains(message))
 }
 
-/// Run a clone without letting its output mix with the other workers'.
 fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
+    eprintln!("Cloning {label}");
+    let (success, output) = captured(cmd, label, ssh)?;
+    ensure!(
+        success || !needed_prompt(&output),
+        "Clone failed. It may need a password, passphrase or host key confirmation: \
+         run it again with --sequential to answer prompts"
+    );
+    ensure!(success, "Clone failed");
+    Ok(())
+}
+
+/// Run a command without letting its output mix with the other workers'.
+/// Returns whether it succeeded, and its output.
+fn captured(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<(bool, String)> {
     use std::io::{Read, Seek, Write};
     refuse_prompts(cmd, ssh);
-    eprintln!("Cloning {label}");
     // A file instead of a pipe: an SSH connection kept open in the background
-    // would hold the pipe and block the worker after the clone is done.
+    // would hold the pipe and block the worker after the command is done.
     let mut file = tempfile::tempfile()?;
     let status = cmd
         .stdin(Stdio::null())
@@ -422,20 +434,14 @@ fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<
     file.rewind()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let output = String::from_utf8_lossy(&bytes);
+    let output = String::from_utf8_lossy(&bytes).into_owned();
     let block: String = output
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with("Cloning into '"))
         .map(|line| format!("{label}: {line}\n"))
         .collect();
     std::io::stderr().lock().write_all(block.as_bytes())?;
-    ensure!(
-        status.success() || !needed_prompt(&output),
-        "Clone failed. It may need a password, passphrase or host key confirmation: \
-         run it again with --sequential to answer prompts"
-    );
-    ensure!(status.success(), "Clone failed");
-    Ok(())
+    Ok((status.success(), output))
 }
 
 /// Create the missing parents of a destination. Returns the folders this call
@@ -479,6 +485,32 @@ fn require_branch(repo: &Repo, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fetch the submodules of a new checkout, at the commits it records. A failure
+/// keeps the checkout, and cloning again would skip it, so the error names the
+/// Git command that finishes the job.
+fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
+    const ARGS: [&str; 4] = ["submodule", "update", "--init", "--recursive"];
+    let label = repo.qualified();
+    let mut cmd = checkout_command(&repo.path)?;
+    cmd.args(ARGS);
+    let fetched = match io {
+        CloneIo::Terminal => cmd
+            .stdout(Stdio::from(std::io::stderr()))
+            .status()?
+            .success(),
+        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh)?.0,
+    };
+    ensure!(
+        fetched,
+        "Cannot fetch the submodules of {label}. The checkout stays at {}. \
+         To retry, run: git -C '{}' {}",
+        repo.path.display(),
+        repo.path.display().to_string().replace('\'', r"'\''"),
+        ARGS.join(" ")
+    );
+    Ok(())
+}
+
 pub fn clone_one(
     ctx: &Loaded,
     s: &str,
@@ -488,6 +520,7 @@ pub fn clone_one(
 ) -> Result<Repo> {
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
     let branch = strarg(a, "branch");
+    let submodules = flag(a, "submodules");
     let verify_path = mode == CloneMode::Single || crate::output::structured(a);
     let parsed = layout::parse(s)?;
     let r = parsed.resolve(ctx)?;
@@ -518,6 +551,9 @@ pub fn clone_one(
         eprintln!("Already cloned at {}", r.path.display());
         if let Some(branch) = branch {
             eprintln!("The branch was not switched to {branch}");
+        }
+        if submodules {
+            eprintln!("The submodules were not fetched");
         }
         return Ok(r);
     }
@@ -573,8 +609,11 @@ pub fn clone_one(
     }
     layout::invalidate()?;
     eprintln!("Cloned {}", r.qualified());
-    if verify_path {
+    if verify_path || submodules {
         verify_clone_path(ctx, &r)?;
+    }
+    if submodules {
+        fetch_submodules(&r, io)?;
     }
     Ok(r)
 }

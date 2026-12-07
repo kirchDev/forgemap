@@ -1641,6 +1641,102 @@ git -C "$dir" remote set-url origin "https://{host}/$slug.git"
         self.assertFalse((self.root / "called").exists())
         self.assertFalse(repos.exists())
 
+    def submodule_forges(self):
+        """Three forges serving app -> lib -> inner, and broken with a missing submodule."""
+        # The quote and the space check that the printed Git command can be pasted.
+        repos = self.root / "dev's repos"
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(repos), "forges": {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"},
+            "plain": {"type": "git", "host": "git.example", "dir": "plain"},
+        }}))
+        served = self.root / "served"
+        commits = {"locked": "1" * 40}
+        for name, child in (("inner", None), ("lib", "inner"), ("app", "lib"), ("broken", "locked")):
+            repo = self.repo(f"served/{name}")
+            if child:
+                (repo / ".gitmodules").write_text(
+                    f'[submodule "{child}"]\npath = {child}\nurl = git@git.example:team/{child}.git\n'
+                )
+                self.git(repo, "add", ".gitmodules")
+                self.git(repo, "update-index", "--add", "--cacheinfo", f"160000,{commits[child]},{child}")
+                self.git(repo, "commit", "-qm", f"add {child}")
+            commits[name] = self.git(repo, "rev-parse", "HEAD")
+        # The branch of a submodule moves on after its parent recorded a commit.
+        for name in ("inner", "lib"):
+            self.git(served / name, "commit", "-qm", "later", "--allow-empty")
+        for name, host in (("gh", "github.com"), ("glab", "lab.example")):
+            self.tool(name, f"""git clone -- "{served}/${{3##*/}}" "$4" || exit 1
+git -C "$4" remote set-url origin "https://{host}/$3.git"
+""")
+        self.tool("ssh", f"""for last; do :; done
+name=${{last##*/}}
+exec git-upload-pack "{served}/${{name%%.git*}}" """)
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        return repos, commits
+
+    def test_clone_fetches_recorded_submodules_recursively_on_every_forge(self):
+        repos, commits = self.submodule_forges()
+
+        def check(path):
+            self.assertEqual(self.git(path / "lib", "rev-parse", "HEAD"), commits["lib"])
+            self.assertEqual(self.git(path / "lib/inner", "rev-parse", "HEAD"), commits["inner"])
+            self.assertEqual(self.git(path, "status", "--porcelain"), "")
+
+        slugs = [f"{forge}:team/app" for forge in ("hub", "lab", "plain")]
+        for slug in slugs:
+            with self.subTest(slug=slug):
+                path = repos / slug.replace(":", "/")
+                self.assertEqual(self.cli("clone", slug, "--submodules").stdout, f"{path}\n")
+                check(path)
+        shutil.rmtree(repos)
+        for args in ([], ["--sequential"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli("clone", *slugs, "--submodules", *args).stdout, "")
+                for slug in slugs:
+                    check(repos / slug.replace(":", "/"))
+                shutil.rmtree(repos)
+        self.cli("clone", "--list", "--submodules", code=2)
+
+    def test_clone_leaves_submodules_alone_without_the_flag_and_in_existing_clones(self):
+        repos, _ = self.submodule_forges()
+        path = repos / "hub/team/app"
+        self.assertNotIn("submodules", self.cli("clone", "hub:team/app").stderr)
+        out = self.cli("clone", "hub:team/app", "--submodules")
+        self.assertEqual(out.stdout, f"{path}\n")
+        self.assertIn("The submodules were not fetched", out.stderr)
+        self.assertEqual(list((path / "lib").iterdir()), [])
+        self.assertFalse((path / ".git/modules").exists())
+
+    def test_failed_submodule_keeps_the_checkout_and_names_the_git_command(self):
+        repos, commits = self.submodule_forges()
+        path = repos / "lab/team/broken"
+        retry = None
+        for slugs in (["lab:team/broken"], ["hub:team/app", "lab:team/broken", "plain:team/app"]):
+            with self.subTest(slugs=slugs):
+                out = self.cli("clone", *slugs, "--submodules", "--format=json", code=1)
+                rows = json.loads(out.stdout)
+                index = slugs.index("lab:team/broken")
+                self.assertEqual([i for i, row in enumerate(rows) if "error" in row], [index])
+                error = rows[index]["error"]
+                self.assertIn("submodules of lab:team/broken", error)
+                self.assertIn(f"The checkout stays at {path}.", error)
+                self.assertIn(error, out.stderr)
+                self.assertIn("1 clone(s) failed", out.stderr)
+                self.assertEqual(self.git(path, "rev-parse", "HEAD"), commits["broken"])
+                retry = error.split("To retry, run: ")[1]
+                shutil.rmtree(path)
+        for forge in ("hub", "plain"):
+            inner = repos / forge / "team/app/lib/inner"
+            self.assertEqual(self.git(inner, "rev-parse", "HEAD"), commits["inner"])
+
+        self.cli("clone", "lab:team/broken", "--submodules", code=1)
+        locked = self.repo("served/locked")
+        self.git(path, "update-index", "--cacheinfo",
+                 f"160000,{self.git(locked, 'rev-parse', 'HEAD')},locked")
+        subprocess.run(retry, shell=True, check=True, env=self.env, capture_output=True)
+        self.assertTrue((path / "locked/.git").is_file())
+
     def test_clone_enters_existing_gitlab_checkout_with_different_origin_casing(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
             "lab": {"dir": "lab", "type": "gitlab", "host": "gitlab.example"},

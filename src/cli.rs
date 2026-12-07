@@ -421,7 +421,7 @@ fn create() -> Command {
 fn clone() -> Command {
     Command::new("clone").about("Clone one or more repos into the local layout, or discover uncloned repos")
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL — several, space-separated, are cloned in parallel").num_args(1..).conflicts_with_all(["all","forge","namespace","owned","filter","archived","no-forks"]))
-.arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential"]))
+.arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules"]))
 .arg(flag("all","Clone all filtered repositories without the picker"))
 .arg(flag("yes","Skip confirmation for --all").requires("all"))
 .arg(option("forge","Discover repositories on this forge only"))
@@ -431,6 +431,7 @@ fn clone() -> Command {
 .arg(flag("archived","Include archived repositories in discovery"))
 .arg(flag("no-forks","Omit forks from discovery"))
 .arg(option("branch","Check out this branch instead of the default one (exactly one repo)").value_parser(clap::builder::NonEmptyStringValueParser::new()))
+.arg(flag("submodules","Also fetch the submodules of every new clone, recursively"))
 .arg(option("concurrency","Number of parallel clones (default: 4)"))
 .arg(flag("sequential","Clone one repo at a time and allow prompts (overrides --concurrency)"))
 .arg(flag("ssh","Clone every repo over SSH, overriding the configured protocol"))

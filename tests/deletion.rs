@@ -210,3 +210,92 @@ fn incomplete_worktree_inspections_cannot_be_overridden() {
         assert!(!String::from_utf8_lossy(&delete.stdout).contains("cannot inspect worktree"));
     }
 }
+
+#[test]
+fn submodule_data_blocks_deletion_and_cleanup_until_it_is_gone() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    let refused = |owner: &Path| {
+        let reason = format!("submodule data in {}", owner.display());
+        let delete = f.cli(&[
+            "delete",
+            "github:tools/parent",
+            "--yes",
+            "--include-worktrees",
+            "--include-dirty",
+            "--include-unpushed",
+            "--include-stashed",
+        ]);
+        assert_eq!(delete.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&delete.stderr);
+        assert!(
+            err.contains(&format!("Refusing to delete — {reason}")),
+            "{err}"
+        );
+        let cleanup = f.cli(&["cleanup", "--no-cache", "--yes", "--include-worktrees"]);
+        assert!(cleanup.status.success());
+        let out = String::from_utf8_lossy(&cleanup.stdout);
+        assert!(
+            out.contains("1 idle repo(s) kept") && out.contains(&reason),
+            "{out}"
+        );
+        assert!(repo.is_dir());
+    };
+
+    // The submodule keeps its own .git directory, so the parent's .git has no data.
+    let lib = repo.join("lib");
+    fs::create_dir(&lib).unwrap();
+    f.git(&lib, &["init", "-q", "-b", "main"]);
+    f.git(&lib, &["commit", "--allow-empty", "-qm", "Local only"]);
+    fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"lib\"]\npath = lib\nurl = https://github.com/tools/lib.git\n",
+    )
+    .unwrap();
+    f.git(&repo, &["add", "."]);
+    f.git(&repo, &["commit", "-qm", "Add lib"]);
+    f.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    refused(&repo);
+
+    f.git(&repo, &["submodule", "--quiet", "init"]);
+    f.git(&repo, &["submodule", "--quiet", "absorbgitdirs"]);
+    assert!(lib.join(".git").is_file());
+    refused(&repo);
+
+    f.git(&repo, &["submodule", "--quiet", "deinit", "lib"]);
+    assert!(!lib.join(".git").exists());
+    refused(&repo);
+
+    // A linked worktree has submodule data of its own.
+    let external = f.dir.path().join("external");
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            external.to_str().unwrap(),
+        ],
+    );
+    let linked = repo.join(".git/worktrees/external/modules");
+    fs::rename(repo.join(".git/modules"), &linked).unwrap();
+    refused(&external);
+
+    // Empty folders left after removing the data hold no work.
+    fs::remove_dir_all(linked.join("lib")).unwrap();
+    fs::remove_dir(&linked).unwrap();
+    fs::create_dir_all(repo.join(".git/modules/nested")).unwrap();
+    let delete = f.cli(&[
+        "delete",
+        "github:tools/parent",
+        "--yes",
+        "--include-worktrees",
+    ]);
+    assert!(
+        delete.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delete.stderr)
+    );
+    assert!(!repo.exists());
+}

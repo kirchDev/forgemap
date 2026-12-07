@@ -1,6 +1,6 @@
 use crate::{
     config::{Loaded, flag, strarg},
-    git::{git, remote},
+    git::{checkout_bytes, checkout_path, git, remote},
     layout::{self, Repo},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -8,7 +8,8 @@ use clap::ArgMatches;
 use std::{
     ffi::OsStr,
     fs,
-    io::{IsTerminal, Write},
+    io::{ErrorKind, IsTerminal, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -22,6 +23,7 @@ struct Tree {
     inspection_failed: bool,
     dirty: bool,
     detached: bool,
+    submodules: bool,
 }
 struct Evaluation {
     repo: Repo,
@@ -77,9 +79,60 @@ impl Tree {
                 &["log", "HEAD", "--not", "--remotes", "-1", "--format=%H"],
             )?
             .is_empty();
+        self.submodules = has_submodules(p)?;
         Ok(())
     }
 }
+
+/// Whether a checkout has a populated submodule, or Git data of one that was
+/// deinitialized or belongs to another branch. Both can hold commits that exist
+/// nowhere else.
+fn has_submodules(checkout: &Path) -> Result<bool> {
+    let modules = checkout_path(
+        checkout,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "modules",
+        ],
+    )?;
+    if exists(&modules)? && contains_file(&modules)? {
+        return Ok(true);
+    }
+    // A submodule can also keep its Git directory in the working tree.
+    let index = checkout_bytes(checkout, &["ls-files", "--stage", "-z"])?;
+    for entry in index.split(|byte| *byte == 0) {
+        if entry.starts_with(b"160000 ") {
+            let tab = entry.iter().position(|byte| *byte == b'\t');
+            let path = &entry[tab.context("Invalid index entry")? + 1..];
+            if exists(&checkout.join(OsStr::from_bytes(path)).join(".git"))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Removing submodule data by hand can leave empty folders, which hold no work.
+fn contains_file(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || contains_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn evaluate(repo: Repo, cutoff: Option<i64>) -> Result<Option<Evaluation>> {
     let p = &repo.path;
     if git(p, &["rev-parse", "--is-inside-work-tree"])
@@ -170,6 +223,12 @@ impl Evaluation {
             return Some(format!(
                 "prunable worktree {}; run git worktree prune",
                 tree.path.display()
+            ));
+        }
+        let submodules = paths(|t| t.submodules);
+        if !submodules.is_empty() {
+            return Some(format!(
+                "submodule data in {submodules}, which may hold commits that exist nowhere else"
             ));
         }
         if !flag(a, "include-worktrees") {
