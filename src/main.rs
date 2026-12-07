@@ -5,6 +5,7 @@ mod create;
 use forgemap::config;
 mod delete;
 mod discovery;
+mod fork;
 mod git;
 mod import;
 mod inspect;
@@ -44,6 +45,7 @@ fn run() -> Result<()> {
         "move" => moves::run(&profile::load(a)?, a),
         "import" => import::run(a),
         "create" => create::run(&profile::load(a)?, a),
+        "fork" => fork::run(&profile::load(a)?, a),
         "clone" => git::clone_repos(&profile::load(a)?, a),
         "status" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "status"),
         "status" => git::statuses(&profile::load(a)?, a),

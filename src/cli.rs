@@ -24,6 +24,7 @@ pub fn command() -> Command {
         .subcommand(create())
         .subcommand(completion())
         .subcommand(delete())
+        .subcommand(fork())
         .subcommand(import())
         .subcommand(info())
         .subcommand(list())
@@ -438,6 +439,19 @@ fn create() -> Command {
         ))
         .arg(flag("readme", "Initialize with a README").conflicts_with("template"))
         .arg(flag("no-clone", "Create only the remote repository"))
+        .arg(option("config", "Path to the forgemap config").value_parser(value_parser!(PathBuf)))
+}
+
+fn fork() -> Command {
+    Command::new("fork")
+        .about(
+            "Fork a repository into your namespace and clone the fork into the configured layout",
+        )
+        .arg(
+            Arg::new("slug")
+                .help("Repository to fork (same forms as clone)")
+                .required(true),
+        )
         .arg(option("config", "Path to the forgemap config").value_parser(value_parser!(PathBuf)))
 }
 

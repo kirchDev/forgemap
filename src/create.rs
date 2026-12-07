@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{
     fs,
     io::ErrorKind,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -59,11 +59,11 @@ fn github(forge: &Forge, slug: &str, a: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn encoded(path: &str) -> String {
+pub fn encoded(path: &str) -> String {
     url::form_urlencoded::byte_serialize(path.as_bytes()).collect()
 }
 
-fn api(forge: &Forge, endpoint: &str) -> Result<Command> {
+pub fn api(forge: &Forge, endpoint: &str) -> Result<Command> {
     let mut cmd = git::adapter(forge)?;
     cmd.args(["api", endpoint]);
     // glab 1.x rejects ports in --hostname; GITLAB_HOST selects such instances.
@@ -73,15 +73,18 @@ fn api(forge: &Forge, endpoint: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn response(mut cmd: Command) -> Result<Value> {
-    let out = git::network(&mut cmd).context("Cannot run glab api")?;
+pub fn response(mut cmd: Command) -> Result<Value> {
+    decode(git::network(&mut cmd).context("Cannot run the forge API client")?)
+}
+
+pub fn decode(out: Output) -> Result<Value> {
     if !out.status.success() {
         let detail = serde_json::from_slice::<Value>(&out.stdout)
             .ok()
             .and_then(|v| v.get("message").cloned())
             .map(|v| v.to_string())
             .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned());
-        bail!("GitLab API request failed ({}) {detail}", out.status);
+        bail!("API request failed ({}) {detail}", out.status);
     }
     Ok(serde_json::from_slice(&out.stdout)?)
 }

@@ -89,7 +89,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, clone, cd, path, list, pick, open, sync/status, stats, import, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, stats, import, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
 
 ### Create a repository
 
@@ -99,6 +99,14 @@ forgemap create lab:team/sub/tool --template builtin:rails --internal
 ```
 
 Create defaults to private and clones into the configured layout. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#create-a-repository) for templates and remote-only creation.
+
+### Fork a repository
+
+```sh
+forgemap fork github:team/tool           # clones your fork, adds the original as `upstream`
+```
+
+An existing fork is reused. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#fork-a-repository).
 
 ### Clone & jump
 

@@ -1789,6 +1789,164 @@ esac
         self.assertNotIn("DELETE", calls)
         self.assertFalse((self.root / "lab/team/demo").exists())
 
+    def fork_github(self):
+        """A GitHub double. $HOME/fork.json is the fork on the forge, once it exists."""
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", """
+echo "$*" >> "$HOME/calls"
+missing() { echo "gh: $1" >&2; exit 1; }
+case "$*" in
+    *"--method POST"*) cp "$HOME/new.json" "$HOME/fork.json"; cat "$HOME/fork.json";;
+    "api user "*) echo '{"login":"Me"}';;
+    "api repos/"[Tt]"eam/tool "*) echo '{"id":1,"full_name":"Team/tool"}';;
+    "api repos/Me/own "*) echo '{"id":5,"full_name":"Me/own"}';;
+    *"/commits?per_page=1"*)
+        [ -e "$HOME/ready" ] || { touch "$HOME/ready"; missing "Git Repository is empty. (HTTP 409)"; }
+        echo '[]';;
+    "api repos/Me/"*) cat "$HOME/fork.json" 2>/dev/null || missing "Not Found (HTTP 404)";;
+    "repo clone "*)
+        [ ! -e "$HOME/offline" ] || exit 1
+        git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git";;
+    *) exit 99;;
+esac
+""")
+        self.fork_json("new.json")
+
+    def fork_json(self, file, parent=1, name="Me/tool"):
+        (self.home / file).write_text(json.dumps(
+            {"id": 2, "full_name": name, "parent": {"id": parent}}
+        ))
+
+    def test_fork_github_clones_the_fork_and_reuses_it(self):
+        self.fork_github()
+        original = self.repo("comGithub/Team/tool", "https://github.com/Team/tool.git")
+        before = (original / ".git/config").read_bytes()
+        target = self.root / "comGithub/Me/tool"
+        self.assertEqual(self.cli("fork", "team/tool").stdout, f"{target}\n")
+        self.assertEqual(self.git(target, "remote", "get-url", "origin"), "git@github.com:Me/tool.git")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "git@github.com:Team/tool.git")
+        calls = (self.home / "calls").read_text()
+        self.assertEqual(calls.count("/commits?"), 2)
+        self.assertEqual(calls.count("api repos/Team/tool/forks --hostname github.com --method POST"), 1)
+
+        out = self.cli("fork", "https://github.com/team/tool", "--format", "json")
+        self.assertEqual(json.loads(out.stdout), {"path": str(target)})
+        self.git(target, "remote", "remove", "upstream")
+        self.cli("fork", "team/tool")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "git@github.com:Team/tool.git")
+        calls = (self.home / "calls").read_text()
+        self.assertEqual(calls.count("POST"), 1)
+        self.assertEqual(calls.count("repo clone"), 1)
+        self.assertEqual((original / ".git/config").read_bytes(), before)
+
+    def test_fork_refuses_other_repositories_and_remotes(self):
+        self.fork_github()
+        calls = self.home / "calls"
+        fork = self.home / "fork.json"
+        target = self.root / "comGithub/Me/tool"
+
+        self.assertIn("forgemap clone github:Me/own", self.cli("fork", "Me/own", code=1).stderr)
+        self.fork_json("fork.json", parent=9)
+        self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
+        fork.unlink()
+
+        self.repo("comGithub/Me/tool", "https://github.com/Team/tool.git")
+        self.assertIn("does not match", self.cli("fork", "team/tool", code=1).stderr)
+        self.git(target, "remote", "set-url", "origin", "https://github.com/me/tool.git")
+        self.git(target, "remote", "add", "upstream", "https://github.com/else/tool.git")
+        config = (target / ".git/config").read_bytes()
+        self.assertIn("Remote upstream", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertEqual((target / ".git/config").read_bytes(), config)
+        self.assertNotIn("POST", calls.read_text())
+        shutil.rmtree(target)
+
+        # GitHub answers with the account's fork of another repository in the network.
+        self.fork_json("new.json", parent=9, name="Me/renamed")
+        self.assertIn("another repository", self.cli("fork", "team/tool", code=1).stderr)
+        self.assertNotIn("repo clone", calls.read_text())
+
+        for kind in ["git", "gitea", "codeberg"]:
+            (self.root / "forgemap.config.json").write_text(json.dumps({
+                "forges": {"other": {"type": kind, "dir": "repos", "host": "git.example"}},
+            }))
+            self.assertIn(kind, self.cli("fork", "other:org/demo", code=1).stderr)
+
+    def test_fork_keeps_a_finished_fork_and_shows_how_to_retry(self):
+        self.fork_github()
+        offline = self.home / "offline"
+        offline.touch()
+        out = self.cli("fork", "team/tool", code=1)
+        self.assertIn("github:Me/tool stays on the forge", out.stderr)
+        self.assertIn("forgemap fork github:Team/tool", out.stderr)
+        self.assertEqual(out.stdout, "")
+        offline.unlink()
+        self.cli("fork", "github:Team/tool")
+        calls = (self.home / "calls").read_text()
+        self.assertEqual(calls.count("POST"), 1)
+        self.assertNotIn("DELETE", calls)
+
+    def test_fork_keeps_the_ssh_account_of_the_input(self):
+        self.fork_github()
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"github": {
+                "type": "github", "dir": "comGithub", "host": "github.com", "aliases": ["work"],
+            }},
+        }))
+        offline = self.home / "offline"
+        offline.touch()
+        out = self.cli("fork", "git@work:team/tool.git", code=1)
+        self.assertIn("forgemap fork git@work:Team/tool.git", out.stderr)
+        offline.unlink()
+        self.cli("fork", "git@work:team/tool.git")
+        target = self.root / "comGithub/Me/tool"
+        self.assertEqual(self.git(target, "remote", "get-url", "origin"), "git@work:Me/tool.git")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "git@work:Team/tool.git")
+
+    def test_fork_gitlab_waits_for_the_copy_and_finds_a_renamed_fork(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"lab": {"type": "gitlab", "dir": "lab", "host": "git.example"}},
+        }))
+        self.tool("glab", """
+test "$GITLAB_HOST" = git.example || exit 98
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    *"--method POST"*) echo '{"id":2,"path_with_namespace":"me/tool"}';;
+    "api user "*) echo '{"username":"me"}';;
+    "api projects/team%2Fsub%2Ftool "*) echo '{"id":1,"path_with_namespace":"team/sub/tool"}';;
+    "api projects/1/forks?owned=true"*) cat "$HOME/forks";;
+    "api projects/me%2F"*) cat "$HOME/status"; echo '{"import_status":"finished"}' > "$HOME/status";;
+    "repo clone "*)
+        git init -q "$4" && git -C "$4" remote add origin "https://git.example/$3.git" &&
+        git -C "$4" remote add upstream https://git.example/team/sub/tool.git;;
+    *) exit 99;;
+esac
+""")
+        forks = self.home / "forks"
+        status = self.home / "status"
+        calls = self.home / "calls"
+        forks.write_text('[{"id":3,"path_with_namespace":"group/tool"}]')
+        status.write_text('{"import_status":"failed"}')
+        out = self.cli("fork", "lab:team/sub/tool", code=1)
+        self.assertIn("status failed", out.stderr)
+        self.assertIn("forgemap fork lab:team/sub/tool", out.stderr)
+        self.assertFalse((self.root / "lab/me").exists())
+        calls.unlink()
+
+        status.write_text('{"import_status":"started"}')
+        target = self.root / "lab/me/tool"
+        self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout, f"{target}\n")
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"),
+                         "https://git.example/team/sub/tool.git")
+        self.assertIn("api projects/team%2Fsub%2Ftool/fork --hostname git.example --method POST",
+                      calls.read_text())
+        self.assertEqual(calls.read_text().count("api projects/me%2Ftool "), 2)
+        calls.unlink()
+
+        forks.write_text('[{"id":3,"path_with_namespace":"group/tool"},{"id":4,"path_with_namespace":"me/renamed"}]')
+        self.assertEqual(self.cli("fork", "lab:team/sub/tool").stdout,
+                         f"{self.root / 'lab/me/renamed'}\n")
+        self.assertNotIn("POST", calls.read_text())
+
     def test_single_clone_prints_the_checkout_path(self):
         self.cli("config", "init")
         repo = self.repo("comGithub/team/present", "git@github.com:team/present.git")

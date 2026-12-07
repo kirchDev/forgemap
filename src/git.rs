@@ -253,7 +253,7 @@ pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
     Ok(Some(canonical))
 }
 /// Verify a single clone before offering its path for navigation.
-fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
+pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
     let path = &repo.path;
     // From the checkout root, --show-prefix adds an empty line after "true".
     let location = checkout_git(
@@ -321,7 +321,7 @@ fn alias_clone_target(
     Ok(format!("{endpoint}{path}"))
 }
 
-fn alias_prefix(input: &str) -> Result<String> {
+pub fn alias_prefix(input: &str) -> Result<String> {
     if input.trim().starts_with("ssh://") {
         let mut url = url::Url::parse(input.trim())?;
         let _ = url.set_password(None);
