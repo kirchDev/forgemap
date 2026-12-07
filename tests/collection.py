@@ -588,6 +588,29 @@ fi""")
         self.cli("profile", "apply", "--yes")
         self.assertEqual(self.git(repo, "config", "user.name"), "Two")
 
+    def test_profile_apply_keeps_generated_files_private(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "profiles": {"p": {"user.name": "One"}}, "defaultForge": "f",
+            "forges": {"f": {"type": "git", "host": "forge.test", "dir": "f", "profile": "p"}}}))
+        base = self.home / ".config/forgemap"
+        self.addCleanup(os.umask, os.umask(0))
+        self.cli("profile", "apply", "--yes")
+        for path in (base, base / "git"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        active = (base / "git/current").resolve()
+        for path in (base / "git", base):
+            path.chmod(0o775)
+            out = self.cli("profile", "apply", "--yes", code=1)
+            self.assertIn(f"{path} is writable by other users", out.stderr)
+            self.assertEqual((base / "git/current").resolve(), active)
+            path.chmod(0o755)
+        self.cli("profile", "apply", "--yes")
+        self.assertEqual((base / "git").stat().st_mode & 0o777, 0o700)
+        shutil.rmtree(base / "git")
+        base.chmod(0o775)
+        self.cli("profile", "apply", "--yes", code=1)
+        self.assertFalse((base / "git").exists())
+
     def test_named_wrapper_completes_nested_commands_and_flags(self):
         (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
         script = """
