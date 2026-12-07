@@ -4197,7 +4197,6 @@ exec {git} "$@" """)
         if not WINDOWS:
             self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
-    @unittest.skipIf(WINDOWS, "Unix file modes")
     def test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories(self):
         self.backup_config()
         self.repo("hub/team/api", "git@github.com:team/api.git")
@@ -4206,13 +4205,13 @@ exec {git} "$@" """)
         target = self.root / "repos.json"
         original = target.read_bytes()
         for folder in (self.root / "lab", self.root / "lab/group/sub"):
-            for mode in (0o444, 0o000, 0o111):
+            for mode in (0,) if WINDOWS else (0o444, 0o000, 0o111):
                 with self.subTest(folder=folder.name, mode=oct(mode)):
                     self.deny(folder, mode)
                     out = self.cli("backup", "repos.json", code=1)
-                    self.assertRegex(out.stderr, f"Cannot read {re.escape(str(folder))}/?: ")
+                    self.assertRegex(out.stderr, rf"Cannot read {re.escape(str(folder))}[/\\]?: ")
                     self.assertEqual(target.read_bytes(), original)
-                folder.chmod(0o755)
+                self.allow(folder)
         self.cli("backup", "repos.json")
         self.assertEqual(target.read_bytes(), original)
 
@@ -5061,7 +5060,18 @@ exec /usr/bin/git "$@"
             return sum(files.values())
         return int(subprocess.check_output(["du", "-sk", path], text=True).split()[0]) * 1024
 
+    def allow(self, path):
+        if WINDOWS:
+            subprocess.check_output(["icacls", path, "/remove:d", "*S-1-1-0"])
+        else:
+            path.chmod(0o755)
+
     def deny(self, path, mode=0):
+        if WINDOWS:
+            # For the folder and everything in it: list, start, and read the attributes.
+            subprocess.check_output(["icacls", path, "/deny", "*S-1-1-0:(OI)(CI)(RD,X,RA,REA)"])
+            self.addCleanup(self.allow, path)
+            return
         original = path.stat().st_mode
         path.chmod(mode)
         self.addCleanup(path.chmod, original)
