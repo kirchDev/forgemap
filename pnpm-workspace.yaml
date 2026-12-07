@@ -18,8 +18,3 @@ strictPeerDependencies: false
 
 # Use pnpm's isolated node_modules linker layout.
 nodeLinker: isolated
-
-allowBuilds:
-  esbuild: true
-overrides:
-  forgemap: 'link:'

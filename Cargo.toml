@@ -1,0 +1,59 @@
+[package]
+name = "forgemap"
+version = "0.14.0"
+edition = "2024"
+description = "Manage local repositories grouped by forge and namespace"
+repository = "https://github.com/kirchDev/forgemap"
+include = [
+  "/src/*.rs",
+  "/src/shell/*",
+  "/benches/*.rs",
+  "/build.rs",
+  "/Cargo.lock",
+  "/README.md",
+  "/LICENSE",
+  "/minisign.pub"
+]
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
+dialoguer = "0.12"
+indexmap = { version = "2", features = ["serde"] }
+flate2 = "1"
+libc = "0.2"
+minisign-verify = "0.3"
+sha2 = "0.11"
+same-file = "1"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+nucleo-matcher = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+rusqlite = { version = "0.39", features = ["bundled"] }
+url = "2"
+yaml-edit = "0.3.6"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.signing]
+algorithm = "minisign"
+pubkey = "RWRMjvTj3cu1Frih5D4u4rY328gfVMxtlmRGNa+4onyKK2RpDAekUNp3"
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+
+[[bench]]
+name = "scan"
+harness = false

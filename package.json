@@ -10,84 +10,40 @@
     "gh",
     "git",
     "github",
-    "nodejs",
     "repository-management"
   ],
-  "homepage": "https://github.com/TitusKirch/forgemap#readme",
+  "homepage": "https://github.com/kirchDev/forgemap#readme",
   "bugs": {
-    "url": "https://github.com/TitusKirch/forgemap/issues"
+    "url": "https://github.com/kirchDev/forgemap/issues"
   },
   "license": "MIT",
   "author": "Titus Kirch <titus.kirch@kirch.dev>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/TitusKirch/forgemap.git"
+    "url": "git+https://github.com/kirchDev/forgemap.git"
   },
-  "bin": {
-    "forgemap": "./dist/bin/forgemap.mjs"
-  },
-  "files": [
-    "dist"
-  ],
   "type": "module",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs"
-    },
-    "./config": {
-      "types": "./dist/config/define.d.ts",
-      "import": "./dist/config/define.mjs"
-    }
-  },
-  "publishConfig": {
-    "access": "public",
-    "provenance": true
-  },
+  "private": true,
   "scripts": {
-    "build": "vite build",
-    "dev": "vite build --watch",
-    "lint": "oxlint . --deny-warnings",
-    "lint:fix": "oxlint . --fix --deny-warnings",
+    "build": "cargo build --locked --release",
+    "check": "pnpm format && pnpm rustfmt && pnpm lint && pnpm test",
+    "check:fix": "cargo fmt && pnpm format:fix",
     "format": "oxfmt --check .",
     "format:fix": "oxfmt .",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage",
-    "bench": "node --experimental-strip-types bench/scan.ts",
-    "check": "pnpm lint && pnpm format",
-    "check:fix": "pnpm lint:fix && pnpm format:fix",
-    "taze": "taze",
-    "taze:w": "taze -w",
-    "prepare": "husky",
-    "prepublishOnly": "pnpm build"
-  },
-  "dependencies": {
-    "c12": "^3.3.4",
-    "citty": "^0.2.2",
-    "consola": "^3.4.2",
-    "defu": "^6.1.7",
-    "fuse.js": "^7.5.0",
-    "magicast": "^0.5.5",
-    "pathe": "^2.0.3",
-    "yaml": "^2.9.1"
+    "rustfmt": "cargo fmt --check",
+    "lint": "cargo clippy --locked --all-targets -- -D warnings",
+    "typecheck": "cargo check --locked --all-targets",
+    "test": "cargo test --locked",
+    "test:coverage": "mkdir -p coverage && cargo llvm-cov --locked --lcov --output-path coverage/lcov.info --fail-under-lines 78",
+    "bench": "cargo bench --locked --bench scan",
+    "prepare": "husky"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
-    "@commitlint/types": "^21.2.3",
-    "@types/node": "^26.6.6",
-    "@vitest/coverage-v8": "^5.1.1",
-    "forgemap": "link:.",
     "husky": "^9.1.7",
     "lint-staged": "^17.6.1",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
-    "taze": "^21.3.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "oxfmt": "0.79.0"
   },
   "engines": {
     "node": ">=24"

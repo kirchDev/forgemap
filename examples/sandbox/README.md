@@ -7,16 +7,15 @@ except this file, the config, and the seed script.
 ## Setup
 
 ```bash
-chmod +x examples/sandbox/seed.sh
-./examples/sandbox/seed.sh
+bash examples/sandbox/seed.sh
 ```
 
-That creates a handful of empty directories so `search` and `path` have
+That creates a handful of local Git repositories so `list` and `path` have
 something to find:
 
 ```
 examples/sandbox/
-├── forgemap.config.ts
+├── forgemap.config.yaml
 ├── comGithub/
 │   ├── TitusKirch/{forgemap, envprism}
 │   ├── kirchDev/{laravel-pbac, forgemap-php}
@@ -28,36 +27,18 @@ examples/sandbox/
 
 ## Make the CLI runnable
 
-Pick one of the following depending on how much setup you want.
-
-### Option 1: Global link + shell wrapper (recommended)
-
-This gives you `forgemap` everywhere on `PATH`, plus `forgemap cd <slug>`
-actually changing directory. Steps in [CONTRIBUTING.md → Trying the CLI
-locally](../../CONTRIBUTING.md#trying-the-cli-locally); short form:
+From the project root, build the binary and put it on the current shell's path.
 
 ```bash
-pnpm setup                     # one-time, then re-source ~/.zshrc
-pnpm build
-pnpm link --global .           # answer Y to the node_modules prompt
-eval "$(forgemap shell-init)"  # add to ~/.zshrc for permanence
+cargo build --locked
+export PATH="$PWD/target/debug:$PATH"
+eval "$(forgemap shell-init)"
 ```
-
-### Option 2: Direct invocation, no install
-
-```bash
-cd examples/sandbox
-node ../../dist/bin/forgemap.mjs search forgemap
-```
-
-Works for every subcommand, but `cd` won't actually change directory
-(that's the whole reason for shell-init — see the binary's error
-message when you try it).
 
 ## Try it
 
 From inside `examples/sandbox/` (so the walk-up config discovery picks
-the local `forgemap.config.ts`):
+the local `forgemap.config.yaml`):
 
 ```bash
 cd examples/sandbox
@@ -69,14 +50,14 @@ forgemap path kirchDev/laravel-pbac
 forgemap path vanilla:team-platform/api
 forgemap path https://github.com/vercel/next.js
 
-forgemap search forgemap           # matches both forgemap repos
-forgemap search kirch              # matches kirchDev/*
-forgemap search etl                # matches team-data/etl
-forgemap search team --format slug
+forgemap list forgemap           # matches both forgemap repos
+forgemap list kirch              # matches kirchDev/*
+forgemap list etl                # matches team-data/etl
+forgemap list team --format slug
 
 forgemap status                    # branch / dirty / ahead / behind / last commit
 forgemap status --format json      # machine-readable
-forgemap sync                      # git fetch in parallel; harmless on empty dirs
+forgemap sync                      # fetch the configured remotes
 
 # With shell-init sourced:
 forgemap cd laravel                # single match → cd straight in
@@ -84,7 +65,7 @@ forgemap cd kirch                  # multiple → picker
 forgemap cd                        # no arg → picker over all repos
 forgemap open kirchDev/forgemap-php   # opens in OS file manager
 
-# git-type forge (vanilla) — these dirs are empty, but the URL builder works:
+# git-type forge (vanilla) — cloning contacts the configured host:
 forgemap clone vanilla:foo/bar               # default SSH per forge config
 forgemap clone --https vanilla:foo/bar       # override to HTTPS for this call
 ```

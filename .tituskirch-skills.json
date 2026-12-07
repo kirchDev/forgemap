@@ -55,7 +55,8 @@
     "tracker": "github",
     "cap": 10,
     "branch": "branch:dev",
-    "parallel": false,
+    "parallel": true,
+    "concurrency": 3,
     "labels": {
       "ready": "ai: ready",
       "working": "ai: working",

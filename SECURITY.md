@@ -19,7 +19,7 @@ Once `1.0.0` is released, this table will be updated to reflect the supported ma
 
 Use one of the following private channels:
 
-1. **GitHub Private Vulnerability Reporting** (preferred): open a private advisory at <https://github.com/TitusKirch/forgemap/security/advisories/new>.
+1. **GitHub Private Vulnerability Reporting** (preferred): open a private advisory at <https://github.com/kirchDev/forgemap/security/advisories/new>.
 2. **Email**: [titus.kirch@kirch.dev](mailto:titus.kirch@kirch.dev). PGP available on request.
 
 Please include:
@@ -49,8 +49,8 @@ In scope:
 
 Out of scope:
 
-- Vulnerabilities in upstream dependencies (Node.js, `gh`, git itself) — report those to their respective maintainers.
-- Misconfiguration in the user's environment (e.g. overly permissive `~/.config/forgemap/config.json`).
+- Vulnerabilities in upstream dependencies (Rust crates, Node.js in the npm launcher, `gh`, Git itself) — report those to their respective maintainers.
+- Misconfiguration in the user's environment (e.g. overly permissive `~/.config/forgemap/forgemap.config.json`).
 - Issues that require an already-compromised host system.
 
 ## Credit

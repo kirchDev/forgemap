@@ -14,13 +14,41 @@
       "description": "Forge alias used for unqualified slugs."
     },
     "protocol": { "$ref": "#/$defs/protocol" },
+    "worktrees": { "$ref": "#/$defs/worktrees" },
+    "profiles": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-zA-Z0-9._-]+$" },
+      "additionalProperties": { "$ref": "#/$defs/profile" }
+    },
+    "allowUnsafeKeys": {
+      "$ref": "#/$defs/profile",
+      "description": "Exact Git key and value pairs authorized in the user-level forgemap config."
+    },
     "forges": {
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/forge" }
     }
   },
   "$defs": {
+    "profile": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
     "protocol": { "enum": ["ssh", "https"] },
+    "worktrees": {
+      "type": "object",
+      "required": ["dir"],
+      "additionalProperties": false,
+      "properties": { "dir": { "type": "string", "minLength": 1 } }
+    },
+    "namespace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktrees": { "$ref": "#/$defs/worktrees" },
+        "profile": { "type": "string" }
+      }
+    },
     "forge": {
       "type": "object",
       "required": ["type", "host", "dir"],
@@ -28,7 +56,27 @@
       "properties": {
         "type": { "enum": ["github", "gitlab", "git", "gitea", "codeberg"] },
         "host": { "type": "string" },
+        "webBase": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "description": "HTTPS base URL for opening a plain Git forge in a browser."
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9._][a-zA-Z0-9._-]*$"
+          },
+          "description": "Explicit SSH host aliases for this forge."
+        },
         "dir": { "type": "string" },
+        "profile": { "type": "string" },
+        "worktrees": { "$ref": "#/$defs/worktrees" },
+        "namespaces": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/namespace" }
+        },
         "protocol": { "$ref": "#/$defs/protocol" }
       }
     }

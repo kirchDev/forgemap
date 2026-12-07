@@ -1,0 +1,263 @@
+use crate::{
+    config::{Loaded, flag},
+    git, layout, moves,
+};
+use anyhow::{Result, bail};
+use clap::ArgMatches;
+use serde_json::{Value, json};
+use std::{env, path::Path, process::Command};
+
+pub fn info(a: &ArgMatches) -> Result<()> {
+    let config = match Loaded::load(a) {
+        Ok(ctx) => {
+            json!({"source":ctx.source,"file":ctx.file.as_deref().and_then(Path::to_str),"root":ctx.root()?.to_str(),"forges":ctx.cfg.forges.iter().map(|(k,f)|json!({"name":k,"type":f.kind,"dir":f.dir})).collect::<Vec<_>>(),"error":null})
+        }
+        Err(e) => {
+            json!({"source":"error","file":null,"root":null,"forges":[],"error":e.to_string()})
+        }
+    };
+    let version = env!("FORGEMAP_VERSION");
+    let exe = env::current_exe()?;
+    let build = if version.contains("-dev.") {
+        "linked"
+    } else {
+        "release"
+    };
+    let data = json!({"version":version,"build":{"kind":build},"binary":{"invoked":env::args_os().next().as_deref().and_then(|s| s.to_str()),"resolved":exe.to_str()},"config":config});
+    if flag(a, "json") || crate::output::structured(a) {
+        crate::output::report(a, data)
+    } else {
+        println!(
+            "forgemap v{version} ({build})\n  binary    {}\n  config    {}\n  root      {}",
+            exe.display(),
+            config["file"].as_str().unwrap_or("none"),
+            config["root"].as_str().unwrap_or("unknown")
+        );
+        if let Some(e) = config["error"].as_str() {
+            eprintln!("{e}");
+        }
+        Ok(())
+    }
+}
+pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let mut checks = vec![];
+    let mut push = |name: &str, severity: &str, message: String| {
+        checks.push(json!({"name":name,"severity":severity,"message":message}))
+    };
+    for (name, f) in &ctx.cfg.forges {
+        let (s, m) = if !["git", "gitlab", "github", "codeberg", "gitea"].contains(&f.kind.as_str())
+        {
+            ("fail", format!("unknown type \"{}\"", f.kind))
+        } else if f.host.trim().is_empty() {
+            ("fail", "host is empty".into())
+        } else if f.dir.trim().is_empty() {
+            ("fail", "dir is empty".into())
+        } else {
+            ("ok", format!("{} at {}", f.kind, f.host))
+        };
+        push(&format!("forge \"{name}\""), s, m);
+    }
+    let def = &ctx.cfg.default_forge;
+    if ctx.cfg.forges.contains_key(def) {
+        push("defaultForge", "ok", format!("→ {def}"))
+    } else {
+        push(
+            "defaultForge",
+            "fail",
+            format!("\"{def}\" is not in forges"),
+        )
+    }
+    let root = ctx.root()?.display().to_string();
+    if ctx.root()?.exists() {
+        push("root directory", "ok", root)
+    } else {
+        push(
+            "root directory",
+            "fail",
+            format!("{root} does not exist (mkdir -p it or fix root in config)"),
+        )
+    }
+    for (cmd, kind, url) in [
+        ("git", "", "https://git-scm.com/"),
+        ("gh", "github", "https://cli.github.com/"),
+        ("glab", "gitlab", "https://gitlab.com/gitlab-org/cli"),
+    ] {
+        let mut targets = ctx
+            .cfg
+            .forges
+            .iter()
+            .filter(|(_, f)| kind.is_empty() || f.kind == kind)
+            .peekable();
+        if targets.peek().is_none() {
+            continue;
+        }
+        let present = env::var_os("PATH")
+            .is_some_and(|p| env::split_paths(&p).any(|p| p.join(cmd).is_file()));
+        let name = format!("{cmd} CLI");
+        if !present {
+            push(&name, "fail", format!("install from {url}"));
+            continue;
+        }
+        push(&name, "ok", "on PATH".into());
+        if flag(a, "fix") {
+            continue;
+        }
+        if cmd == "gh" {
+            if git::success(Command::new("gh").args(["auth", "status"]).output()) {
+                push("gh auth", "ok", "authenticated".into())
+            } else {
+                push(
+                    "gh auth",
+                    "warn",
+                    "not logged in — run `gh auth login`".into(),
+                )
+            }
+        }
+        if cmd == "glab" {
+            for (alias, f) in targets {
+                let name = format!("glab auth ({alias})");
+                if git::success(
+                    git::adapter(f)?
+                        .args(["auth", "status", "--hostname", &f.host])
+                        .output(),
+                ) {
+                    push(&name, "ok", format!("authenticated at {}", f.host))
+                } else {
+                    push(
+                        &name,
+                        "warn",
+                        format!(
+                            "not logged in — run `glab auth login --hostname {}`",
+                            f.host
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    let layout = layout::scan(ctx)?;
+    for warning in crate::profile::validate(ctx, &layout.repos) {
+        push("Git profiles", "warn", warning);
+    }
+    let n = layout.repos.len();
+    let mut count = format!("{n} repo{}", if n == 1 { "" } else { "s" });
+    if layout.hints.is_empty() {
+        push("layout", "ok", count)
+    } else {
+        count += &format!(
+            "; {}",
+            layout
+                .hints
+                .iter()
+                .take(5)
+                .map(|(p, s)| format!("{} {s}", p.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if layout.hints.len() > 5 {
+            count += &format!(" (+{} more)", layout.hints.len() - 5);
+        }
+        push("layout", "warn", count)
+    }
+    let mut plans = vec![];
+    for repo in &layout.repos {
+        if let Err(err) = moves::verify_checkout_root(&repo.path) {
+            push(
+                "origin layout",
+                "fail",
+                format!("Cannot inspect {}: {err:#}", repo.path.display()),
+            );
+            continue;
+        }
+        if moves::linked(repo) {
+            continue;
+        }
+        let message = match moves::plan(ctx, repo, false) {
+            Ok(None) => continue,
+            Ok(Some(p)) => {
+                let reason = if repo.qualified().eq_ignore_ascii_case(&p.to.qualified()) {
+                    "case-only mismatch"
+                } else {
+                    "folder disagrees with origin"
+                };
+                let detail = format!(
+                    "{}: {reason}; expected {}",
+                    repo.path.display(),
+                    p.to.path.display()
+                );
+                plans.push(p);
+                detail
+            }
+            Err(err) => format!("{}: {err}", repo.path.display()),
+        };
+        push("origin layout", "warn", message);
+    }
+    let mut destinations = std::collections::HashMap::new();
+    for p in &plans {
+        *destinations.entry(p.to.path.clone()).or_insert(0) += 1;
+    }
+    plans.retain(|p| {
+        if destinations[&p.to.path] == 1 {
+            true
+        } else {
+            push(
+                "origin layout",
+                "warn",
+                format!(
+                    "{}: multiple checkouts target {}",
+                    p.from.path.display(),
+                    p.to.path.display()
+                ),
+            );
+            false
+        }
+    });
+    if flag(a, "fix") && !plans.is_empty() {
+        for p in &plans {
+            eprintln!("{} → {}", p.from.path.display(), p.to.path.display());
+        }
+        if moves::confirm(a)? {
+            for p in plans {
+                let (severity, message) =
+                    match p.apply(false, flag(a, "agents"), &mut std::io::stderr()) {
+                        Ok(()) => (
+                            "ok",
+                            format!("moved {} to {}", p.from.path.display(), p.to.path.display()),
+                        ),
+                        Err(e) => ("fail", format!("{}: {e:#}", p.from.path.display())),
+                    };
+                push("layout repair", severity, message);
+            }
+        }
+    }
+    let ok = checks.iter().all(|c| c["severity"] != "fail");
+    if flag(a, "json") || crate::output::structured(a) {
+        crate::output::report(a, json!({"ok":ok,"checks":checks}))?
+    } else {
+        for c in checks {
+            let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
+            println!(
+                "{} {:22} {}",
+                match text("severity") {
+                    "ok" => "✓",
+                    "warn" => "!",
+                    _ => "✗",
+                },
+                text("name"),
+                text("message")
+            );
+        }
+        println!(
+            "\n{}",
+            if ok {
+                "All checks passed."
+            } else {
+                "Validation failed."
+            }
+        );
+    }
+    if !ok {
+        bail!("Validation failed.")
+    }
+    Ok(())
+}

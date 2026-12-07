@@ -1,0 +1,55 @@
+name: Native binaries
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - '**/*.rs'
+      - 'Cargo.*'
+      - rust-toolchain.toml
+      - src/shell/**
+      - .github/workflows/binaries.yml
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+jobs:
+  binaries:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and execute the release archive's binary
+        run: |
+          set -eu
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET"
+          bin="target/$TARGET/release/forgemap"
+          version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+          tar -czf "$RUNNER_TEMP/forgemap-$TARGET.tar.gz" -C "target/$TARGET/release" forgemap
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: binary-${{ matrix.target }}
+          path: ${{ runner.temp }}/forgemap-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
