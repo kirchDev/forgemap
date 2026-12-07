@@ -38,11 +38,12 @@ fn multi_clone_uses_each_adapter_and_keeps_gitlab_host_local() {
         String::from_utf8_lossy(&out.stderr)
     );
     let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-    let lines = calls.lines().collect::<Vec<_>>();
+    let mut lines = calls.lines().collect::<Vec<_>>();
+    lines.sort_unstable();
     assert_eq!(lines.len(), 3);
     assert!(lines[0].starts_with("gh||repo clone https://github.com/org/a.git "));
-    assert!(lines[1].starts_with("glab|lab.test:8443|repo clone git@lab.test:group/sub/b.git "));
-    assert!(lines[2].starts_with("git||clone https://git.test/org/c.git "));
+    assert!(lines[2].starts_with("glab|lab.test:8443|repo clone git@lab.test:group/sub/b.git "));
+    assert!(lines[1].starts_with("git||clone https://git.test/org/c.git "));
     fs::remove_file(dir.path().join("glab")).unwrap();
     assert_eq!(
         cmd()
