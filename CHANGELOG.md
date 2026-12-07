@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.18.0](https://github.com/kirchDev/forgemap/compare/v0.17.0...v0.18.0) (2026-12-07)
+
+
+### Features
+
+* **backup:** back up and restore the list of repositories ([8cb06f2](https://github.com/kirchDev/forgemap/commit/8cb06f2d7c7ddf8c45e7174326a2b5291bf3e76a)), closes [#189](https://github.com/kirchDev/forgemap/issues/189)
+* **clone:** add shallow and partial clones ([cb20519](https://github.com/kirchDev/forgemap/commit/cb2051929fef1b1d9a1238f4bdf5a16406aac664)), closes [#182](https://github.com/kirchDev/forgemap/issues/182)
+* **clone:** fetch submodules with --submodules ([40eeb24](https://github.com/kirchDev/forgemap/commit/40eeb24f672224923615d8673c17a8e399e54428)), closes [#181](https://github.com/kirchDev/forgemap/issues/181)
+* **clone:** run hooks in new checkouts ([96433a9](https://github.com/kirchDev/forgemap/commit/96433a9d212350bdd45c394756c5d35f6f1fdaa6)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **config:** give each forge its own root ([6c028b3](https://github.com/kirchDev/forgemap/commit/6c028b3e36f80ff8983c7e1eb818365064a88876)), closes [#192](https://github.com/kirchDev/forgemap/issues/192)
+* **exec:** run a program in every repository ([b84d94c](https://github.com/kirchDev/forgemap/commit/b84d94cf05d8d01a79456b16aa2a913a8eaee2de)), closes [#184](https://github.com/kirchDev/forgemap/issues/184)
+* **fork:** fork a repository and clone it into the layout ([03bac97](https://github.com/kirchDev/forgemap/commit/03bac9760d9cd166f85e1d15734f2992c4c26861)), closes [#190](https://github.com/kirchDev/forgemap/issues/190)
+* **grep:** search text across all repositories ([2be83ec](https://github.com/kirchDev/forgemap/commit/2be83ec1bb4819d3ea0b8c70c47c59957a90a0a8)), closes [#185](https://github.com/kirchDev/forgemap/issues/185)
+* **layout:** explain why no repository matched ([f665a8f](https://github.com/kirchDev/forgemap/commit/f665a8fbf827442fdda0d362ab0c834ffe587627)), closes [#187](https://github.com/kirchDev/forgemap/issues/187)
+* **layout:** prefer an exact repository name in lookups ([eff3c26](https://github.com/kirchDev/forgemap/commit/eff3c269bc404693882b139d846447c44d1298a1)), closes [#188](https://github.com/kirchDev/forgemap/issues/188)
+* **layout:** support Azure DevOps addresses ([9c79e0d](https://github.com/kirchDev/forgemap/commit/9c79e0d02c47b8dc97370750c68f3319ea217ca4)), closes [#193](https://github.com/kirchDev/forgemap/issues/193)
+* **open:** open a repository in the editor ([d03bb93](https://github.com/kirchDev/forgemap/commit/d03bb930678c4d0f934e1ef6df52d67f03268110)), closes [#183](https://github.com/kirchDev/forgemap/issues/183)
+* **stats:** show repository counts and disk usage ([5a0f9ef](https://github.com/kirchDev/forgemap/commit/5a0f9efafa0ab8e3ac5d6912f56b95f2721cac16)), closes [#186](https://github.com/kirchDev/forgemap/issues/186)
+* **tags:** tag and freeze repositories ([0d503c5](https://github.com/kirchDev/forgemap/commit/0d503c5ba5e28888afad80d18a500003e152ee45)), closes [#191](https://github.com/kirchDev/forgemap/issues/191)
+
+
+### Bug Fixes
+
+* **backup:** keep the previous file when a folder cannot be entered ([127b3d6](https://github.com/kirchDev/forgemap/commit/127b3d6b173c7927aff011af7074565f9a3a1bfe)), closes [#189](https://github.com/kirchDev/forgemap/issues/189)
+* **backup:** keep the previous file when a forge root is missing ([7b6a3cc](https://github.com/kirchDev/forgemap/commit/7b6a3cc59ab5c21d63f9823bec7f2486f1f579e5)), closes [#192](https://github.com/kirchDev/forgemap/issues/192)
+* **clone:** check the origin before setting an SSH alias ([2818018](https://github.com/kirchDev/forgemap/commit/2818018dbb4e960fc0c053ed5025fb8111c3e56f)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **completion:** quote all PowerShell quote characters ([92b72d9](https://github.com/kirchDev/forgemap/commit/92b72d9cf4ed75d1e3af3ed30c215cb966d1a90b)), closes [#193](https://github.com/kirchDev/forgemap/issues/193)
+* **config:** ignore an empty or relative XDG_CONFIG_HOME ([8dec473](https://github.com/kirchDev/forgemap/commit/8dec473e36c447943437f108ffebfa40c40aeabc)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **config:** keep old configs loading and stay safe without a root ([9ca7ab6](https://github.com/kirchDev/forgemap/commit/9ca7ab6b41ac575ea08ffd3649420b597ab1b643)), closes [#192](https://github.com/kirchDev/forgemap/issues/192)
+* **config:** keep repositories out of the user-level config directory ([207e34f](https://github.com/kirchDev/forgemap/commit/207e34fd46fc06e5df0770b041d7d67473074813)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **config:** remove a forge from any overlapping config ([443d340](https://github.com/kirchDev/forgemap/commit/443d340b8286b8881511c00e3eff69949c347a51)), closes [#192](https://github.com/kirchDev/forgemap/issues/192)
+* **config:** reserve only the user-level config for its owner ([917e0aa](https://github.com/kirchDev/forgemap/commit/917e0aa7ec1873f8acd82b7a223f97b177a53ab4)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **delete:** keep repositories with nested checkouts ([9165a2f](https://github.com/kirchDev/forgemap/commit/9165a2f7d3744905dbadeb7aa2be969ecb4586fc)), closes [#181](https://github.com/kirchDev/forgemap/issues/181)
+* **exec:** keep all output of the program ([17be3e4](https://github.com/kirchDev/forgemap/commit/17be3e46671e2ce1b15b10a8f934eef0e27b7ab1)), closes [#184](https://github.com/kirchDev/forgemap/issues/184)
+* **fork:** reuse only a usable fork in the own namespace ([7bce157](https://github.com/kirchDev/forgemap/commit/7bce1574490287a4273836e6b3b6b2525b8f6099)), closes [#190](https://github.com/kirchDev/forgemap/issues/190)
+* **hooks:** compare the origin as Git sends it ([7d60787](https://github.com/kirchDev/forgemap/commit/7d60787fcc9ecb05d56ac324c278c620600769a1)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **hooks:** skip an unusable user-level config with a message ([420bdea](https://github.com/kirchDev/forgemap/commit/420bdea3cc1a021656f0c21a2ea632334b97b1a7)), closes [#194](https://github.com/kirchDev/forgemap/issues/194)
+* **layout:** accept all safe Azure DevOps names ([000e131](https://github.com/kirchDev/forgemap/commit/000e13190e23370205f58d6e8d0dd6059166d4ba)), closes [#193](https://github.com/kirchDev/forgemap/issues/193)
+
 ## [0.17.0](https://github.com/kirchDev/forgemap/compare/v0.16.0...v0.17.0) (2026-12-07)
 
 
