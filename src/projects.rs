@@ -146,8 +146,8 @@ impl Projects {
         Some(format!("worktree of {main}"))
     }
 
-    /// The selection of `list` and `status`. A project stands for its worktrees, except
-    /// for those that the query names. Without the project they stay in the selection.
+    /// The selection of `list` and `status`. A selected project stands for its worktrees,
+    /// except for one that the query names exactly.
     pub fn select(
         &self,
         repos: Vec<Repo>,
@@ -156,14 +156,16 @@ impl Projects {
     ) -> Result<Vec<Repo>> {
         let mut selected = tags::select(repos, a, query)?;
         let keys: HashSet<_> = selected.iter().map(key).collect();
-        let mut named = query.filter(|q| !q.is_empty()).map(layout::scorer);
-        selected.retain(|repo| {
-            self.project(repo).is_none_or(|main| {
-                !keys.contains(&key(main))
-                    || named
-                        .as_mut()
-                        .is_some_and(|score| score(&repo.name).is_some())
+        let named = |repo: &Repo| {
+            query.is_some_and(|q| {
+                [repo.name.clone(), repo.slug(), repo.qualified()]
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(q))
             })
+        };
+        selected.retain(|repo| {
+            self.project(repo)
+                .is_none_or(|main| !keys.contains(&key(main)) || named(repo))
         });
         Ok(selected)
     }

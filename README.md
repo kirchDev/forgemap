@@ -159,7 +159,7 @@ forgemap pick                       # interactive picker
 forgemap pick kirch                 # picker pre-filtered by fuzzy query
 ```
 
-`list` and `status` show a project once, and the tree says how many linked worktrees it has, for example `+3 worktrees`. A worktree is still listed if your query matches its folder name, or if its main checkout is outside the layout. `cd`, `path`, `open` and `pick` still find a worktree in the layout by its folder name. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#use-linked-worktrees).
+`list` and `status` show a project once, and the tree says how many linked worktrees it has, for example `+3 worktrees`. A query shows a worktree only if its project does not match, or if you type the exact folder name: `list duxt` prints the project, `list duxt-docs` the worktree. A worktree is also listed if its main checkout is outside the layout. `cd`, `path`, `open` and `pick` still find a worktree in the layout by its folder name. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#use-linked-worktrees).
 
 ### Coding agents
 

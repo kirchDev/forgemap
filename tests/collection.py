@@ -396,9 +396,40 @@ fi""")
             self.assertEqual(self.cli("list", query).stdout.splitlines(), found)
             rows = json.loads(self.cli("status", "--query", query, "--format=json").stdout)
             self.assertEqual([r["localPath"] for r in rows], found)
-        # The query matches the folder of this worktree, but only the namespace of the other.
-        self.assertEqual(self.cli("list", "app").stdout.splitlines()[:2], [str(main), docs])
-        self.assertNotIn(fix, self.cli("list", "app").stdout)
+        # A project that matches stands for its worktrees, even if they match as well.
+        found = [str(main), str(stray)]
+        for command in (["list", "app"], ["status", "--query", "app"]):
+            rows = json.loads(self.cli(*command, "--format=json").stdout)
+            self.assertEqual([r["localPath"] for r in rows], found)
+            yaml = self.cli(*command, "--format=yaml").stdout
+            self.assertEqual(re.findall(r"\brepo: (.*)", yaml), ["app", "install"])
+        self.assertEqual(self.cli("list", "app").stdout.splitlines(), found)
+        self.assertEqual(self.cli("list", "app", "--format=slug").stdout.splitlines(),
+                         ["team/app", "team/app.trees/stray/install"])
+        tree = self.cli("list", "app", "--format=pretty").stdout
+        self.assertIn(f"app  {main}  +3 worktrees\n", tree)
+        self.assertNotIn("app-docs", tree)
+        self.assertRegex(self.cli("status", "--query=app").stdout, r"─app  .*  \+3 worktrees\n")
+
+        # The exact name of a worktree counts, although its project and another one match fuzzily.
+        exact = self.root / "comGithub/team/ap"
+        self.git(main, "worktree", "add", "-qb", "exact", exact)
+        another = self.repo("comGithub/team/a-p-p-docs")
+        for query in ("ap", "AP", "team/ap", "github:team/ap"):
+            for command in (["list", query], ["status", "--no-cache", "--query", query]):
+                rows = json.loads(self.cli(*command, "--format=json").stdout)
+                paths = [r["localPath"] for r in rows]
+                self.assertIn(str(exact), paths, command)
+                self.assertNotIn(docs, paths, command)
+        self.assertIn(str(main), self.cli("list", "ap").stdout.splitlines())
+        rows = self.lines("list", "ap", "--format=pretty")
+        app = next(i for i, (_, text) in enumerate(rows) if text == f"app  {main}  +3 worktrees")
+        self.assertEqual(rows[app + 1][1], f"ap  {exact}  exact")
+        self.assertGreater(rows[app + 1][0], rows[app][0])
+        self.assertCountEqual(self.cli("list", "app-docs").stdout.splitlines(), [docs, str(another)])
+        self.git(main, "worktree", "remove", exact)
+        shutil.rmtree(another)
+
         head = self.git(main, "rev-parse", "--short=7", "HEAD")
         rows = self.lines("list", "app-docs", "--format=pretty")
         self.assertEqual([text for _, text in rows], [

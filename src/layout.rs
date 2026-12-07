@@ -499,21 +499,20 @@ pub fn matches(mut repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Vec
         repos
     }
 }
-/// Scores a text for a fuzzy query, or returns None if it does not match.
-pub fn scorer(q: &str) -> impl FnMut(&str) -> Option<u32> {
+pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
     let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
     let pat = Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart);
     let mut buf = Vec::new();
-    move |text| pat.score(Utf32Str::new(text, &mut buf), &mut matcher)
-}
-pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
-    let mut score = scorer(q);
     let mut scored: Vec<_> = repos
         .into_iter()
         .filter_map(|r| {
             let slug = r.slug();
             let exact = q == slug || q == r.qualified();
-            let score = if exact { u32::MAX } else { score(&slug)? };
+            let score = if exact {
+                u32::MAX
+            } else {
+                pat.score(Utf32Str::new(&slug, &mut buf), &mut matcher)?
+            };
             Some((score, r))
         })
         .collect();
