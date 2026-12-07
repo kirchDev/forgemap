@@ -202,7 +202,11 @@ struct Fixture {
 impl Fixture {
     /// Installs the executable at `binary`, relative to the home.
     fn new(binary: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        // Like `dir`, private under any umask.
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let root = temp.path().canonicalize().unwrap();
         let fixture = Self {
             binary: root.join(binary),
@@ -1074,7 +1078,7 @@ fn switching_from_npm_installs_the_standalone_binary() {
 #[test]
 fn a_failed_switch_keeps_the_npm_install() {
     type Break = fn(&mut Fixture, &mut Release);
-    let cases: [(Break, &str, bool); 4] = [
+    let cases: [(Break, &str, bool); 5] = [
         (
             |_, r| r.listed_digest = Some("0".repeat(64)),
             "does not match",
@@ -1100,6 +1104,11 @@ fn a_failed_switch_keeps_the_npm_install() {
             "Removal failed",
             true,
         ),
+        (
+            |f, _| f.manager("npm", "root -g", "prefix/lib/node_modules", "exit 0"),
+            "another launcher remains after npm removal",
+            true,
+        ),
     ];
     for (break_it, message, installed) in cases {
         let mut fixture = Fixture::npm_global();
@@ -1121,6 +1130,31 @@ fn a_failed_switch_keeps_the_npm_install() {
         assert!(fixture.root.join("prefix/bin/forgemap").exists());
         fixture.assert_untouched(message);
     }
+}
+
+#[test]
+fn an_npm_install_that_changes_during_the_switch_is_not_removed() {
+    let fixture = Fixture::npm_global();
+    // npm names this install when first asked and another one after the download.
+    fixture.manager(
+        "npm",
+        "",
+        "",
+        "if [ -e asked ]; then echo \"$PWD/other\"; else : > asked; echo \"$PWD/prefix/lib/node_modules\"; fi",
+    );
+    let release = Release::new();
+    let (server, _) = serve(release.publish());
+
+    let (code, screen) = choose_standalone(&fixture, &server, &release.key);
+
+    assert_eq!(code, Some(1), "{screen}");
+    assert!(
+        screen.contains("install changed before removal"),
+        "{screen}"
+    );
+    assert_eq!(fixture.manager_calls(), ["npm root -g", "npm root -g"]);
+    assert!(fixture.root.join(".local/bin/forgemap").exists());
+    fixture.assert_untouched("changed install");
 }
 
 #[test]
