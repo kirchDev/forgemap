@@ -23,14 +23,11 @@ struct RemoteRepo {
     mr_default_target_self: Option<bool>,
 }
 
-fn api(forge: &Forge, endpoint: &str, paginate: bool) -> Result<Vec<u8>> {
+fn api(forge: &Forge, endpoint: &str, option: Option<&str>) -> Result<Vec<u8>> {
     let mut cmd = git::adapter(forge)?;
     // The adapters explicitly set GH_HOST or GITLAB_HOST; glab 1.53
     // rejects host:port in the --hostname option.
-    cmd.args(["api", endpoint]);
-    if paginate {
-        cmd.arg("--paginate");
-    }
+    cmd.args(["api", endpoint]).args(option);
     let output = cmd.stdin(Stdio::null()).output()?;
     ensure!(
         output.status.success(),
@@ -41,6 +38,43 @@ fn api(forge: &Forge, endpoint: &str, paginate: bool) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// The first page names the last one, so the rest can load at the same time.
+fn github_pages(forge: &Forge, endpoint: &str) -> Result<Vec<Vec<u8>>> {
+    let mut first = api(forge, endpoint, Some("--include"))?;
+    let end = first
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("Missing API response headers")?;
+    let body = first.split_off(end + 4);
+    let last = last_page(&String::from_utf8_lossy(&first))?;
+    let rest: Vec<_> = (2..=last).collect();
+    let mut pages = vec![body];
+    for page in git::pool(&rest, 6, |n| {
+        api(forge, &format!("{endpoint}&page={n}"), None)
+    }) {
+        pages.push(page?);
+    }
+    Ok(pages)
+}
+
+fn last_page(headers: &str) -> Result<usize> {
+    let Some(link) = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("link").then_some(value)
+    }) else {
+        return Ok(1);
+    };
+    link.split(',')
+        .find(|part| part.contains("rel=\"last\""))
+        .and_then(|part| part.split_once('<')?.1.split_once('>'))
+        .and_then(|(target, _)| {
+            let url = url::Url::parse(target).ok()?;
+            let (_, page) = url.query_pairs().find(|(key, _)| key == "page")?;
+            page.parse().ok()
+        })
+        .context("Unexpected API pagination header")
+}
+
 fn list(forge: &Forge, owned: bool) -> Result<Vec<RemoteRepo>> {
     let endpoint = match (forge.kind.as_str(), owned) {
         ("github", true) => "user/repos?per_page=100&affiliation=owner",
@@ -48,7 +82,7 @@ fn list(forge: &Forge, owned: bool) -> Result<Vec<RemoteRepo>> {
         _ => "projects?per_page=100&membership=true",
     };
     let username = if owned && forge.kind == "gitlab" {
-        let user: serde_json::Value = serde_json::from_slice(&api(forge, "user", false)?)?;
+        let user: serde_json::Value = serde_json::from_slice(&api(forge, "user", None)?)?;
         Some(
             user["username"]
                 .as_str()
@@ -58,8 +92,12 @@ fn list(forge: &Forge, owned: bool) -> Result<Vec<RemoteRepo>> {
     } else {
         None
     };
-    // CLI versions can emit one array per page or a single combined array.
-    let bytes = api(forge, endpoint, true)?;
+    // glab versions can emit one array per page or a single combined array.
+    let bytes = if forge.kind == "github" {
+        github_pages(forge, endpoint)?.concat()
+    } else {
+        api(forge, endpoint, Some("--paginate"))?
+    };
     ensure!(!bytes.trim_ascii().is_empty(), "Empty API response");
     let mut repos = Vec::new();
     for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<Vec<RemoteRepo>>() {
@@ -107,6 +145,11 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
         .into_iter()
         .map(|r| r.identity(ctx))
         .collect();
+    let namespaces: Vec<_> = args
+        .get_many::<String>("namespace")
+        .into_iter()
+        .flatten()
+        .collect();
     let mut repos = Vec::new();
     let mut incomplete = false;
     let mut forks = HashSet::new();
@@ -115,7 +158,14 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
         {
             continue;
         }
-        let entries = match list(forge, flag(args, "owned")) {
+        if tty {
+            eprint!("Loading repositories from {key}…");
+        }
+        let entries = list(forge, flag(args, "owned"));
+        if tty {
+            eprint!("\r\x1b[2K");
+        }
+        let entries = match entries {
             Ok(entries) => entries,
             Err(error) => {
                 let cli = if forge.kind == "github" { "gh" } else { "glab" };
@@ -151,7 +201,10 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
                     continue;
                 }
             };
-            if strarg(args, "namespace").is_some_and(|n| !n.eq_ignore_ascii_case(&repo.owner))
+            if (!namespaces.is_empty()
+                && !namespaces
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&repo.owner)))
                 || !seen.insert(repo.identity(ctx))
             {
                 continue;

@@ -33,7 +33,7 @@ pub fn parallel<T: Sync, U: Send>(
 
 /// Hand out one item at a time, so a slow repository occupies a single worker.
 /// Results keep the order of the items.
-fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+pub fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     let queue = std::sync::Mutex::new(items.iter().enumerate());
     let results = std::sync::Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|scope| {
