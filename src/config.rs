@@ -159,6 +159,12 @@ pub fn home() -> Result<PathBuf> {
     let home = home.or_else(|| env::var_os("USERPROFILE"));
     home.map(PathBuf::from).context("HOME is unset")
 }
+pub fn global_dir() -> Result<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or(home()?.join(".config"));
+    Ok(base.join("forgemap"))
+}
 pub fn discover(dir: &Path) -> Result<Option<PathBuf>> {
     let mut found = vec![];
     for ext in [
@@ -223,10 +229,7 @@ impl Loaded {
             if found.is_some() {
                 (found, "walk-up")
             } else {
-                let global = env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or(home()?.join(".config"));
-                let p = discover(&global.join("forgemap"))?;
+                let p = discover(&global_dir()?)?;
                 let s = if p.is_some() { "global" } else { "default" };
                 (p, s)
             }

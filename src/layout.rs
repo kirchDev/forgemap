@@ -1,5 +1,5 @@
-use crate::config::{Forge, Loaded, home, strarg};
-use anyhow::{Context, Result, bail, ensure};
+use crate::config::{Forge, Loaded, global_dir, home, strarg};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
 use nucleo_matcher::{
@@ -367,9 +367,22 @@ pub fn rank(repos: Vec<Repo>, q: &str) -> Vec<Repo> {
     scored.sort_by_key(|r| std::cmp::Reverse(r.0));
     scored.into_iter().map(|(_, r)| r).collect()
 }
-pub fn pick(repos: &[Repo]) -> Result<Repo> {
+pub fn no_match(ctx: &Loaded) -> Result<anyhow::Error> {
+    let root = ctx.root()?;
+    let root = root.display();
+    Ok(if let Some(file) = &ctx.file {
+        anyhow!("No matching repos in {root} (config: {})", file.display())
+    } else {
+        let global = std::path::absolute(global_dir()?.join("forgemap.config.yaml"))?;
+        anyhow!(
+            "No matching repos in {root}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}",
+            global.display()
+        )
+    })
+}
+pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
     match repos {
-        [] => bail!("No matching repos"),
+        [] => Err(no_match(ctx)?),
         [one] => Ok(one.clone()),
         many if std::io::stderr().is_terminal() && std::io::stdin().is_terminal() => {
             let names: Vec<_> = many.iter().map(Repo::qualified).collect();
@@ -689,6 +702,7 @@ pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
         };
         let requested = format!("{owner}/{name}");
         return pick(
+            ctx,
             &repos
                 .into_iter()
                 .filter(|r| {
@@ -698,5 +712,5 @@ pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
                 .collect::<Vec<_>>(),
         );
     }
-    pick(&rank(scan(ctx)?.repos, q))
+    pick(ctx, &rank(scan(ctx)?.repos, q))
 }

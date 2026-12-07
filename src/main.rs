@@ -61,12 +61,9 @@ fn run() -> Result<()> {
         "cd" => bail!("Source the shell wrapper: eval \"$(forgemap shell-init)\""),
         "pick" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "pick"),
         "pick" => {
-            let rows = layout::matches(
-                layout::scan(&profile::load(a)?)?.repos,
-                a,
-                strarg(a, "query"),
-            );
-            output::path(a, &layout::pick(&rows)?.path)
+            let ctx = profile::load(a)?;
+            let rows = layout::matches(layout::scan(&ctx)?.repos, a, strarg(a, "query"));
+            output::path(a, &layout::pick(&ctx, &rows)?.path)
         }
         "worktree" => worktrees::run(&profile::load(a)?, a),
         "open" => open::run(&profile::load(a)?, a),

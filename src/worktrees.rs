@@ -491,6 +491,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     if command == "pick" {
         rows.retain(|(_, tree, common)| tree.accessible(common));
         let index = match rows.len() {
+            0 if repos.is_empty() => return Err(layout::no_match(ctx)?),
             0 => bail!("No matching worktrees"),
             1 => 0,
             _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {

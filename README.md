@@ -120,6 +120,8 @@ forgemap cd kirch                        # multiple matches → interactive pick
 forgemap cd                              # no arg → picker over every clone
 ```
 
+When nothing matches, the error names the searched root and the config file. Without a config, forgemap searches only the current directory, and the error gives the path of the global config file in which to set `root`.
+
 ### Print a path — `path`
 
 ```bash
