@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.15.0](https://github.com/kirchDev/forgemap/compare/v0.14.0...v0.15.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* The TypeScript implementation is removed. The native CLI supports macOS and Linux on x64 and arm64. Configuration is YAML or JSON; run `npx --yes --package=forgemap@0.14.0 -- forgemap config migrate` before upgrading a TypeScript or JavaScript config. The forgemap/config export is removed.
+
+### Features
+
+* **cli:** expose structured output for coding agents ([7cc9a47](https://github.com/kirchDev/forgemap/commit/7cc9a475770178891f507e37ae4d27dc05b198e4)), closes [#160](https://github.com/kirchDev/forgemap/issues/160)
+* **clone:** discover accessible uncloned repositories ([12fcd21](https://github.com/kirchDev/forgemap/commit/12fcd21a08900cc83a9b3f66e3118f9e66b99b64)), closes [#168](https://github.com/kirchDev/forgemap/issues/168)
+* **clone:** enter a matching checkout from the shell wrapper ([35915eb](https://github.com/kirchDev/forgemap/commit/35915eb7a6c4f43279ad7d30427cefdf030767fc)), closes [#155](https://github.com/kirchDev/forgemap/issues/155)
+* **create:** create and clone forge repositories ([10b0254](https://github.com/kirchDev/forgemap/commit/10b025423480137f8b0a7419e03638b74ae8ef10)), closes [#167](https://github.com/kirchDev/forgemap/issues/167)
+* **forges:** recognise configured SSH host aliases ([981cb88](https://github.com/kirchDev/forgemap/commit/981cb8807b4694c6ec9a4fecebe94f03e4a527d8)), closes [#158](https://github.com/kirchDev/forgemap/issues/158)
+* **move:** repair layout drift and adopt checkouts ([e6e6c57](https://github.com/kirchDev/forgemap/commit/e6e6c5773b9fbcdae793c861eae4c022620e9410)), closes [#157](https://github.com/kirchDev/forgemap/issues/157)
+* **open:** open repository web pages and the current checkout ([4a57142](https://github.com/kirchDev/forgemap/commit/4a57142f510d99dcfa645d883e1ec9e7a04ac65a)), closes [#154](https://github.com/kirchDev/forgemap/issues/154)
+* port forgemap to Rust ([#166](https://github.com/kirchDev/forgemap/issues/166)) ([2f18a1b](https://github.com/kirchDev/forgemap/commit/2f18a1baa5ce2f394e7430c50bebed9524987db0))
+* **profile:** manage Git identity by forge and namespace ([e22bfcf](https://github.com/kirchDev/forgemap/commit/e22bfcf1b43e496e0b33703e327034c7db8d89bc)), closes [#159](https://github.com/kirchDev/forgemap/issues/159)
+* report dirty repositories and preview sync operations ([7260557](https://github.com/kirchDev/forgemap/commit/72605573bfb9b0ec1be1871b9ff776b9130b7474)), closes [#153](https://github.com/kirchDev/forgemap/issues/153)
+* **shell:** complete the CLI command tree and support PowerShell ([e7a2bb6](https://github.com/kirchDev/forgemap/commit/e7a2bb6971cf2017d873e95723738caf76811bea)), closes [#169](https://github.com/kirchDev/forgemap/issues/169)
+* **worktree:** navigate and manage linked checkouts ([0462636](https://github.com/kirchDev/forgemap/commit/046263631e88989023a074ff3da0a5cc0ee3a788)), closes [#156](https://github.com/kirchDev/forgemap/issues/156)
+
+
+### Bug Fixes
+
+* **cli:** validate selected clones and preserve native paths ([6b5b6ef](https://github.com/kirchDev/forgemap/commit/6b5b6ef99755e52084c9a4a79961be264908c442)), closes [#160](https://github.com/kirchDev/forgemap/issues/160)
+* **clone:** preserve SSH accounts across alias transports ([5680b0f](https://github.com/kirchDev/forgemap/commit/5680b0f5b8f27de8fd00c5d28c86c9aa20d18b25)), closes [#158](https://github.com/kirchDev/forgemap/issues/158)
+* **clone:** resolve checkout origins against eligible forges ([3a327c7](https://github.com/kirchDev/forgemap/commit/3a327c79dfb19064dca5cb5de157d20bb9beb216)), closes [#155](https://github.com/kirchDev/forgemap/issues/155)
+* **completion:** preserve Bash filename argument boundaries ([f9accfb](https://github.com/kirchDev/forgemap/commit/f9accfb32afba88e5eed9826016411b81057c179)), closes [#169](https://github.com/kirchDev/forgemap/issues/169)
+* **create:** validate clone destinations before creating repositories ([71995e6](https://github.com/kirchDev/forgemap/commit/71995e64b9b9a04abbf562827c82dd0aecb2ded8)), closes [#167](https://github.com/kirchDev/forgemap/issues/167)
+* **discovery:** reject destinations the layout scanner cannot see ([47f0369](https://github.com/kirchDev/forgemap/commit/47f0369a27bd8341ac01f93c35c52502e9471365)), closes [#168](https://github.com/kirchDev/forgemap/issues/168)
+* **git:** bind collection operations to the selected checkout ([470d658](https://github.com/kirchDev/forgemap/commit/470d658133a263f3589c3dddac0750d30ff74a06)), closes [#153](https://github.com/kirchDev/forgemap/issues/153)
+* **git:** preserve ownership checks during checkout discovery ([ae2d372](https://github.com/kirchDev/forgemap/commit/ae2d37274226cde4f7692cd34ce3d71d70ef6e58)), closes [#153](https://github.com/kirchDev/forgemap/issues/153)
+* **git:** support discovery below colon-containing paths ([3db7b0f](https://github.com/kirchDev/forgemap/commit/3db7b0fe11d2b00936b8924b390efc8195460922)), closes [#159](https://github.com/kirchDev/forgemap/issues/159)
+* **import:** export profiles used by alias forges ([8371afe](https://github.com/kirchDev/forgemap/commit/8371afe3fa01380da843259553b80f80091cb2e8)), closes [#158](https://github.com/kirchDev/forgemap/issues/158)
+* **import:** validate alias ownership before saving derived config ([0795413](https://github.com/kirchDev/forgemap/commit/07954133541c89cf559ce510d1cb7be63e98c2e3)), closes [#158](https://github.com/kirchDev/forgemap/issues/158)
+* keep discovery clones out of existing checkouts ([8e70f7c](https://github.com/kirchDev/forgemap/commit/8e70f7c89a961ed035624f52af7bf7406fcbc373)), closes [#168](https://github.com/kirchDev/forgemap/issues/168)
+* **layout:** distinguish Git origins from web links ([3b61227](https://github.com/kirchDev/forgemap/commit/3b61227a687d4308c0abfb422517ae55cd93b00e)), closes [#155](https://github.com/kirchDev/forgemap/issues/155)
+* **list:** print worktree paths by default in a pipe ([74d5851](https://github.com/kirchDev/forgemap/commit/74d585117f9e220c83c90e27137531697a80ecd4)), closes [#156](https://github.com/kirchDev/forgemap/issues/156)
+* match existing GitLab checkouts by canonical identity ([23bc2ba](https://github.com/kirchDev/forgemap/commit/23bc2ba40b07b4b46c475540cfb8a902a39efc92)), closes [#167](https://github.com/kirchDev/forgemap/issues/167)
+* **move:** verify checkout ownership before repairing layout ([2e53fbc](https://github.com/kirchDev/forgemap/commit/2e53fbc283d9038a703dc1a18783951e2814a3b5)), closes [#157](https://github.com/kirchDev/forgemap/issues/157)
+* preserve complete transport paths in repository matching ([84cd47b](https://github.com/kirchDev/forgemap/commit/84cd47ba8c328739d3386cf848b73e4605b68805)), closes [#155](https://github.com/kirchDev/forgemap/issues/155)
+* **profile:** validate settings and bind repository overrides ([5b23f6d](https://github.com/kirchDev/forgemap/commit/5b23f6d4053b878b70a670040524456227559e64)), closes [#159](https://github.com/kirchDev/forgemap/issues/159)
+* respect canonical repository and template identities on create ([8021d43](https://github.com/kirchDev/forgemap/commit/8021d432add30eaf1f46713a593d20d115814c97)), closes [#167](https://github.com/kirchDev/forgemap/issues/167)
+* **shell:** complete Bash word breaks and preserve PowerShell profiles ([26c8164](https://github.com/kirchDev/forgemap/commit/26c8164ed73a6a5ad3f75c0a2e0d7e6ef5e9848b)), closes [#169](https://github.com/kirchDev/forgemap/issues/169)
+* subtract discovered repositories by forge identity ([634faa4](https://github.com/kirchDev/forgemap/commit/634faa481eeb7b64836533c026a42c7cc39b9550)), closes [#168](https://github.com/kirchDev/forgemap/issues/168)
+* verify the discovered Git checkout root before operations ([a44a2a9](https://github.com/kirchDev/forgemap/commit/a44a2a9b39cdae767f772154f545dab5e18e89a0)), closes [#153](https://github.com/kirchDev/forgemap/issues/153)
+* **worktree:** preserve nested registered checkouts during removal ([4827725](https://github.com/kirchDev/forgemap/commit/482772551a90d161a0b8c9dfad348468f3e27a02)), closes [#156](https://github.com/kirchDev/forgemap/issues/156)
+* **worktree:** protect nested checkouts across repositories ([dce9fc3](https://github.com/kirchDev/forgemap/commit/dce9fc317367fe2839dc2cfbb67c9133f23a54c3)), closes [#156](https://github.com/kirchDev/forgemap/issues/156)
+
 ## [0.14.0](https://github.com/TitusKirch/forgemap/compare/v0.13.1...v0.14.0) (2026-12-04)
 
 
