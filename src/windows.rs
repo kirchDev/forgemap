@@ -706,7 +706,7 @@ pub fn replace_program(staged: tempfile::TempPath, target: &Path) -> Result<()> 
     }
     if let Err(error) = staged.persist_noclobber(target) {
         if replaces {
-            rename_new(&old, target).with_context(|| {
+            move_back(&old, target).with_context(|| {
                 format!(
                     "The update failed ({error}). Rename {} to {} to restore forgemap",
                     old.display(),
@@ -819,6 +819,19 @@ fn make_deletable(path: &Path) -> io::Result<()> {
 
 /// Fail if a program uses the folder in a way that would stop its deletion half way.
 /// Windows does not rename such a folder, so this moves it aside and back.
+/// Undo a rename. A virus scanner or an indexer can open a file in a folder just after
+/// it got a new name, and lets go of it soon.
+fn move_back(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 50;
+    loop {
+        match rename_new(from, to) {
+            Err(_) if tries > 0 => tries -= 1,
+            result => return result,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn ensure_unused(path: &Path) -> Result<()> {
     leave(path);
     let stage = tempfile::Builder::new()
@@ -834,7 +847,7 @@ pub fn ensure_unused(path: &Path) -> Result<()> {
             )
         })
         .and_then(|()| {
-            rename_new(&staged, path)
+            move_back(&staged, path)
                 .with_context(|| format!("The checkout is now at {}", staged.display()))
         });
     // Fails if the checkout is still in there.
