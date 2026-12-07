@@ -15,7 +15,7 @@ Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and 
 
 The transition gate is `pnpm check && pnpm typecheck && pnpm test && pnpm build`. It checks formatting, Clippy, Rust types and CLI behavior, then builds the optimized binary. Run `pnpm check:fix` to apply formatting.
 
-For coverage install the pinned Rust toolchain's `llvm-tools-preview` component and `cargo-llvm-cov` 0.9.3. `pnpm test:coverage` runs the Rust tests under coverage, writes `coverage/lcov.info` and fails below 78 % line coverage.
+For coverage install the pinned Rust toolchain's `llvm-tools-preview` component and `cargo-llvm-cov` 0.9.3. `pnpm test:coverage` runs the Rust tests under coverage, writes `coverage/lcov.info` and fails below 88 % line coverage.
 
 ### Trying the CLI locally
 

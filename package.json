@@ -34,7 +34,7 @@
     "lint": "cargo clippy --locked --all-targets -- -D warnings",
     "typecheck": "cargo check --locked --all-targets",
     "test": "cargo test --locked",
-    "test:coverage": "mkdir -p coverage && cargo llvm-cov --locked --lcov --output-path coverage/lcov.info --fail-under-lines 78",
+    "test:coverage": "mkdir -p coverage && cargo llvm-cov --locked --lcov --output-path coverage/lcov.info --fail-under-lines 88",
     "bench": "cargo bench --locked --bench scan",
     "prepare": "husky"
   },
