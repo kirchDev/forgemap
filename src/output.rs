@@ -5,6 +5,17 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Text from a repository or a file must not control the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\t' => c.to_string(),
+            c if c.is_control() => c.escape_default().to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 pub fn structured(args: &ArgMatches) -> bool {
     matches!(crate::config::strarg(args, "format"), Some("json" | "yaml"))
 }

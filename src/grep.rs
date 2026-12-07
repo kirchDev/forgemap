@@ -2,7 +2,7 @@ use crate::{
     config::flag,
     exec::{self, Run},
     git, layout,
-    output::{report, structured},
+    output::{printable, report, structured},
     profile,
 };
 use anyhow::{Context, Result, ensure};
@@ -89,17 +89,6 @@ fn parse(mut rest: &[u8]) -> Result<Vec<Match>> {
         matches.push(Match { file, line, text });
     }
     Ok(matches)
-}
-
-/// Repository content must not control the terminal.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\t' => c.to_string(),
-            c if c.is_control() => c.escape_default().to_string(),
-            c => c.to_string(),
-        })
-        .collect()
 }
 
 /// Report what went wrong in one repository. Returns whether its search failed.

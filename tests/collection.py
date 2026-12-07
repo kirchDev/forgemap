@@ -4039,6 +4039,32 @@ exec {git} "$@" """)
         self.assertEqual(json.loads(target.read_text())["version"], 1)
         self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
+    def test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories(self):
+        self.backup_config()
+        self.repo("hub/team/api", "git@github.com:team/api.git")
+        self.repo("lab/group/sub/tool", "git@lab.example:group/sub/tool.git")
+        self.cli("backup", "repos.json")
+        target = self.root / "repos.json"
+        original = target.read_bytes()
+        for folder in (self.root / "lab", self.root / "lab/group/sub"):
+            for mode in (0o444, 0o000, 0o111):
+                with self.subTest(folder=folder.name, mode=oct(mode)):
+                    self.deny(folder, mode)
+                    out = self.cli("backup", "repos.json", code=1)
+                    self.assertRegex(out.stderr, f"Cannot read {re.escape(str(folder))}/?: ")
+                    self.assertEqual(target.read_bytes(), original)
+                folder.chmod(0o755)
+        self.cli("backup", "repos.json")
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_restore_escapes_control_characters_from_the_file(self):
+        self.backup_config()
+        for extra in ({"\x1b]0;title\x07": 1}, {"repositories": "\x1b[2J"}):
+            self.backup_file(**extra)
+            out = self.cli("restore", "repos.json", "--yes", code=1)
+            self.assertIn("\\u{1b}", out.stderr)
+            self.assertNotRegex(out.stderr, r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
     def test_restore_checks_the_whole_file_before_cloning(self):
         self.backup_config()
         self.clone_doubles()
@@ -4529,11 +4555,11 @@ exec /usr/bin/git "$@"
     def disk_usage(self, path):
         return int(subprocess.check_output(["du", "-sk", path], text=True).split()[0]) * 1024
 
-    def deny(self, path):
-        mode = path.stat().st_mode
-        path.chmod(0)
-        self.addCleanup(path.chmod, mode)
-        if os.access(path, os.R_OK):
+    def deny(self, path, mode=0):
+        original = path.stat().st_mode
+        path.chmod(mode)
+        self.addCleanup(path.chmod, original)
+        if os.access(path, os.R_OK | os.X_OK):
             self.skipTest("this user can read every folder")
 
     def test_stats_totals_repositories_per_forge_and_namespace_largest_first(self):

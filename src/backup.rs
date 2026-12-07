@@ -2,6 +2,7 @@ use crate::{
     config::{Forge, Loaded, flag},
     discovery, git,
     layout::{self, Repo},
+    output::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{self, ErrorKind, IsTerminal, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -125,16 +126,20 @@ fn scan(ctx: &Loaded) -> Result<Vec<Repo>> {
         layout::check_root(ctx, key)?;
     }
     let layout = layout::scan(ctx)?;
-    let bases = ctx.cfg.forges.values().map(|forge| ctx.forge_dir(forge));
-    let mut dirs = bases.collect::<Result<Vec<_>>>()?;
-    dirs.extend(layout.hints.into_iter().map(|(path, _)| path));
-    for dir in dirs {
-        match fs::read_dir(&dir) {
-            Err(e) if e.kind() != ErrorKind::NotFound || layout::dangling(&dir) => {
-                return Err(e).with_context(|| format!("Cannot read {}", dir.display()));
-            }
-            _ => {}
-        }
+    for folder in &layout.unreadable {
+        eprintln!("Cannot read {}: {}", folder.path.display(), folder.error);
+    }
+    ensure!(
+        layout.unreadable.is_empty(),
+        "Some folders may hold repositories that cannot be recorded"
+    );
+    for forge in ctx.cfg.forges.values() {
+        let dir = ctx.forge_dir(forge)?;
+        ensure!(
+            !layout::dangling(&dir),
+            "Cannot read {}: the target of a symbolic link is missing",
+            dir.display()
+        );
     }
     if layout.repos.is_empty() {
         return Err(layout::no_match(ctx)?);
@@ -225,7 +230,9 @@ fn read(file: &Path) -> Result<Vec<Entry>> {
 pub fn restore(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let file = a.get_one::<PathBuf>("file").unwrap();
     let workers = git::worker_limit(a)?;
-    let entries = read(file).with_context(|| format!("Cannot restore {}", file.display()))?;
+    let entries = read(file)
+        .map_err(|e| anyhow::anyhow!(printable(&e.to_string())))
+        .with_context(|| format!("Cannot restore {}", file.display()))?;
     let cloned: HashSet<_> = layout::scan(ctx)?
         .repos
         .iter()
@@ -247,7 +254,7 @@ pub fn restore(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             Ok(repo) if seen.insert(repo.identity(ctx)) => repos.push(repo),
             Ok(_) => {}
             Err(e) => {
-                eprintln!("Repository {}: {e}", i + 1);
+                eprintln!("Repository {}: {}", i + 1, printable(&e.to_string()));
                 invalid += 1;
             }
         }
