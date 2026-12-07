@@ -553,7 +553,12 @@ fn open_starts_explorer_and_the_editor() {
     // Editors such as VS Code install a script. Its path has spaces and backslashes.
     let tools = f.dir.path().join("my tools");
     fs::create_dir(&tools).unwrap();
-    let script = "@echo %1 %~2> \"%USERPROFILE%\\opened\"\r\n";
+    // The program that the script starts also lies in the checkout, which is not trusted.
+    let script = "@call fixture-helper %1 %2\r\n";
+    let helper = "@echo %1 %~2> \"%USERPROFILE%\\opened\"\r\n";
+    fs::write(tools.join("fixture-helper.cmd"), helper).unwrap();
+    let planted = "@echo planted> \"%USERPROFILE%\\opened\"\r\n";
+    fs::write(repo.join("fixture-helper.cmd"), planted).unwrap();
     fs::write(tools.join("fixture-edit.cmd"), script).unwrap();
     let quoted = format!("\"{}\" --wait", tools.join("fixture-edit").display());
     for editor in [quoted.as_str(), "fixture-edit --wait"] {

@@ -55,6 +55,7 @@ fn edit(a: &ArgMatches, path: &Path) -> Result<()> {
         &env::current_dir()?,
         &search,
     ));
+    platform::protect_lookup(&mut editor);
     editor.args(args).arg(path);
     if crate::output::structured(a) {
         editor.stdout(Stdio::from(std::io::stderr()));
