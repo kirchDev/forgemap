@@ -313,6 +313,8 @@ impl Evaluation {
     }
 }
 /// The refusals of `git worktree remove`, for systems where Git must not delete the files.
+/// It also refuses submodules, which the checks for nested checkouts and submodule data
+/// already do.
 fn check_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     if platform::GIT_DELETES_LINKS {
         return Ok(());
@@ -325,13 +327,6 @@ fn check_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     if force {
         return Ok(());
     }
-    let index = crate::git::checkout_bytes(&record.path, &["ls-files", "--stage", "-z"])?;
-    ensure!(
-        !index
-            .split(|byte| *byte == 0)
-            .any(|entry| entry.starts_with(b"160000 ")),
-        "Refusing to remove worktree {path}: it contains submodules"
-    );
     let status = [
         "status",
         "--porcelain",
@@ -345,11 +340,16 @@ fn check_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+fn gone(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
-    if !platform::GIT_DELETES_LINKS {
+    // The folder is already gone if it was in another worktree.
+    if !platform::GIT_DELETES_LINKS && !gone(path) {
         check_worktree(repo, path, force)?;
-        // Git then finds no folder and only drops the registration. It has done so since
-        // 2.18, so its own way to delete files never matters.
+        // Git then finds no folder and only drops the registration. Every version that
+        // forgemap works with does so: `worktree list -z` needs 2.36.
         platform::remove_tree(path)
             .with_context(|| format!("Cannot delete all of {}", path.display()))?;
     }
@@ -360,7 +360,7 @@ fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     args.extend([OsStr::new("--"), path.as_os_str()]);
     crate::git::checkout_git(repo, &args)?;
     ensure!(
-        matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        gone(path),
         "Git no longer knows the worktree {}, but the folder still exists",
         path.display()
     );

@@ -413,10 +413,16 @@ fn removing_a_worktree_deletes_junctions_and_not_their_targets() {
         let tree = f.dir.path().join("external");
         let path = tree.to_str().unwrap();
         f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
-        let nested = tree.join("packages/app/node_modules/@scope");
+        let nested = tree.join(r"packages\app\node_modules\@scope");
         fs::create_dir_all(&nested).unwrap();
         junction(&tree.join("node_modules"), &kept);
         junction(&nested.join("linked"), &kept);
+        if command != "worktree" {
+            // `worktree remove` refuses a worktree in another one.
+            let inner = nested.join("inner");
+            let inner = inner.to_str().unwrap();
+            f.git(&repo, &["worktree", "add", "-qb", "inner", inner]);
+        }
 
         // What Git itself refuses still stops everything.
         let run = || {
