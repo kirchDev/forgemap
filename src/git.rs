@@ -1,5 +1,6 @@
 use crate::{
     config::{Forge, Loaded, flag, strarg},
+    gitea,
     hooks::Hooks,
     layout::{self, Repo},
     platform,
@@ -221,7 +222,11 @@ fn forge_command(f: &Forge) -> Result<Command> {
             cmd.env("GITLAB_HOST", &f.host);
             cmd
         }
+        "gitea" => gitea::command(f)?,
         "git" | "azure-devops" => tool("git"),
+        "codeberg" => {
+            bail!("Codeberg runs Forgejo, which Gitea's CLI does not support. Use type: git.")
+        }
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
     })
 }
@@ -275,6 +280,14 @@ fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::
     })
 }
 pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
+    if f.kind == "gitea" {
+        let Some(repo) = gitea::view(f, slug)? else {
+            return Ok(None);
+        };
+        let canonical = repo["full_name"].as_str().context("missing Gitea path")?;
+        layout::parse(canonical)?;
+        return Ok(Some(canonical.to_owned()));
+    }
     let mut cmd = adapter(f)?;
     match f.kind.as_str() {
         "github" => cmd.args(["api", &format!("repos/{slug}"), "--jq", ".full_name"]),
@@ -340,7 +353,7 @@ fn alias_clone_target(
 ) -> Result<(String, Vec<String>)> {
     let path = repo.remote_path(forge, true);
     let (endpoint, sources) = match forge.kind.as_str() {
-        "github" => {
+        "github" | "gitea" => {
             let web = url::Url::parse(&format!("https://{}", forge.host))?;
             let hostname = web.host_str().context("Missing forge hostname")?;
             (
@@ -673,6 +686,7 @@ pub fn clone_one(
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
             None if !f.uses_git() => r.slug(),
+            Some("ssh") if f.kind == "gitea" => gitea::ssh_address(ctx, &r)?,
             Some("ssh") | None => format!("git@{}:{}", f.ssh_host(), r.remote_path(f, true)),
             _ => bail!("Invalid clone protocol"),
         }
@@ -682,7 +696,14 @@ pub fn clone_one(
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
-    // gh and glab hand everything after -- to git clone.
+    if f.kind == "gitea" {
+        // With a parent, gt would make the default branch of a fork track the parent.
+        c.arg("--no-upstream");
+        if io != CloneIo::Terminal {
+            c.arg("--no-input");
+        }
+    }
+    // The forge CLIs hand everything after -- to git clone.
     if !f.uses_git() && (branch.is_some() || size.is_some()) {
         c.arg("--");
     }

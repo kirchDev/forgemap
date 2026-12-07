@@ -1,6 +1,6 @@
 use crate::{
     config::{Loaded, flag},
-    git, layout, moves, tags,
+    git, gitea, layout, moves, tags,
 };
 use anyhow::{Result, bail};
 use clap::ArgMatches;
@@ -106,6 +106,7 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         ("git", "", "https://git-scm.com/"),
         ("gh", "github", "https://cli.github.com/"),
         ("glab", "gitlab", "https://gitlab.com/gitlab-org/cli"),
+        ("gt", "gitea", gitea::CLI_URL),
     ] {
         let mut targets = ctx
             .cfg
@@ -119,6 +120,12 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         let name = format!("{cmd} CLI");
         if !git::installed(cmd) {
             push(&name, "fail", format!("install from {url}"));
+            continue;
+        }
+        if cmd == "gt"
+            && let Err(e) = gitea::check_cli()
+        {
+            push(&name, "fail", e.to_string());
             continue;
         }
         push(&name, "ok", "on PATH".into());
@@ -136,7 +143,15 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 )
             }
         }
-        if cmd == "glab" {
+        if cmd == "gt" {
+            for (alias, f) in targets {
+                let name = format!("gt auth ({alias})");
+                match gitea::login(f) {
+                    Ok(_) => push(&name, "ok", format!("authenticated at {}", f.host)),
+                    Err(e) => push(&name, "warn", format!("{e:#}")),
+                }
+            }
+        } else if cmd == "glab" {
             for (alias, f) in targets {
                 let name = format!("glab auth ({alias})");
                 if git::success(

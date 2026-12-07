@@ -9,6 +9,7 @@ mod discovery;
 mod exec;
 mod fork;
 mod git;
+mod gitea;
 mod grep;
 mod hooks;
 mod import;

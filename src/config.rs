@@ -90,7 +90,10 @@ pub fn bitbucket_host(host: &str) -> &str {
 
 impl Forge {
     pub fn case_insensitive_slugs(&self) -> bool {
-        matches!(self.kind.as_str(), "github" | "gitlab" | "azure-devops")
+        matches!(
+            self.kind.as_str(),
+            "github" | "gitlab" | "gitea" | "azure-devops"
+        )
     }
     pub fn is_azure(&self) -> bool {
         self.kind == "azure-devops"
@@ -804,7 +807,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                     .is_none_or(|v| matches!(v, "ssh" | "https")),
                 "Unknown protocol"
             );
-            if matches!(f.kind.as_str(), "codeberg" | "gitea") {
+            if f.kind == "codeberg" {
                 forge.as_object_mut().unwrap().remove("protocol");
             }
             if creating || flag(a, "default") {
