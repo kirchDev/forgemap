@@ -398,7 +398,11 @@ pub fn quoted(path: &Path) -> String {
 }
 
 /// A private SSH program for parallel clones, or none if it cannot be used.
-pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
+pub fn ssh_program(command: &str) -> Result<Option<(tempfile::TempDir, PathBuf)>> {
+    Ok(ssh_script(command))
+}
+
+fn ssh_script(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
     // Created private: with a permissive umask, others could replace the program.
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))

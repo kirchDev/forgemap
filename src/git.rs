@@ -443,24 +443,128 @@ pub struct Checkout {
 }
 
 /// How a clone shares the terminal with the rest of its batch.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum CloneIo<'a> {
     /// The only clone running: progress and questions go to the terminal.
     Terminal,
     /// One of several: output is held until the clone ends, questions fail it.
     /// Carries the SSH program for users who configured none.
-    Captured(Option<&'a Path>),
+    Captured(&'a BatchSsh),
 }
 
 /// Git resolves GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH. Only Git can
 /// look up core.sshCommand, since an includeIf may match the new repository alone.
 /// So the non-interactive default takes the last place, which holds a program
 /// without options. The name tells Git that it accepts OpenSSH options.
-fn batch_ssh() -> Option<(tempfile::TempDir, PathBuf)> {
-    if std::env::var_os("GIT_SSH").is_some() {
-        return None;
+#[derive(Default)]
+pub struct BatchSsh {
+    program: Option<(tempfile::TempDir, PathBuf)>,
+    /// Why there is no program, until a clone has reported it.
+    problem: std::sync::Mutex<Option<anyhow::Error>>,
+}
+
+impl BatchSsh {
+    fn new() -> Self {
+        if std::env::var_os("GIT_SSH").is_some() {
+            return Self::default();
+        }
+        match platform::ssh_program(BATCH_SSH) {
+            Ok(program) => Self {
+                program,
+                ..Self::default()
+            },
+            Err(e) => Self {
+                problem: Some(e).into(),
+                ..Self::default()
+            },
+        }
     }
-    platform::ssh_program(BATCH_SSH)
+
+    fn program(&self) -> Option<&Path> {
+        self.program.as_ref().map(|(_, program)| program.as_path())
+    }
+
+    /// Say once that a clone has no timeout, if it depends on the missing program.
+    fn warn(&self, uses_ssh: impl Fn() -> bool) {
+        let mut problem = self.problem.lock().unwrap();
+        if problem.is_some()
+            && uses_ssh()
+            && !own_ssh_command()
+            && let Some(e) = problem.take()
+        {
+            eprintln!("Warning: parallel SSH clones have no connect timeout. {e:#}");
+        }
+    }
+}
+
+/// Git with the settings that a new repository gets, not those of the current one.
+fn outside_git(args: &[&str]) -> Option<String> {
+    let mut cmd = tool("git");
+    cmd.env(
+        "GIT_DIR",
+        std::env::temp_dir().join("forgemap-no-repository"),
+    );
+    let out = cmd.args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    out.status.success().then_some(text)
+}
+
+/// Whether Git connects through SSH for a clone target, which can be a plain slug.
+fn uses_ssh(f: &Forge, target: &str) -> bool {
+    let mut url = target.to_owned();
+    if !target.contains(':') {
+        let host = if f.kind == "gitlab" { "--host" } else { "-h" };
+        let protocol = forge_command(f).and_then(|mut cmd| {
+            cmd.args(["config", "get", "git_protocol", host, &f.host]);
+            Ok(cmd.output()?)
+        });
+        url = if protocol.is_ok_and(|out| out.stdout.trim_ascii() == b"ssh") {
+            format!("git@{}:{target}.git", f.host)
+        } else {
+            format!("https://{}/{target}.git", f.host)
+        };
+    }
+    // `insteadOf` can turn the address into another one.
+    let url = outside_git(&["ls-remote", "--get-url", "--", &url]).unwrap_or(url);
+    match url.split_once("://") {
+        Some((scheme, _)) => scheme.contains("ssh"),
+        // One letter before the colon is a drive.
+        None => url
+            .split('/')
+            .next()
+            .and_then(|host| host.find(':'))
+            .is_some_and(|end| end > 1),
+    }
+}
+
+/// Whether the user has an SSH command, also one for some folders only.
+fn own_ssh_command() -> bool {
+    const KEY: &str = "core.sshCommand";
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || outside_git(&["config", KEY]).is_some() {
+        return true;
+    }
+    let conditional = [
+        "config",
+        "--includes",
+        "--show-origin",
+        "-z",
+        "--type=path",
+        "--get-regexp",
+        r"^includeif\..*\.path$",
+    ];
+    let found = outside_git(&conditional).unwrap_or_default();
+    let fields: Vec<_> = found.split('\0').collect();
+    fields.as_chunks::<2>().0.iter().any(|entry| {
+        let origin = Path::new(entry[0].trim_start_matches("file:"));
+        let file = entry[1].split_once('\n').map(|(_, path)| path);
+        // A relative path starts at the file that names it.
+        let file = file.map(|path| origin.with_file_name("").join(path));
+        file.is_some_and(|file| {
+            file.to_str().is_some_and(|file| {
+                outside_git(&["config", "--includes", "--file", file, KEY]).is_some()
+            })
+        })
+    })
 }
 
 /// Make every question fail. Parallel clones cannot share one terminal.
@@ -586,7 +690,7 @@ fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
             .stdout(Stdio::from(std::io::stderr()))
             .status()?
             .success(),
-        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh)?.0,
+        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh.program())?.0,
     };
     ensure!(
         fetched,
@@ -695,7 +799,10 @@ pub fn clone_one(
     }
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
-        CloneIo::Captured(ssh) => captured_clone(&mut c, &r.qualified(), ssh),
+        CloneIo::Captured(ssh) => {
+            ssh.warn(|| ssh_alias.is_some() || uses_ssh(f, &target));
+            captured_clone(&mut c, &r.qualified(), ssh.program())
+        }
     };
     // Other clones of a batch may need the same folders, but a branch is for one clone.
     if cloned.is_err() && branch.is_some() {
@@ -809,8 +916,8 @@ pub fn clone_batch(
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
-        ssh = batch_ssh();
-        CloneIo::Captured(ssh.as_ref().map(|(_, program)| program.as_path()))
+        ssh = BatchSsh::new();
+        CloneIo::Captured(&ssh)
     };
     let targets: Vec<_> = slugs
         .iter()

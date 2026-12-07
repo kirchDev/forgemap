@@ -760,20 +760,56 @@ fn profiles_stay_as_they_are_if_a_junction_does_not_work() {
 }
 
 #[test]
-fn parallel_clones_warn_once_if_the_temporary_folder_is_not_private() {
+fn parallel_clones_warn_once_if_ssh_has_no_timeout() {
     let f = Fixture::new();
+    f.tool(
+        "gh",
+        r#"case "$1" in config) echo "$PROTOCOL"; exit ;; esac
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:team/${4##*[/\\]}.git""#,
+    );
     let temp = f.dir.path().join("temp");
     fs::create_dir(&temp).unwrap();
-    for shared in [false, true] {
-        if shared {
-            share(&temp, true);
-        }
+    let mut number = 0;
+    let mut warnings = |protocol: &str, setting: &str, env: &[(&str, &str)]| {
+        number += 1;
+        f.config(&format!(r#"{{"root":"~/code"{setting}}}"#));
         let mut clone = f.forgemap();
         clone.env("TEMP", &temp).env("TMP", &temp);
-        let slugs = ["a", "b"].map(|name| format!("team/{name}{shared}"));
+        clone.env("PROTOCOL", protocol).envs(env.iter().copied());
+        let slugs = ["a", "b"].map(|name| format!("team/{name}{number}"));
         let (_, error) = text(clone.arg("clone").args(slugs), 0);
-        let warnings = error.matches("have no connect timeout").count();
-        assert_eq!(warnings, usize::from(shared), "{error}");
+        error.matches("have no connect timeout").count()
+    };
+    let ssh = r#","protocol":"ssh""#;
+    let https = r#","protocol":"https""#;
+    assert_eq!(warnings("ssh", ssh, &[]), 0);
+    share(&temp, true);
+    assert_eq!(warnings("https", ssh, &[]), 1);
+    assert_eq!(warnings("ssh", "", &[]), 1);
+    assert_eq!(warnings("https", "", &[]), 0);
+    assert_eq!(warnings("ssh", https, &[]), 0);
+    for name in ["GIT_SSH_COMMAND", "GIT_SSH"] {
+        assert_eq!(warnings("ssh", ssh, &[(name, "ssh")]), 0, "{name}");
+    }
+    // Git can replace the address.
+    let git_config = f.home.join(".gitconfig");
+    for (text, protocol, expected) in [
+        (
+            "[url \"git@github.com:\"]\ninsteadOf = https://github.com/\n",
+            https,
+            1,
+        ),
+        (
+            "[url \"https://github.com/\"]\ninsteadOf = git@github.com:\n",
+            ssh,
+            0,
+        ),
+        ("[core]\nsshCommand = ssh -4\n", ssh, 0),
+        ("[includeIf \"gitdir/i:~/code/\"]\npath = own\n", ssh, 0),
+    ] {
+        fs::write(f.home.join("own"), "[core]\nsshCommand = ssh -4\n").unwrap();
+        fs::write(&git_config, text).unwrap();
+        assert_eq!(warnings("https", protocol, &[]), expected, "{text}");
     }
 }
 
