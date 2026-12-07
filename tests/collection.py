@@ -1,5 +1,6 @@
 """Public CLI workflows against isolated local Git repositories and tool doubles."""
 
+import functools
 import json
 import os
 import re
@@ -13,12 +14,32 @@ import subprocess
 import tempfile
 import unittest
 
+WINDOWS = os.name == "nt"
+BASH = "bash"
+if WINDOWS:
+    # System32 can hold a bash.exe that starts WSL.
+    GIT_HOME = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[2]
+    BASH = str(GIT_HOME / "usr/bin/bash.exe")
+    # Shell scripts must not get Windows line endings.
+    Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
+
+# The shell of Git for Windows has paths of its own. Show those that forgemap sees.
+TOOL_PATHS = """[ -z "$HOME" ] || HOME=$(cygpath -m "$HOME")
+pwd() { builtin pwd -W; }
+PWD=$(pwd)
+""" if WINDOWS else ""
+PWD = 'pwd() { cygpath -w "$PWD"; }\n' if WINDOWS else ""
+
+
+def find_shell(name):
+    return BASH if name == "bash" else shutil.which(name)
+
 
 class Collection(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.tools = self.root / "tools"
         self.tools.mkdir()
         self.home = self.root / "home"
@@ -37,6 +58,12 @@ class Collection(unittest.TestCase):
             "GIT_COMMITTER_DATE": "2018-01-02T03:04:05Z",
             "FORGEMAP_NO_UPDATE_CHECK": "1",
         }
+        if WINDOWS:
+            system = Path(os.environ["SystemRoot"])
+            paths = [self.tools, GIT_HOME / "cmd", GIT_HOME / "usr/bin", system / "System32", system]
+            self.env["PATH"] = os.pathsep.join(map(str, paths))
+            for name in ("SystemRoot", "TEMP", "TMP"):
+                self.env[name] = os.environ[name]
         if "LLVM_PROFILE_FILE" in os.environ:
             self.env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
 
@@ -55,8 +82,20 @@ class Collection(unittest.TestCase):
 
     def tool(self, name, body):
         path = self.tools / name
-        path.write_text("#!/bin/sh\n" + body + "\n")
+        if WINDOWS:
+            body = body.replace("/usr/bin/git", "/cmd/git")
+            shutil.copy(os.environ["FORGEMAP_FIXTURE_LAUNCHER"], f"{path}.exe")
+        path.write_text("#!/bin/sh\n" + TOOL_PATHS + body + "\n")
         path.chmod(0o755)
+
+    def opener(self, body):
+        """The program that shows folders and web pages on this system."""
+        for name in ("xdg-open", "open", "explorer"):
+            self.tool(name, body)
+
+    def link_forgemap(self):
+        suffix = ".exe" if WINDOWS else ""
+        (self.tools / f"forgemap{suffix}").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
 
     def git(self, repo, *args):
         return subprocess.check_output(["git", "-C", repo, *args], env=self.env, text=True).strip()
@@ -160,6 +199,7 @@ fi""")
             self.assertFalse((checkout / "service").exists())
             self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold arbitrary bytes")
     def test_agent_reports_preserve_non_utf8_paths(self):
         root = self.root / os.fsdecode(b"layout-\xff")
         repo = self.repo(root / "comGithub/team/project", "git@github.com:team/project.git")
@@ -194,7 +234,7 @@ fi""")
             json.loads(self.cli("path", "--cloned", "team/project@topic", "--format=json", cwd=root).stdout),
             {"path": None},
         )
-        self.tool("xdg-open", 'printf %s "$1" > opened')
+        self.opener('printf %s "$1" > opened')
         self.assertEqual(json.loads(self.cli("open", "team/project", "--format=json", cwd=root).stdout),
                          {"opened": None})
         self.assertEqual((root / "opened").read_bytes(), os.fsencode(repo))
@@ -209,9 +249,9 @@ fi""")
     def test_agent_format_bypasses_shell_navigation(self):
         (self.root / "forgemap.config.json").write_text("{}")
         repo = self.repo("comGithub/team/project")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         for shell in ("bash", "zsh", "fish", "powershell"):
-            exe = shutil.which("pwsh" if shell == "powershell" else shell)
+            exe = find_shell("pwsh" if shell == "powershell" else shell)
             if not exe:
                 continue
             with self.subTest(shell=shell):
@@ -220,7 +260,7 @@ fi""")
                 if shell == "powershell":
                     args = [exe, "-NoProfile", "-Command", wrapper + "\n" + invocation + "\n(Get-Location).Path"]
                 else:
-                    args = [exe, "-c", wrapper + "\n" + invocation + "\npwd"]
+                    args = [exe, "-c", PWD + wrapper + "\n" + invocation + "\npwd"]
                 out = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
                                      text=True, timeout=30, check=True)
                 document, cwd = out.stdout.rstrip("\n").rsplit("\n", 1)
@@ -297,9 +337,9 @@ fi""")
         self.assertTrue(added.is_dir())
         self.git(main, "show-ref", "--verify", "refs/heads/agents/topic")
 
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         shell = subprocess.run(
-            ["bash", "-ec", 'eval "$(forgemap shell-init bash)"; forgemap wt new/branch; pwd; forgemap cd team/project@main; pwd'],
+            [BASH, "-ec", PWD + 'eval "$(forgemap shell-init bash)"; forgemap wt new/branch; pwd; forgemap cd team/project@main; pwd'],
             cwd=main, env=self.env, text=True, capture_output=True, check=True,
         )
         self.assertEqual(shell.stdout.splitlines(), [str(added), str(main)])
@@ -591,6 +631,7 @@ fi""")
         self.cli("profile", "apply", "--yes")
         self.assertEqual(self.git(repo, "config", "user.name"), "Two")
 
+    @unittest.skipIf(WINDOWS, "Unix file modes; tests/windows.rs covers access lists")
     def test_profile_apply_keeps_generated_files_private(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
             "profiles": {"p": {"user.name": "One"}}, "defaultForge": "f",
@@ -799,7 +840,7 @@ exec /usr/bin/git "$@"
             shutil.rmtree(self.root / "comGithub" / owner)
 
     def test_named_wrapper_completes_nested_commands_and_flags(self):
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         script = """
             eval "$(forgemap shell-init bash --name fm)"
             handler=$(complete -p fm) || exit 1
@@ -809,7 +850,7 @@ exec /usr/bin/git "$@"
             "$handler" fm --fo migrate
             printf '%s\n' "${COMPREPLY[@]}"
         """
-        out = subprocess.run(["bash", "-ec", script], cwd=self.root, env=self.env,
+        out = subprocess.run([BASH, "-ec", script], cwd=self.root, env=self.env,
                              capture_output=True, text=True, check=True)
         self.assertIn("--format", out.stdout.splitlines())
 
@@ -817,7 +858,7 @@ exec /usr/bin/git "$@"
     def test_bash_tab_completes_across_readline_word_breaks(self):
         import pty
 
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         (self.root / "forgemap.config.json").write_text("{}")
         (self.root / "comGithub/team/tool/.git").mkdir(parents=True)
         (self.root / "team settings [draft].json").write_text("{}")
@@ -871,7 +912,7 @@ fm() { printf '%s\\n' "$@" >> completed; }
         fish = shutil.which("fish")
         if not fish:
             self.skipTest("fish unavailable")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         script = "forgemap shell-init fish --name fm | source; complete -C 'fm config migrate --fo'"
         out = subprocess.run([fish, "--no-config", "-c", script], cwd=self.root, env=self.env,
                              capture_output=True, text=True, check=True)
@@ -884,8 +925,11 @@ fm() { printf '%s\\n' "$@" >> completed; }
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("pwsh unavailable for interactive shell assertions")
-        (self.tools / "pwsh").symlink_to(pwsh)
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        if WINDOWS:
+            self.env["PATH"] += os.pathsep + str(Path(pwsh).parent)
+        else:
+            (self.tools / "pwsh").symlink_to(pwsh)
+        self.link_forgemap()
         (self.root / "forgemap.config.json").write_text("{}")
         repo = self.repo("comGithub/team/tool")
         quoted = [f"team/q{i}{c}a b{c}{c} $x" for i, c in enumerate("'\u2018\u2019\u201a\u201b\"\u201c\u201d\u201e`")]
@@ -925,11 +969,12 @@ Get-Content -LiteralPath $PROFILE
         for value in ["--format", "slug", "team/tool", str(repo), "shell-init powershell --name fm"]:
             self.assertIn(value, out.stdout)
 
+    @unittest.skipIf(WINDOWS, "selects an edition through HOME, which PowerShell on Windows ignores")
     def test_install_uses_the_selected_powershell_edition(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("pwsh unavailable")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         (self.tools / "pwsh").symlink_to(pwsh)
         self.tool("powershell", 'export HOME="$HOME/desktop"; exec "$TEST_PWSH" "$@"')
         self.env.update(SHELL=str(self.tools / "powershell"), TEST_PWSH=pwsh)
@@ -1127,15 +1172,14 @@ Get-Content -LiteralPath $PROFILE
             "local": {"type": "git", "host": "private.example", "dir": "local"}
         }}))
         self.env["FORGEMAP_CONFIG"] = str(config)
-        self.tool("xdg-open", 'touch "$HOME/opened"')
+        self.opener('touch "$HOME/opened"')
         self.assertEqual(self.cli("open", "--print", "ssh://dev@git.example:2222/g/sub/r.git").stdout,
                          "https://git.example:8443/g/sub/r\n")
         self.assertEqual(self.cli("open", "--web", "--print", "plain:g/sub/r").stdout,
                          "https://web.example:9443/projects/g/sub/r\n")
         self.assertIn("webBase", self.cli("open", "--web", "local:g/r", code=1).stderr)
         self.assertFalse((self.home / "opened").exists())
-        for opener in ["xdg-open", "open"]:
-            self.tool(opener, 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
         self.cli("open", "--web", "plain:g/sub/r")
         self.assertEqual((self.home / "opened").read_text(), "https://web.example:9443/projects/g/sub/r\n")
 
@@ -1162,11 +1206,11 @@ Get-Content -LiteralPath $PROFILE
             "org/My%20Project/App%20(old)",
         ]:
             with self.subTest(address=address):
-                self.assertEqual(self.cli("path", address).stdout, f"{base}/org/My Project/App (old)\n")
+                self.assertEqual(self.cli("path", address).stdout, f"{base / 'org/My Project/App (old)'}\n")
                 self.assertEqual(self.cli("open", "--print", address).stdout,
                                  "https://dev.azure.com/org/My%20Project/_git/App%20(old)\n")
         for address in ["https://dev.azure.com/org/_git/tool", "git@ssh.dev.azure.com:v3/org/tool/tool"]:
-            self.assertEqual(self.cli("path", address).stdout, f"{base}/org/tool/tool\n")
+            self.assertEqual(self.cli("path", address).stdout, f"{base / 'org/tool/tool'}\n")
 
         checkout = self.repo(base / "org/Größe/tool", "git@ssh.dev.azure.com:v3/org/Gr%C3%B6%C3%9Fe/tool")
         self.assertEqual(self.cli("open", "--print", cwd=checkout).stdout,
@@ -1183,10 +1227,10 @@ Get-Content -LiteralPath $PROFILE
                 for address in [f"https://dev.azure.com/org/{part}/_git/{part}", f"az:org/{name}/{name}",
                                 f"git@ssh.dev.azure.com:v3/org/{part}/{part}",
                                 f"ssh://git@ssh.dev.azure.com/v3/org/{part}/{part}"]:
-                    self.assertEqual(self.cli("path", address).stdout, f"{base}/org/{name}/{name}\n")
+                    self.assertEqual(self.cli("path", address).stdout, f"{base / 'org' / name / name}\n")
                 web = self.cli("open", "--print", f"az:org/{name}/{name}").stdout.strip()
                 self.assertEqual(unquote(web), f"https://dev.azure.com/org/{name}/_git/{name}")
-                self.assertEqual(self.cli("path", web).stdout, f"{base}/org/{name}/{name}\n")
+                self.assertEqual(self.cli("path", web).stdout, f"{base / 'org' / name / name}\n")
 
     def test_azure_names_with_an_at_sign_keep_worktree_addresses(self):
         base = self.azure_config()
@@ -1268,7 +1312,7 @@ exec /usr/bin/git "$@\"""")
                 self.assertEqual((self.root / "cloned").read_text().splitlines()[-1], url)
                 self.assertEqual(self.git(path, "remote", "get-url", "origin"), url)
         again = self.cli("clone", "https://dev.azure.com/ORG/my%20project/_git/One")
-        self.assertEqual(again.stdout, f"{base}/org/My Project/one\n")
+        self.assertEqual(again.stdout, f"{base / 'org/My Project/one'}\n")
         self.assertIn("unsupported", self.cli("create", "az:org/My Project/new", code=1).stderr)
         self.cli("clone", "--list", "--forge", "az", code=1)
 
@@ -1328,8 +1372,7 @@ exec /usr/bin/git "$@\"""")
         checkout = self.repo("plain/dept/team/-/repo", origin)
         expected = "https://browse.example/repos/dept/team/-/repo\n"
         opened = self.home / "opened"
-        for opener in ["xdg-open", "open"]:
-            self.tool(opener, 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
 
         for args in [("plain:dept/team/-/repo",), (origin,), ()]:
             with self.subTest(args=args):
@@ -1438,6 +1481,7 @@ exec /usr/bin/git "$@\"""")
             fails("cannot be used with", code=2, args=(other, "team/project"))
         self.assertFalse((self.home / "edited").exists())
 
+    @unittest.skipIf(WINDOWS, "Windows has no signals")
     def test_open_editor_owns_terminal_signals(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -1558,11 +1602,10 @@ exec /usr/bin/git "$@\"""")
         self.several_roots()
         kept = self.repo("main/src/team/tool")
         (self.root / "disk").rmdir()
-        binary = Path(os.environ["FORGEMAP_FIXTURE_BINARY"])
-        (self.tools / "forgemap").symlink_to(binary)
+        self.link_forgemap()
         out = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-c",
-             'eval "$(command forgemap shell-init bash)"; forgemap cd too; echo $?; pwd; '
+            [BASH, "--noprofile", "--norc", "-c",
+             PWD + 'eval "$(command forgemap shell-init bash)"; forgemap cd too; echo $?; pwd; '
              'forgemap cd absent; echo $?; pwd'],
             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
         )
@@ -1798,7 +1841,7 @@ forges:
         self.assertEqual(self.cli("pick", "tool").stdout.strip(), str(path))
         self.assertIn("No matching", self.cli("pick", "absent", code=1).stderr)
         self.assertIn("shell wrapper", self.cli("cd", code=1).stderr)
-        self.tool("xdg-open", 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
         self.tool("open", 'echo "$1" > "$HOME/opened"')
         self.cli("open", "tool")
         self.assertEqual((self.home / "opened").read_text().strip(), str(path))
@@ -1833,7 +1876,7 @@ forges:
         }))
         exact = self.repo("hub/team/skills", "https://github.com/team/skills")
         scattered = self.repo("hub/some-kinds/illustrations")
-        self.tool("xdg-open", 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
         self.tool("open", 'echo "$1" > "$HOME/opened"')
 
         def path(*args):
@@ -2092,7 +2135,7 @@ forges:
         old = self.repo("comGithub/team/old", "git@github.com:team/new.git")
         new = old.with_name("new")
         self.git(old, "worktree", "add", "-qb", "topic", str(self.root / "linked"))
-        self.tool("git", f'if [ "$PWD" = "{new}" ] && [ "$1 $2" = "worktree repair" ]; then exit 1; fi\nexec /usr/bin/git "$@"')
+        self.tool("git", f'if [ "$PWD" = "{new.as_posix()}" ] && [ "$1 $2" = "worktree repair" ]; then exit 1; fi\nexec /usr/bin/git "$@"')
         self.cli("move", "team/old", "--no-remote-check", code=1)
         self.assertTrue(old.joinpath(".git").is_dir())
         self.assertFalse(new.exists())
@@ -2110,7 +2153,7 @@ forges:
     def test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied(self):
         old = self.repo("comGithub/team/OLD", "git@github.com:team/new.git")
         new = old.with_name("new")
-        self.tool("git", f'if [ "$PWD" = "{new}" ] && [ "$1 $2" = "worktree repair" ]; then mkdir "{old}"; exit 1; fi\nexec /usr/bin/git "$@"')
+        self.tool("git", f'if [ "$PWD" = "{new.as_posix()}" ] && [ "$1 $2" = "worktree repair" ]; then mkdir "{old}"; exit 1; fi\nexec /usr/bin/git "$@"')
         result = json.loads(self.cli("validate", "--fix", "--yes", "--json", code=1).stdout)
         error = next(row["message"] for row in result["checks"] if row["severity"] == "fail")
         self.assertIn(str(old), error)
@@ -3009,10 +3052,10 @@ fi
         repo = self.repo("lab/team/project", "https://gitlab.example/Team/Project.git")
         self.assertEqual(self.cli("clone", "lab:team/project").stdout, f"{repo}\n")
 
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         wrapper = self.cli("shell-init", "bash", "--name", "fm").stdout
         out = subprocess.run(
-            ["bash", "-c", wrapper + "\nfm clone lab:TEAM/PROJECT && pwd"],
+            [BASH, "-c", PWD + wrapper + "\nfm clone lab:TEAM/PROJECT && pwd"],
             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -3042,7 +3085,7 @@ fi
         self.assertIn("one, two", error)
         self.assertIn("qualified slug", error)
         self.assertEqual(self.cli("path", "https://forge.example/team/sub/demo/-/issues/42").stdout,
-                         f"{self.root}/work/team/sub/demo/-/issues/42\n")
+                         f"{self.root / 'work/team/sub/demo/-/issues/42'}\n")
 
     def test_clone_compares_the_entire_transport_path(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
@@ -3075,7 +3118,7 @@ fi
         self.git(lab, "remote", "set-url", "origin", f"https://lab.example/{page}.git")
         self.assertEqual(self.cli("clone", f"https://lab.example/{page}", code=1).stdout, "")
         for scheme in ("ssh://git@lab.example/", "git@lab.example:"):
-            self.assertEqual(self.cli("path", scheme + page).stdout, f"{self.root}/lab/{page}\n")
+            self.assertEqual(self.cli("path", scheme + page).stdout, f"{self.root / 'lab' / page}\n")
 
     def test_single_clone_leaves_prompts_and_ssh_command_to_the_user(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
@@ -3098,6 +3141,7 @@ exec git-upload-pack '{self.root}/served'""")
         self.assertNotIn("BatchMode", default)
         self.assertRegex(custom, r"^my-ssh\|\|-i work ")
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold arbitrary bytes")
     def test_single_clone_preserves_checkout_path_bytes(self):
         parent = self.root / os.fsdecode(b"root-\xff")
         parent.mkdir()
@@ -3114,18 +3158,18 @@ exec git-upload-pack '{self.root}/served'""")
         config = self.root / "custom.json"
         root_name = "my\nrepos:work" if os.name == "posix" else "my\nrepos"
         config.write_text(json.dumps({"root": root_name}))
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         self.tool(
             "gh",
             'git init -q "$4" && git -C "$4" remote add origin "https://github.com/${3}.git"',
         )
         for shell in ("bash", "zsh", "fish"):
-            executable = shutil.which(shell)
+            executable = find_shell(shell)
             if not executable:
                 continue
             with self.subTest(shell=shell):
                 wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
-                script = wrapper + f"""
+                script = PWD + wrapper + f"""
 fm clone --config custom.json team/{shell} || exit 1
 pwd
 builtin cd "$HOME/.." || exit 1
@@ -3150,7 +3194,7 @@ pwd
     def test_clone_never_enters_a_different_or_missing_checkout(self):
         self.cli("config", "init")
         repo = self.repo("comGithub/team/present", "https://github.com/wrong/present.git")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         wrapper = self.cli("shell-init", "bash", "--name", "fm").stdout
         for origin in (
             "https://github.com/wrong/present.git",
@@ -3161,7 +3205,7 @@ pwd
         ):
             self.git(repo, "remote", "set-url", "origin", origin)
             out = subprocess.run(
-                ["bash", "-c", wrapper + "\nfm clone team/present; pwd"],
+                [BASH, "-c", PWD + wrapper + "\nfm clone team/present; pwd"],
                 env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(out.stdout, f"{self.root}\n")
@@ -3599,6 +3643,7 @@ fi""",
         self.assertEqual((self.root / "cloned").read_text().splitlines()[-1], "me/tool")
         self.assertNotIn("group/pkg", (self.root / "cloned").read_text())
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
     def test_clone_picker_marks_forks_and_keeps_paths_off_stdout(self):
         import pty
         import select
@@ -3932,6 +3977,7 @@ exec git-upload-pack '{self.root}/served'""")
                 for line in lines:
                     self.assertTrue(line.startswith(expected), line)
 
+    @unittest.skipIf(WINDOWS, "Windows needs no SSH program of its own")
     def test_parallel_clone_keeps_its_ssh_program_private_under_any_umask(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
             "defaultForge": "plain",
@@ -4097,6 +4143,7 @@ exec {git} "$@" """)
         self.assertEqual(json.loads(target.read_text())["version"], 1)
         self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
+    @unittest.skipIf(WINDOWS, "Unix file modes")
     def test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories(self):
         self.backup_config()
         self.repo("hub/team/api", "git@github.com:team/api.git")
@@ -4213,6 +4260,7 @@ exec {git} "$@" """)
         self.assertEqual(self.cloned(), ["team/new"])
         self.assertTrue((self.root / "work/team/new/.git").exists())
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
     def test_restore_asks_once(self):
         import pty
 
@@ -4700,6 +4748,7 @@ done""")
         self.cli("grep", "nothing", code=1)
         self.assertEqual(self.noted(), [])
 
+    @unittest.skipIf(WINDOWS, "Unix file modes; tests/windows.rs covers access lists")
     def test_unusable_user_level_hooks_are_skipped_with_a_message(self):
         self.backup_config()
         self.tool("gh", """[ "$2" = clone ] || exit 0
@@ -5095,8 +5144,8 @@ exec /usr/bin/git "$@"
         self.env["GIT_DIR"] = str(self.root / "elsewhere")
         out = self.cli("exec", "--filter", "team", "--", "show", "$HOME *", "--format", "json")
         self.assertEqual(out.stdout, (
-            f"==> github:team/a <==\n{a}|$HOME *|--format|json|\n"
-            f"==> github:team/b <==\n{b}|$HOME *|--format|json|\n"
+            f"==> github:team/a <==\n{a.as_posix()}|$HOME *|--format|json|\n"
+            f"==> github:team/b <==\n{b.as_posix()}|$HOME *|--format|json|\n"
         ))
         self.assertEqual(out.stderr, "github:team/a: note\ngithub:team/b: note\n")
         rows = json.loads(self.cli("exec", "--query", "team/b", "--format", "json", "--",
@@ -5176,6 +5225,7 @@ basename "$PWD"
             self.assertTrue(stdout.startswith("first\n"), stdout[:40])
             self.assertIn("last\n", stdout)
 
+    @unittest.skipIf(WINDOWS, "uses a Unix process id; tests/windows.rs has its own")
     def test_exec_does_not_wait_for_a_background_process(self):
         self.repo("comGithub/team/a")
         (stdout, _), = self.exec_rows("sleep 25 & echo $!")

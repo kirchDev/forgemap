@@ -1,9 +1,12 @@
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+
+use forgemap::platform::native;
+
+mod shim;
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -11,16 +14,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shim::tempdir();
         let fixture = Self { dir };
         fixture.tool("gh", "echo \"${2#repos/}\"");
         fixture
     }
 
     fn tool(&self, name: &str, body: &str) {
-        let path = self.dir.path().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        shim::tool(&self.dir.path().join(name), body);
     }
 
     fn command(&self, program: &str) -> Command {
@@ -29,7 +30,7 @@ impl Fixture {
         path.extend(env::split_paths(&env::var_os("PATH").unwrap()));
         let mut cmd = Command::new(program);
         cmd.env_clear()
-            .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+            .envs(shim::environment())
             .env("HOME", home)
             .env("PATH", env::join_paths(path).unwrap())
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -60,7 +61,7 @@ impl Fixture {
     }
 
     fn repo(&self, name: &str) -> PathBuf {
-        let repo = self.dir.path().join("comGithub/tools").join(name);
+        let repo = native(self.dir.path().join("comGithub/tools").join(name));
         fs::create_dir_all(&repo).unwrap();
         self.git(&repo, &["init", "-q", "-b", "main"]);
         self.git(&repo, &["commit", "--allow-empty", "-qm", "Fixture"]);
@@ -221,7 +222,7 @@ const INCLUDE_ALL: [&str; 4] = [
 impl Fixture {
     /// Both commands keep the only repository, tools/parent, and say why.
     fn assert_kept(&self, reason: &str, flags: &[&str]) {
-        let repo = self.dir.path().join("comGithub/tools/parent");
+        let repo = native(self.dir.path().join("comGithub/tools/parent"));
         for mode in ["--dry-run", "--yes"] {
             let delete = self.cli(&[&["delete", "github:tools/parent", mode], flags].concat());
             assert_eq!(delete.status.code(), Some(1));
@@ -352,19 +353,19 @@ fn nested_checkouts_block_deletion_but_registered_worktrees_do_not() {
     let repo = f.repo("parent");
     fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
     f.publish(&repo);
-    let topic = repo.join(".worktrees/topic");
+    let topic = native(repo.join(".worktrees/topic"));
     let external = f.dir.path().join("external");
     for tree in [&topic, &external] {
         let path = tree.to_str().unwrap();
         f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
     }
     for root in [&repo, &external] {
-        let clone = root.join("vendor/deep/tool");
+        let clone = native(root.join("vendor/deep/tool"));
         f.local_checkout(&clone);
         f.assert_kept(&nested(root, &clone), &INCLUDE_ALL);
         fs::remove_dir_all(root.join("vendor")).unwrap();
     }
-    let clone = topic.join("vendor/tool");
+    let clone = native(topic.join("vendor/tool"));
     f.local_checkout(&clone);
     f.assert_kept(&nested(&repo, &clone), &INCLUDE_ALL);
     fs::remove_dir_all(topic.join("vendor")).unwrap();
@@ -411,7 +412,7 @@ fn an_unreadable_folder_blocks_deletion_and_cleanup() {
     f.publish(&repo);
     let private = repo.join("private");
     fs::create_dir(&private).unwrap();
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    shim::set_listable(&private, false);
     // Root can read every folder.
     if fs::read_dir(&private).is_err() {
         f.assert_kept(
@@ -419,5 +420,5 @@ fn an_unreadable_folder_blocks_deletion_and_cleanup() {
             &INCLUDE_ALL,
         );
     }
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    shim::set_listable(&private, true);
 }

@@ -1,0 +1,601 @@
+//! What differs on Windows: places, names, paths, programs, access lists and deletion.
+#![cfg(windows)]
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use forgemap::platform::native;
+
+mod shim;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    home: PathBuf,
+}
+
+impl Fixture {
+    /// A configuration with one root, and a `gh` that creates what it should clone.
+    fn new() -> Self {
+        let dir = shim::tempdir();
+        let home = dir.path().join("home");
+        fs::create_dir_all(dir.path().join("tools")).unwrap();
+        fs::create_dir_all(home.join(".config/forgemap")).unwrap();
+        let fixture = Self { dir, home };
+        fixture.config(r#"{"root":"~/code"}"#);
+        fixture.tool(
+            "gh",
+            r#"printf '%s\n' "$@" >> "$HOME/calls"
+case "$1" in api) echo "${2#repos/}"; exit ;; esac
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git""#,
+        );
+        fixture
+    }
+
+    fn config(&self, text: &str) {
+        fs::write(self.config_file(), text).unwrap();
+    }
+
+    fn config_file(&self) -> PathBuf {
+        native(self.home.join(".config/forgemap/forgemap.config.json"))
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        shim::tool(&self.dir.path().join("tools").join(name), body);
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.home.join("calls")).unwrap_or_default()
+    }
+
+    fn path(&self) -> Vec<PathBuf> {
+        let mut path = vec![self.dir.path().join("tools")];
+        path.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+        path
+    }
+
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(shim::environment())
+            .env("USERPROFILE", &self.home)
+            .env("PATH", env::join_paths(self.path()).unwrap())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("FORGEMAP_NO_UPDATE_CHECK", "1")
+            .current_dir(self.dir.path());
+        command
+    }
+
+    fn forgemap(&self) -> Command {
+        self.command(env!("CARGO_BIN_EXE_forgemap"))
+    }
+
+    fn cli(&self, args: &[&str]) -> String {
+        text(self.forgemap().args(args), 0).0
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        text(self.forgemap().args(args), 1).1
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) {
+        let identity = ["-c", "user.name=Fixture", "-c", "user.email=f@example.test"];
+        let mut git = self.command("git");
+        text(git.current_dir(dir).args(identity).args(args), 0);
+    }
+
+    /// A pushed checkout in the default layout.
+    fn repo(&self, slug: &str) -> PathBuf {
+        let repo = native(self.home.join("code/comGithub").join(slug));
+        fs::create_dir_all(&repo).unwrap();
+        self.git(&repo, &["init", "-qb", "main"]);
+        fs::write(repo.join("file"), "text").unwrap();
+        self.git(&repo, &["add", "."]);
+        self.git(&repo, &["commit", "-qm", "Fixture"]);
+        let origin = format!("git@github.com:{slug}.git");
+        self.git(&repo, &["remote", "add", "origin", &origin]);
+        self.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo
+    }
+}
+
+fn text(command: &mut Command, code: i32) -> (String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command.output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    );
+    assert_eq!(status.code(), Some(code), "{command:?}: {stdout}{stderr}");
+    (stdout, stderr)
+}
+
+fn line(path: &Path) -> String {
+    format!("{}\n", path.display())
+}
+
+/// Let everyone change a file or directory, or take that back.
+fn share(path: &Path, shared: bool) {
+    let change: &[&str] = if shared {
+        &["/grant", "*S-1-1-0:(M)"]
+    } else {
+        &["/remove:g", "*S-1-1-0"]
+    };
+    text(Command::new("icacls").arg(path).args(change), 0);
+}
+
+#[test]
+fn the_home_directory_is_home_or_else_the_user_profile() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    assert_eq!(f.cli(&["path", "--cloned", "team/tool"]), line(&repo));
+    let show: serde_json::Value = serde_json::from_str(&f.cli(&["config", "show"])).unwrap();
+    assert_eq!(show["configFile"], f.config_file().to_str().unwrap());
+    f.cli(&["status"]);
+    assert!(f.home.join(".cache/forgemap").is_dir());
+
+    let other = f.dir.path().join("other");
+    fs::create_dir_all(other.join(".config/forgemap")).unwrap();
+    let config = other.join(".config/forgemap/forgemap.config.yaml");
+    fs::write(config, "root: ~/elsewhere\n").unwrap();
+    let expected = line(&native(other.join("elsewhere/comGithub/team/tool")));
+    let found = text(
+        f.forgemap().env("HOME", &other).args(["path", "team/tool"]),
+        0,
+    );
+    assert_eq!(found.0, expected);
+    // A relative home would let the current directory supply the configuration.
+    for relative in ["other", r"\other", "C:other", ""] {
+        let mut path = f.forgemap();
+        path.env("HOME", relative)
+            .args(["path", "--cloned", "tool"]);
+        assert_eq!(text(&mut path, 0).0, line(&repo), "{relative}");
+    }
+    let xdg = other.join(".config");
+    let found = text(
+        f.forgemap()
+            .env("XDG_CONFIG_HOME", xdg)
+            .args(["path", "team/tool"]),
+        0,
+    );
+    assert_eq!(
+        found.0,
+        line(&native(f.home.join("elsewhere/comGithub/team/tool")))
+    );
+}
+
+#[test]
+fn every_spelling_of_a_root_gives_the_same_plain_path() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    let root = f.home.join("code").to_str().unwrap().to_owned();
+    for spelling in [
+        root.clone(),
+        root.replace('\\', "/"),
+        format!(r"{root}\"),
+        format!(r"\\?\{root}"),
+        format!("{root}/../code/."),
+    ] {
+        f.config(&serde_json::json!({ "root": spelling }).to_string());
+        assert_eq!(f.cli(&["list"]), line(&repo), "{spelling}");
+        let new = native(Path::new(&root).join("comGithub/team/new"));
+        assert_eq!(f.cli(&["path", "team/new"]), line(&new), "{spelling}");
+    }
+    let config = f.config_file().to_str().unwrap().replace('\\', "/");
+    let show = f.cli(&["config", "show", "--config", &config]);
+    let show: serde_json::Value = serde_json::from_str(&show).unwrap();
+    assert_eq!(show["configFile"], f.config_file().to_str().unwrap());
+}
+
+#[test]
+fn another_case_names_the_same_checkout() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    let upper = repo.to_str().unwrap().to_uppercase();
+    assert_eq!(f.cli(&["path", "--cloned", &upper]), line(&repo));
+    let mut here = f.forgemap();
+    here.current_dir(&upper);
+    assert!(
+        text(here.args(["move", "--no-remote-check"]), 0)
+            .0
+            .contains("already where origin points")
+    );
+    let (added, _) = text(
+        f.forgemap()
+            .current_dir(&upper)
+            .args(["worktree", "add", "topic", "--format=json"]),
+        0,
+    );
+    let added: serde_json::Value = serde_json::from_str(&added).unwrap();
+    let topic = native(repo.join(".worktrees/topic"));
+    assert_eq!(added["path"], topic.to_str().unwrap());
+    // The worktree inside counts as part of the repository.
+    f.cli(&["delete", "team/tool", "--dry-run"]);
+
+    f.config(
+        r#"{"root":"~/code","forges":{
+            "a":{"type":"git","host":"a.test","dir":"src"},
+            "b":{"type":"git","host":"b.test","dir":"SRC","root":"~/CODE"}}}"#,
+    );
+    assert!(f.fails(&["list"]).contains("overlap"));
+}
+
+#[test]
+fn names_that_windows_cannot_store_are_refused_before_cloning() {
+    let f = Fixture::new();
+    f.config(
+        r#"{"root":"~/code","defaultForge":"github","forges":{
+            "github":{"type":"github","host":"github.com","dir":"hub"},
+            "bad":{"type":"github","host":"bad.test","dir":"a:b"}}}"#,
+    );
+    f.cli(&["clone", "team/fine"]);
+    let calls = f.calls();
+    for slug in [
+        "team/con",
+        "team/NUL",
+        "aux/tool",
+        "team/com1",
+        "team/Lpt9.txt",
+        "team/prn.",
+        "team/dot.",
+        "bad:team/tool",
+    ] {
+        for command in ["clone", "create"] {
+            let error = f.fails(&[command, slug]);
+            assert!(error.contains("Windows cannot store"), "{slug}: {error}");
+        }
+    }
+    assert_eq!(f.calls(), calls);
+    let entries = fs::read_dir(f.home.join("code")).unwrap().count();
+    assert_eq!(entries, 1);
+
+    let repo = f.repo("team/tool");
+    f.config("{\"root\":\"~/code\"}");
+    let add = text(
+        f.forgemap()
+            .current_dir(&repo)
+            .args(["worktree", "add", "feature/aux"]),
+        1,
+    );
+    assert!(add.1.contains("Windows cannot store"), "{}", add.1);
+}
+
+#[test]
+fn verbatim_paths_reach_neither_git_nor_the_output() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    f.tool(
+        "git",
+        r#"printf '%s\n' "$@" >> "$HOME/git-calls"
+PATH=${PATH#*:} exec git "$@""#,
+    );
+    f.config(r#"{"root":"~/code","profiles":{"p":{"user.name":"One"}},"forges":{"github":{"type":"github","host":"github.com","dir":"comGithub","profile":"p"}}}"#);
+    f.cli(&["profile", "apply", "--yes"]);
+    let verbatim = format!(r"\\?\{}", repo.display());
+    let mut seen = String::new();
+    for args in [
+        &["worktree", "add", "topic"][..],
+        &["worktree", "topic"],
+        &["profile", "show"],
+        &["profile", "set", "p"],
+        &["open", "--print"],
+        &["list", "--worktrees"],
+        &["clone", "team/new"],
+        &["exec", "--", "git", "rev-parse", "--show-toplevel"],
+        &["grep", "text"],
+    ] {
+        let out = text(f.forgemap().current_dir(&repo).args(args), 0);
+        seen.push_str(&(out.0 + &out.1));
+    }
+    let found = f.cli(&["path", "--cloned", &verbatim]);
+    assert_eq!(found, line(&repo));
+    seen.push_str(&fs::read_to_string(f.home.join("git-calls")).unwrap());
+    seen.push_str(&fs::read_to_string(f.home.join(".gitconfig")).unwrap());
+    let rules = f.home.join(".config/forgemap/git/current/rules.inc");
+    seen.push_str(&fs::read_to_string(rules).unwrap());
+    seen.push_str(&f.calls());
+    assert!(seen.contains("worktree"));
+    assert!(!seen.contains(r"\\?\") && !seen.contains("//?/"), "{seen}");
+}
+
+#[test]
+fn programs_come_only_from_absolute_path_entries() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    // In the current directory, in a relative entry, and as a script in a searched folder.
+    let wrong = shim::printer("wrong");
+    fs::create_dir(repo.join("bin")).unwrap();
+    for name in ["git.exe", "gh.exe", "helper.exe"] {
+        fs::write(repo.join(name), &wrong).unwrap();
+        fs::write(repo.join("bin").join(name), &wrong).unwrap();
+    }
+    let scripts = f.dir.path().join("scripts");
+    fs::create_dir(&scripts).unwrap();
+    fs::write(scripts.join("git.cmd"), "@echo wrong\r\n").unwrap();
+    fs::write(scripts.join("helper.cmd"), "@echo right\r\n").unwrap();
+    let mut path = vec!["bin".into(), ".".into(), "".into(), scripts];
+    path.extend(f.path());
+    let run = |args: &[&str]| {
+        let mut command = f.forgemap();
+        command
+            .current_dir(&repo)
+            .env("PATH", env::join_paths(&path).unwrap());
+        text(command.args(args), 0).0
+    };
+    assert!(!run(&["status", "--no-cache"]).contains("wrong"));
+    assert_eq!(run(&["worktree", "main"]), line(&repo));
+    assert!(run(&["exec", "--", "helper"]).ends_with("\nright\r\n"));
+    // A script must not find programs in the checkout either.
+    let nested = f.dir.path().join("tools/nested.cmd");
+    fs::write(nested, "@helper\r\n").unwrap();
+    assert!(run(&["exec", "--", "nested"]).ends_with("\nright\r\n"));
+}
+
+#[test]
+fn validate_needs_programs_and_not_scripts() {
+    let f = Fixture::new();
+    let only = f.dir.path().join("only");
+    fs::create_dir(&only).unwrap();
+    for name in ["git.exe", "gh.cmd"] {
+        fs::write(only.join(name), shim::printer("git version 2.50.0")).unwrap();
+    }
+    let mut validate = f.forgemap();
+    validate.env("PATH", &only).arg("validate");
+    let (found, _) = text(&mut validate, 1);
+    assert_eq!(found.matches("install from").count(), 1, "{found}");
+    fs::rename(only.join("gh.cmd"), only.join("gh.exe")).unwrap();
+    let (found, _) = text(&mut validate, 0);
+    assert!(!found.contains("install from"), "{found}");
+}
+
+fn set_readonly(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn deletion_removes_read_only_files_and_keeps_link_targets() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    let kept = f.dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("file"), "keep").unwrap();
+    set_readonly(&kept.join("file"));
+    set_readonly(&repo.join("file"));
+    set_readonly(&repo.join(".git/HEAD"));
+    fs::write(repo.join(".git/info/exclude"), "junction\n").unwrap();
+    text(
+        Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&repo.join("junction"), &kept]),
+        0,
+    );
+    // From inside the checkout, which Windows would otherwise keep.
+    let mut delete = f.forgemap();
+    delete.current_dir(&repo);
+    text(delete.args(["delete", "team/tool", "--yes"]), 0);
+    assert!(!repo.exists());
+    assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "keep");
+}
+
+#[test]
+fn a_checkout_in_use_is_not_deleted_in_part() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    let external = f.dir.path().join("external");
+    let tree = external.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-qb", "topic", tree]);
+    let open = fs::File::open(repo.join("file")).unwrap();
+    let error = f.fails(&["delete", "team/tool", "--include-worktrees", "--yes"]);
+    assert!(error.contains("Nothing was deleted"), "{error}");
+    assert!(repo.join(".git/HEAD").is_file() && external.join("file").is_file());
+    let parent = fs::read_dir(repo.parent().unwrap()).unwrap().count();
+    assert_eq!(parent, 1);
+    drop(open);
+    f.cli(&["delete", "team/tool", "--include-worktrees", "--yes"]);
+    assert!(!repo.exists() && !external.exists());
+}
+
+#[test]
+fn move_works_from_inside_the_checkout() {
+    let f = Fixture::new();
+    let repo = f.repo("team/old");
+    f.git(
+        &repo,
+        &["remote", "set-url", "origin", "git@github.com:team/New.git"],
+    );
+    let state = f.home.join(".claude.json");
+    let new = repo.with_file_name("New");
+    let slashed = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+    let lower = repo.to_str().unwrap().to_lowercase();
+    let projects = serde_json::json!({"projects": {slashed(&repo): 1, format!(r"{lower}\sub"): 2}});
+    fs::write(&state, projects.to_string()).unwrap();
+    let codex = f.home.join(".codex");
+    fs::create_dir(&codex).unwrap();
+    let toml = format!("[projects.'{lower}']\ntrust_level = \"trusted\"\n");
+    fs::write(codex.join("config.toml"), toml).unwrap();
+    let mut command = f.forgemap();
+    command.current_dir(&repo);
+    text(command.args(["move", "--agents", "--no-remote-check"]), 0);
+    assert!(new.join(".git").is_dir() && !repo.exists());
+    let moved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state).unwrap()).unwrap();
+    let expected = serde_json::json!({slashed(&new): 1, format!(r"{}\sub", new.display()): 2});
+    assert_eq!(moved["projects"], expected);
+    let toml = fs::read_to_string(codex.join("config.toml")).unwrap();
+    assert!(
+        toml.starts_with(&format!("[projects.{:?}]\n", new.to_str().unwrap())),
+        "{toml}"
+    );
+
+    // Only the case changes.
+    f.git(
+        &new,
+        &["remote", "set-url", "origin", "git@github.com:team/NEW.git"],
+    );
+    f.cli(&["move", "team/New", "--no-remote-check"]);
+    assert_eq!(f.cli(&["list"]), line(&repo.with_file_name("NEW")));
+}
+
+#[test]
+fn open_starts_explorer_and_the_editor() {
+    let f = Fixture::new();
+    let repo = f.repo("team/a,b c");
+    let opened = f.home.join("opened");
+    let wait = || {
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(&opened)
+                && text.ends_with('\n')
+            {
+                fs::remove_file(&opened).unwrap();
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("nothing was opened");
+    };
+    f.tool(
+        "explorer",
+        r#"printf '%s|' "$@" > "$HOME/opened"; echo >> "$HOME/opened""#,
+    );
+    let mut open = f.forgemap();
+    f.git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:team/tool.git",
+        ],
+    );
+    text(open.current_dir(&repo).arg("open"), 0);
+    assert_eq!(wait(), format!("{}|\n", repo.display()));
+    f.cli(&["open", "--web", "team/tool"]);
+    assert_eq!(wait(), "https://github.com/team/tool|\n");
+
+    // Editors such as VS Code install a script. Its path has spaces and backslashes.
+    let tools = f.dir.path().join("my tools");
+    fs::create_dir(&tools).unwrap();
+    let script = "@echo %1 %~2> \"%USERPROFILE%\\opened\"\r\n";
+    fs::write(tools.join("edit.cmd"), script).unwrap();
+    let quoted = format!("\"{}\" --wait", tools.join("edit").display());
+    for editor in [quoted.as_str(), "edit --wait"] {
+        let mut path = f.path();
+        path.push(tools.clone());
+        let mut command = f.forgemap();
+        command
+            .current_dir(&repo)
+            .env("PATH", env::join_paths(path).unwrap())
+            .env("EDITOR", editor);
+        text(command.args(["open", "--editor"]), 0);
+        assert_eq!(wait(), format!("--wait {}\r\n", repo.display()));
+    }
+}
+
+#[test]
+fn hooks_run_only_from_a_config_that_others_cannot_change() {
+    let f = Fixture::new();
+    f.tool("note", r#"echo ran >> "$HOME/noted""#);
+    f.config(r#"{"root":"~/code","hooks":[{"host":"github.com","run":["note"]}]}"#);
+    let noted = f.home.join("noted");
+    f.cli(&["clone", "team/one"]);
+    assert!(noted.exists());
+    fs::remove_file(&noted).unwrap();
+    let file = f.config_file();
+    for (i, shared) in [file.as_path(), file.parent().unwrap()].iter().enumerate() {
+        share(shared, true);
+        let mut clone = f.forgemap();
+        let (_, error) = text(clone.args(["clone", &format!("team/shared{i}")]), 0);
+        assert!(error.contains("Other users can write"), "{error}");
+        assert!(error.contains("icacls"), "{error}");
+        assert!(!noted.exists());
+        share(shared, false);
+    }
+    f.cli(&["clone", "team/two"]);
+    assert!(noted.exists());
+}
+
+#[test]
+fn profiles_are_not_written_where_others_can_change_them() {
+    let f = Fixture::new();
+    let config = |name: &str| {
+        f.config(&format!(
+            r#"{{"root":"~/code","profiles":{{"{name}":{{"user.name":"{name}"}}}},"forges":{{"github":{{"type":"github","host":"github.com","dir":"comGithub","profile":"{name}"}}}}}}"#
+        ));
+    };
+    config("One");
+    let repo = f.repo("team/tool");
+    let base = f.config_file().parent().unwrap().to_owned();
+    share(&base, true);
+    let error = f.fails(&["profile", "apply", "--yes"]);
+    assert!(error.contains("is writable by other users"), "{error}");
+    assert!(!base.join("git").exists() && !f.home.join(".gitconfig").exists());
+    share(&base, false);
+    let name = || {
+        text(
+            f.command("git")
+                .current_dir(&repo)
+                .args(["config", "user.name"]),
+            0,
+        )
+        .0
+    };
+    for profile in ["One", "Two"] {
+        config(profile);
+        f.cli(&["profile", "apply", "--yes"]);
+        assert_eq!(name(), format!("{profile}\n"));
+        let files = fs::read_dir(base.join("git/current/profiles")).unwrap();
+        assert_eq!(files.count(), 1);
+        assert!(!text(f.forgemap().arg("list"), 0).1.contains("stale"));
+    }
+    share(&base.join("git"), true);
+    config("Three");
+    let error = f.fails(&["profile", "apply", "--yes"]);
+    assert!(error.contains("is writable by other users"), "{error}");
+    assert_eq!(name(), "Two\n");
+}
+
+#[test]
+fn exec_does_not_wait_for_a_background_process() {
+    let f = Fixture::new();
+    f.repo("team/tool");
+    let start = std::time::Instant::now();
+    let script = "echo first & start /b ping -n 30 127.0.0.1 & echo last";
+    let out = f.cli(&["exec", "--", "cmd", "/c", script]);
+    assert!(out.contains("first") && out.contains("last"), "{out}");
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn powershell_enters_a_checkout_with_any_name() {
+    let f = Fixture::new();
+    let repo = f.repo("team/Größe-データ");
+    let mut path = f.path();
+    let binary = Path::new(env!("CARGO_BIN_EXE_forgemap"));
+    path.insert(0, binary.parent().unwrap().into());
+    for shell in ["pwsh", "powershell"] {
+        let wrapper = f.cli(&["shell-init", "powershell", "--name", "fm"]);
+        let script = f.dir.path().join("check.ps1");
+        let check = "\nfm cd tool\nfm cd Gr\n\
+            [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n";
+        fs::write(&script, wrapper + check).unwrap();
+        let mut command = f.command(shell);
+        command.env("PATH", env::join_paths(&path).unwrap()).args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ]);
+        let out = command.arg(&script).output().unwrap();
+        let entered = fs::read_to_string(f.home.join("entered"));
+        assert_eq!(entered.unwrap(), repo.to_str().unwrap(), "{shell}: {out:?}");
+        fs::remove_file(f.home.join("entered")).unwrap();
+    }
+}
