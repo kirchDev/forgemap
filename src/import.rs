@@ -3,6 +3,7 @@ use crate::{
     git::{checkout_git, remote},
     layout::{self, Repo},
     platform,
+    worktrees::is_bare,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -102,6 +103,11 @@ fn local(r: &Repo) -> (Value, Option<layout::Slug>) {
         parsed,
     )
 }
+fn is_repository(dir: &Path) -> bool {
+    let has = |name| dir.join(name).symlink_metadata().is_ok();
+    // A namespace can hold repositories named objects and refs.
+    has(".git") || has("HEAD") && is_bare(dir)
+}
 enum Fix<'a> {
     Move(&'a Path, PathBuf),
     SetOrigin(&'a Path, String),
@@ -126,13 +132,17 @@ impl Fix<'_> {
                     return Ok(false);
                 }
                 config::check_placement(to)?;
-                for dir in to.ancestors().skip(1).take_while(|dir| *dir != root) {
-                    ensure!(
-                        dir.join(".git").symlink_metadata().is_err(),
-                        "Cannot put a checkout at {}: {} is a repository",
-                        to.display(),
-                        dir.display()
-                    );
+                // A link in the collection can lead into a repository as well.
+                for (to, root) in [(to, root), (&config::physical(to), &config::physical(root))] {
+                    let parents = to.ancestors().skip(1);
+                    for dir in parents.take_while(|dir| !root.starts_with(dir)) {
+                        ensure!(
+                            !is_repository(dir),
+                            "Cannot put a checkout at {}: {} is a repository",
+                            to.display(),
+                            dir.display()
+                        );
+                    }
                 }
                 // The imported directory decides the place, not a config.
                 ensure!(

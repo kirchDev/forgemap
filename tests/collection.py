@@ -5031,14 +5031,34 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.cli("clone", "other/tool", cwd=project)
 
     def test_import_does_not_move_a_repository_into_another_one(self):
-        outer = self.home / "work/hub/other"
-        outer.mkdir(parents=True)
-        self.git(outer, "init", "-q")
+        work = self.home / "work"
+        other = work / "hub/other"
         path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
-        args = ("import", "--fix", "--no-remote-check", "--no-write-config", str(self.home / "work"))
-        self.assertIn(f"{outer} is a repository", self.cli(*args, code=1).stderr)
-        self.assertTrue((path / ".git").exists())
-        self.assertEqual([entry.name for entry in outer.iterdir()], [".git"])
+        args = ("import", "--fix", "--no-remote-check", "--no-write-config", str(work))
+        for bare in ([], ["--bare"]):
+            for place, link in ((other, None), (self.home / "outer", "."), (self.home / "outer", "new/sub"),
+                                (work / "outer", "new")):
+                with self.subTest(bare=bare, place=place, link=link):
+                    place.mkdir(parents=True)
+                    self.git(place, "init", "-q", *bare)
+                    if link:
+                        (place / link).mkdir(parents=True, exist_ok=True)
+                        link_dir(other, place / link)
+                    # A direct link to a repository is named itself.
+                    found = other if link == "." else place
+                    self.assertIn(f"{found} is a repository", self.cli(*args, code=1).stderr)
+                    self.assertTrue((path / ".git").exists())
+                    self.assertFalse((other / "tool").exists())
+                    if link:
+                        other.unlink()
+                    remove_tree(place)
+        # A repository around the whole collection does not matter, nor does the name of a folder.
+        self.git(self.home, "init", "-q")
+        (self.home / "elsewhere/objects").mkdir(parents=True)
+        (self.home / "elsewhere/refs").mkdir()
+        link_dir(other, self.home / "elsewhere")
+        self.cli(*args)
+        self.assertTrue((self.home / "elsewhere/tool/.git").exists())
 
     def test_new_worktrees_need_a_free_folder(self):
         self.tool("gh", "exit 0")
