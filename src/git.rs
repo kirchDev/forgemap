@@ -415,6 +415,47 @@ fn captured_clone(cmd: &mut Command, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Create the missing parents of a destination. Returns the folders this call
+/// made, deepest first, and leaves out any that another process made meanwhile.
+fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
+    let parent = path.parent().unwrap();
+    let missing: Vec<_> = parent.ancestors().take_while(|p| !p.exists()).collect();
+    let mut created = Vec::new();
+    for dir in missing.into_iter().rev() {
+        if fs::create_dir(dir).is_ok() {
+            created.insert(0, dir.to_owned());
+        }
+    }
+    fs::create_dir_all(parent)?;
+    Ok(created)
+}
+
+/// Run a clone with progress and prompts on the terminal, and nothing on stdout.
+fn terminal_clone(cmd: &mut Command, repo: &Repo, branch: Option<&str>) -> Result<()> {
+    let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
+    let Some(branch) = branch else {
+        ensure!(status.success(), "Clone failed");
+        return Ok(());
+    };
+    ensure!(
+        status.success(),
+        "Cannot clone branch {branch} of {}. Check that the branch exists \
+         and that you can access the repository",
+        repo.qualified()
+    );
+    require_branch(repo, branch)
+}
+
+/// `git clone --branch` also accepts a tag and detaches HEAD. Remove that fresh clone.
+fn require_branch(repo: &Repo, branch: &str) -> Result<()> {
+    if checkout_git(&repo.path, &["rev-parse", "--symbolic-full-name", "HEAD"])? == "HEAD" {
+        fs::remove_dir_all(&repo.path)
+            .with_context(|| format!("Cannot remove {}", repo.path.display()))?;
+        bail!("{branch} is not a branch of {}", repo.qualified());
+    }
+    Ok(())
+}
+
 pub fn clone_one(
     ctx: &Loaded,
     s: &str,
@@ -423,6 +464,7 @@ pub fn clone_one(
     io: CloneIo,
 ) -> Result<Repo> {
     let protocol = ["https", "ssh"].into_iter().find(|p| flag(a, p));
+    let branch = strarg(a, "branch");
     let verify_path = mode == CloneMode::Single || crate::output::structured(a);
     let parsed = layout::parse(s)?;
     let r = parsed.resolve(ctx)?;
@@ -451,6 +493,9 @@ pub fn clone_one(
             verify_clone_path(ctx, &r)?;
         }
         eprintln!("Already cloned at {}", r.path.display());
+        if let Some(branch) = branch {
+            eprintln!("The branch was not switched to {branch}");
+        }
         return Ok(r);
     }
     let protocol = protocol
@@ -473,18 +518,31 @@ pub fn clone_one(
             _ => bail!("Invalid clone protocol"),
         }
     };
-    fs::create_dir_all(r.path.parent().unwrap())?;
+    let created = create_parents(&r.path)?;
     if f.kind != "git" {
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
-    match io {
-        CloneIo::Terminal => ensure!(
-            c.stdout(Stdio::from(std::io::stderr())).status()?.success(),
-            "Clone failed"
-        ),
-        CloneIo::Captured => captured_clone(&mut c, &r.qualified())?,
+    if let Some(branch) = branch {
+        // gh and glab hand everything after -- to git clone. One argument keeps
+        // a name with a leading dash from being read as an option.
+        if f.kind != "git" {
+            c.arg("--");
+        }
+        c.arg(format!("--branch={branch}"));
     }
+    let cloned = match io {
+        CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
+        CloneIo::Captured => captured_clone(&mut c, &r.qualified()),
+    };
+    // Other clones of a batch may need the same folders, but a branch is for one clone.
+    if cloned.is_err() && branch.is_some() {
+        for dir in created {
+            // Fails on a folder with content, which stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    cloned?;
     if let Some(url) = alias_url
         && url != target
     {
@@ -531,6 +589,10 @@ fn clone_groups(targets: &[Option<Repo>]) -> Vec<Vec<usize>> {
 }
 
 pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    ensure!(
+        strarg(a, "branch").is_none() || a.get_many::<String>("slug").is_some_and(|s| s.len() == 1),
+        "--branch works with exactly one repository. Pass a single slug"
+    );
     let workers = worker_limit(a)?;
     let mut failed = 0;
     let mut results = Vec::new();

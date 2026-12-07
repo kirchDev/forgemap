@@ -103,6 +103,7 @@ forgemap clone https://github.com/foo/bar
 forgemap clone https://github.com/foo/bar --ssh   # SSH remote, whatever form the input takes
 forgemap clone owner/a https://github.com/owner/b git@gitlab.com:group/c.git   # several at once, 4 in parallel
 forgemap clone owner/a owner/b --sequential   # one at a time, prompts allowed
+forgemap clone owner/a --branch next   # check out another branch, one repo only
 
 forgemap cd kirchDev/laravel-pbac        # exact slug → direct cd
 forgemap cd laravel                      # fuzzy single match → direct cd

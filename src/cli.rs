@@ -430,6 +430,7 @@ fn clone() -> Command {
 .arg(option("filter","Fuzzy filter for discovered repositories"))
 .arg(flag("archived","Include archived repositories in discovery"))
 .arg(flag("no-forks","Omit forks from discovery"))
+.arg(option("branch","Check out this branch instead of the default one (exactly one repo)").value_parser(clap::builder::NonEmptyStringValueParser::new()))
 .arg(option("concurrency","Number of parallel clones (default: 4)"))
 .arg(flag("sequential","Clone one repo at a time and allow prompts (overrides --concurrency)"))
 .arg(flag("ssh","Clone every repo over SSH, overriding the configured protocol"))

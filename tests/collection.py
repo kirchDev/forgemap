@@ -1517,6 +1517,106 @@ esac
         self.assertEqual(result.stdout, f"{repo}\n")
         self.assertIn("Already cloned", result.stderr)
 
+    def branch_forges(self):
+        """Three forges whose clients clone one local repository with real Git."""
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": "repos", "forges": {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab"},
+            "plain": {"type": "git", "host": "git.example", "dir": "plain"},
+        }}))
+        served = self.repo("served")
+        for ref in ("refs/heads/feature/login", "refs/heads/-dash", "refs/tags/v1"):
+            self.git(served, "update-ref", ref, "HEAD")
+        for name, host in (("gh", "github.com"), ("glab", "lab.example")):
+            # Like the real clients: repo clone <slug> <directory> [-- <gitflags>...]
+            self.tool(name, f"""slug=$3 dir=$4
+shift 4
+[ "$#" = 0 ] || {{ [ "$1" = -- ] && shift; }} || exit 64
+git clone "$@" -- '{served}' "$dir" || exit 1
+git -C "$dir" remote set-url origin "https://{host}/$slug.git"
+""")
+        self.tool("ssh", f"exec git-upload-pack '{served}'")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        return self.root / "repos"
+
+    def test_clone_checks_out_the_requested_branch_on_every_forge(self):
+        repos = self.branch_forges()
+        for forge in ("hub", "lab", "plain"):
+            with self.subTest(forge=forge):
+                path = repos / forge / "team/app"
+                out = self.cli("clone", f"{forge}:team/app", "--branch", "feature/login")
+                self.assertEqual(out.stdout, f"{path}\n")
+                self.assertEqual(self.git(path, "symbolic-ref", "HEAD"), "refs/heads/feature/login")
+                path = repos / forge / "team/dash"
+                out = self.cli("clone", "--branch=-dash", f"{forge}:team/dash", "--format", "json")
+                self.assertEqual(json.loads(out.stdout),
+                                 [{"slug": f"{forge}:team/dash", "path": str(path)}])
+                self.assertEqual(self.git(path, "symbolic-ref", "HEAD"), "refs/heads/-dash")
+
+    def test_clone_of_a_missing_branch_leaves_the_layout_as_it_was(self):
+        repos = self.branch_forges()
+        # A tag is no branch, although git clone --branch accepts one.
+        for forge in ("hub", "lab", "plain"):
+            for name, message in (("nope", "Check that the branch exists"), ("v1", "v1 is not a branch")):
+                with self.subTest(forge=forge, name=name):
+                    out = self.cli("clone", f"{forge}:new/app", "--branch", name, code=1)
+                    self.assertEqual(out.stdout, "")
+                    self.assertIn(message, out.stderr)
+                    self.assertIn(f"{forge}:new/app", out.stderr)
+                    self.assertFalse(repos.exists())
+        # A client that cannot start says nothing about the branch.
+        (self.tools / "glab").rename(self.tools / "off")
+        out = self.cli("clone", "lab:new/app", "--branch", "main", code=1)
+        self.assertNotIn("branch", out.stderr)
+        self.assertFalse(repos.exists())
+        # Folders from before the clone stay, also when they are empty.
+        (repos / "hub/old").mkdir(parents=True)
+        (repos / "plain/group").mkdir(parents=True)
+        (repos / "plain/group/notes").write_text("keep")
+        before = sorted(repos.rglob("*"))
+        for slug in ("hub:old/app", "plain:group/sub/app"):
+            for name in ("nope", "v1"):
+                out = self.cli("clone", slug, "--branch", name, "--format", "json", code=1)
+                [row] = json.loads(out.stdout)
+                self.assertEqual(row["index"], 0)
+                self.assertIn(name, row["error"])
+                self.assertEqual(sorted(repos.rglob("*")), before)
+
+    def test_clone_with_a_branch_never_switches_an_existing_checkout(self):
+        repos = self.branch_forges()
+        path = repos / "hub/team/app"
+        self.cli("clone", "hub:team/app")
+        (path / "draft").write_text("unsaved")
+        for name in ("feature/login", "nope"):
+            out = self.cli("clone", "hub:team/app", "--branch", name)
+            self.assertEqual(out.stdout, f"{path}\n")
+            self.assertIn("Already cloned", out.stderr)
+            self.assertIn(f"The branch was not switched to {name}", out.stderr)
+            self.assertEqual(self.git(path, "symbolic-ref", "HEAD"), "refs/heads/main")
+            self.assertEqual((path / "draft").read_text(), "unsaved")
+        out = self.cli("clone", "hub:team/app", "--branch", "nope", "--format", "json")
+        self.assertEqual(json.loads(out.stdout), [{"slug": "hub:team/app", "path": str(path)}])
+        self.assertNotIn("not switched", self.cli("clone", "hub:team/app").stderr)
+
+    def test_clone_refuses_a_branch_for_anything_but_one_slug(self):
+        repos = self.branch_forges()
+        for name in ("gh", "glab", "ssh"):
+            self.tool(name, "touch called; exit 1")
+        for args in (
+            ["hub:team/a", "lab:team/b"],
+            ["--all", "--yes"],
+            ["--forge", "hub"],
+            ["--list"],
+            [],
+        ):
+            with self.subTest(args=args):
+                out = self.cli("clone", *args, "--branch", "main", code=1)
+                self.assertEqual(out.stdout, "")
+                self.assertIn("--branch works with exactly one repository", out.stderr)
+        self.cli("clone", "hub:team/a", "--branch=", code=2)
+        self.assertFalse((self.root / "called").exists())
+        self.assertFalse(repos.exists())
+
     def test_clone_enters_existing_gitlab_checkout_with_different_origin_casing(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
             "lab": {"dir": "lab", "type": "gitlab", "host": "gitlab.example"},
