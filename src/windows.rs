@@ -77,6 +77,57 @@ pub fn home() -> Option<PathBuf> {
         .map(native)
 }
 
+/// The directories in which programs look for hidden settings folders. Git uses HOME, and
+/// many other programs use USERPROFILE.
+pub fn homes() -> Vec<PathBuf> {
+    home()
+        .into_iter()
+        .chain(absolute("USERPROFILE").map(native))
+        .collect()
+}
+
+/// Directories for settings whose name does not start with a dot. APPDATA and LOCALAPPDATA
+/// can lie outside the profile.
+pub fn settings_dirs() -> Vec<PathBuf> {
+    homes()
+        .iter()
+        .map(|home| home.join("AppData"))
+        .chain(["APPDATA", "LOCALAPPDATA"].into_iter().filter_map(absolute))
+        .collect()
+}
+
+/// `path` without each `..` that the system removes before it follows links.
+pub fn without_parents(path: &Path) -> PathBuf {
+    std::path::absolute(path).map_or_else(|_| path.to_owned(), native)
+}
+
+/// The name in `known` of the same folder, if `path` is another name for it. A share can
+/// lead to a folder on this computer.
+pub fn known_name(path: PathBuf, known: &[PathBuf]) -> PathBuf {
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && matches!(prefix.kind(), Prefix::Disk(_))
+    {
+        return path;
+    }
+    let Some(id) = folder_id(&path) else {
+        return path;
+    };
+    let same = known.iter().find(|dir| folder_id(dir) == Some(id));
+    same.cloned().unwrap_or(path)
+}
+
+fn folder_id(path: &Path) -> Option<(u32, u32, u32)> {
+    let dir = open_dir(path, FILE_READ_ATTRIBUTES).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and the buffer has the expected type.
+    check(unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) }).ok()?;
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
 pub fn fallback_path() -> OsString {
     absolute("SystemRoot")
         .unwrap_or_else(|| r"C:\Windows".into())

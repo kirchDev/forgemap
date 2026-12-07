@@ -32,6 +32,26 @@ pub fn home() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
+/// The directories in which programs look for hidden settings folders.
+pub fn homes() -> Vec<PathBuf> {
+    home().into_iter().collect()
+}
+
+/// Directories for settings whose name does not start with a dot.
+pub fn settings_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// `path` without each `..` that the system removes before it follows links.
+pub fn without_parents(path: &Path) -> PathBuf {
+    path.to_owned()
+}
+
+/// The name in `known` of the same folder, if `path` is another name for it.
+pub fn known_name(path: PathBuf, _known: &[PathBuf]) -> PathBuf {
+    path
+}
+
 pub fn fallback_path() -> OsString {
     "/usr/bin:/bin".into()
 }

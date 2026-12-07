@@ -120,11 +120,6 @@ fn line(path: &Path) -> String {
     format!("{}\n", path.display())
 }
 
-fn junction(link: &Path, target: &Path) {
-    let mut mklink = Command::new("cmd");
-    text(mklink.args(["/c", "mklink", "/J"]).args([link, target]), 0);
-}
-
 /// Let everyone change a file or directory, or take that back.
 fn share(path: &Path, shared: bool) {
     let change: &[&str] = if shared {
@@ -384,7 +379,7 @@ fn deletion_removes_read_only_files_and_keeps_link_targets() {
     set_readonly(&repo.join("file"));
     set_readonly(&repo.join(".git/HEAD"));
     fs::write(repo.join(".git/info/exclude"), "junction\n").unwrap();
-    junction(&repo.join("junction"), &kept);
+    shim::link_dir(&kept, &repo.join("junction"));
     // From inside the checkout, which Windows would otherwise keep.
     let mut delete = f.forgemap();
     delete.current_dir(&repo);
@@ -415,8 +410,8 @@ fn removing_a_worktree_deletes_junctions_and_not_their_targets() {
         f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
         let nested = tree.join(r"packages\app\node_modules\@scope");
         fs::create_dir_all(&nested).unwrap();
-        junction(&tree.join("node_modules"), &kept);
-        junction(&nested.join("linked"), &kept);
+        shim::link_dir(&kept, &tree.join("node_modules"));
+        shim::link_dir(&kept, &nested.join("linked"));
         if command != "worktree" {
             // `worktree remove` refuses a worktree in another one.
             let inner = nested.join("inner");
@@ -737,6 +732,89 @@ fn a_silent_ssh_server_does_not_hang_parallel_clones() {
     let errors = fs::read_to_string(f.home.join("ssh-errors")).unwrap();
     let timeouts = errors.matches("timed out during banner exchange").count();
     assert_eq!(timeouts, 2, "{errors}");
+}
+
+/// Programs also read settings from AppData and from the profile of the user.
+#[test]
+fn project_configs_keep_checkouts_out_of_settings_folders() {
+    let f = Fixture::new();
+    let project = native(f.home.join("work"));
+    let moved = native(f.dir.path().join("moved"));
+    let deep = f.dir.path().join("a/b/c");
+    for dir in [&project, &moved, &deep, &f.home.join("AppData/Roaming")] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    shim::link_dir(&f.home.join("AppData"), &project.join("settings"));
+    shim::link_dir(&deep, &project.join("deep"));
+    let write = |dir: &Path, root: &str| {
+        let root = serde_json::to_string(root).unwrap();
+        let text = format!(
+            r#"{{"root":{root},"forges":{{"github":{{"type":"github","host":"github.com","dir":"hub"}}}}}}"#
+        );
+        let file = dir.join("forgemap.config.json");
+        fs::write(&file, text).unwrap();
+        file
+    };
+    let clone = |dir: &Path, code: i32| {
+        let mut clone = f.forgemap();
+        clone.current_dir(dir).env("APPDATA", &moved);
+        text(clone.args(["clone", "team/api"]), code)
+    };
+    let home = native(f.home.clone());
+    let home = home.to_str().unwrap();
+    // The same folder through the share of its drive.
+    let share = format!(r"\\localhost\{}$\{}", &home[..1], &home[3..]);
+    assert!(Path::new(&share).is_dir(), "{share}");
+    for root in [
+        "~/AppData/Local/tool",
+        r"~\appdata\Roaming",
+        "../AppData",
+        "settings/Roaming",
+        // Windows removes `..` before it follows the link.
+        "deep/../../.tool",
+        moved.to_str().unwrap(),
+        &format!(r"{share}\.tool"),
+        &format!(r"{share}\AppData\Roaming"),
+    ] {
+        write(&project, root);
+        let (_, error) = clone(&project, 1);
+        assert!(
+            error.contains("cannot use hidden folders"),
+            "{root}: {error}"
+        );
+    }
+    // Git can have another home directory than other programs.
+    let other = f.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    for root in [".tool", "AppData/Local"] {
+        write(&project, &format!("{home}/{root}"));
+        let mut clone = f.forgemap();
+        clone.current_dir(&project).env("HOME", &other);
+        let (_, error) = text(clone.args(["clone", "team/api"]), 1);
+        assert!(
+            error.contains("cannot use hidden folders"),
+            "{root}: {error}"
+        );
+    }
+    assert_eq!(f.calls(), "");
+
+    // A config in a temporary folder can use that folder, also with another case.
+    let temp = native(f.home.join("AppData/Local/Temp/job"));
+    fs::create_dir_all(&temp).unwrap();
+    for root in ["./repos", "~/appdata/local/TEMP/JOB/more"] {
+        write(&temp, root);
+        let path = clone(&temp, 0).0;
+        assert!(Path::new(path.trim_end()).join(".git").is_dir(), "{path}");
+        assert!(path.starts_with(temp.to_str().unwrap()), "{path}");
+    }
+    write(&temp, "../beside");
+    clone(&temp, 1);
+    // The configs of the user can use every folder.
+    let file = write(&project, "~/AppData/Local/code");
+    let mut own = f.forgemap();
+    own.args(["clone", "team/api", "--config"]).arg(file);
+    text(&mut own, 0);
+    assert!(f.home.join("AppData/Local/code/hub/team/api/.git").is_dir());
 }
 
 #[test]

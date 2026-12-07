@@ -20,6 +20,8 @@ WINDOWS = os.name == "nt"
 BASH = "bash"
 GIT = "git"
 if WINDOWS:
+    import _winapi
+
     # System32 can hold a bash.exe that starts WSL.
     # <install>/<system>/libexec/git-core, where the system is mingw64 or a newer one.
     GIT_SYSTEM = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[1]
@@ -61,6 +63,14 @@ def remove_tree(path, ignore_errors=False):
             function(name)
 
         shutil.rmtree(path, onexc=make_writable)
+
+
+def link_dir(link, target):
+    """Link to a folder. On Windows this is a junction, which every user can create."""
+    if WINDOWS:
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def find_shell(name):
@@ -4883,7 +4893,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
     def test_project_configs_keep_new_checkouts_out_of_hidden_home_folders(self):
         self.clone_doubles()
         project = self.project("work")
-        (project / "link").symlink_to(self.home, target_is_directory=True)
+        link_dir(project / "link", self.home)
         (self.home / ".present").mkdir()
         for root, dir, slug in (
             ("~", ".", ".tool/settings"),
@@ -4893,7 +4903,8 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             ("..", ".tool", "team/api"),
             (".", "link", ".tool/settings"),
             ("new/../link", ".", ".tool/settings"),
-            ("new/../link/../home", ".", ".tool/settings"),
+            # Windows removes `..` before it follows a link, so this is a folder in the project.
+            *([] if WINDOWS else [("new/../link/../home", ".", ".tool/settings")]),
         ):
             with self.subTest(root=root, dir=dir, slug=slug):
                 self.project("work", root, dir)
@@ -4909,7 +4920,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         (self.root / "forgemap.config.json").unlink()
         plain = self.home / "plain"
         plain.mkdir()
-        (plain / "comGithub").symlink_to(self.home / ".present", target_is_directory=True)
+        link_dir(plain / "comGithub", self.home / ".present")
         out = self.cli("clone", "team/api", cwd=plain, code=1)
         self.assertIn(f"the default config {self.HIDDEN}", out.stderr)
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
@@ -4954,23 +4965,23 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         """Give the home directory hidden links, and yield each with its target."""
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
         (self.home / "settings").mkdir()
-        (self.home / ".chain").symlink_to(".inside")
+        (self.home / ".chain").symlink_to(".inside", target_is_directory=True)
         for link, target in ((".inside", self.home / "dotfiles/a"), (".outside", self.root / "elsewhere"),
                              (".config", self.home / "dotfiles/b"), ("settings/tool", self.home / "dotfiles/c")):
             target.mkdir(parents=True)
-            (self.home / link).symlink_to(target, target_is_directory=True)
+            link_dir(self.home / link, target)
             yield link, target
         yield ".chain", self.home / "dotfiles/a"
         # The home directory itself can be a link.
         alias = self.root / "alias"
-        alias.symlink_to(self.home, target_is_directory=True)
+        link_dir(alias, self.home)
         self.env["HOME"] = str(alias)
         yield ".inside", self.home / "dotfiles/a"
 
     def test_hidden_links_in_the_home_directory_count_as_hidden_folders(self):
         self.fork_github()
         project = self.project("work")
-        (project / "step").symlink_to(self.home, target_is_directory=True)
+        link_dir(project / "step", self.home)
         file = self.backup_file(("github.com", "team", "api"))
         mine = self.repo("home/work/hub/team/mine", "git@github.com:team/mine.git")
         moved = self.repo("outside", "git@github.com:team/moved.git")
@@ -4992,7 +5003,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                     out = self.cli(*args, cwd=project)
                     self.assertIn(self.HIDDEN, out.stdout + out.stderr)
                 self.assertTrue((old / ".git").exists())
-                shutil.rmtree(target / "hub")
+                remove_tree(target / "hub")
         self.assertFalse((self.home / "fork.json").exists())
         self.assertTrue((moved / ".git").exists())
 
@@ -5003,7 +5014,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         for link, target in self.linked_homes():
             with self.subTest(link=link, home=self.env["HOME"]):
                 namespace = work / "hub/other"
-                namespace.symlink_to(self.home / link, target_is_directory=True)
+                link_dir(namespace, self.home / link)
                 out = self.cli(*args, str(work), code=1)
                 self.assertIn("import without --fix", out.stderr)
                 self.assertTrue((path / ".git").exists())
@@ -5016,15 +5027,15 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.repo(base / "hub/team/api", "git@github.com:other/tool.git")
                 self.cli(*args, str(self.home / link))
                 self.assertTrue((base / "hub/other/tool/.git").exists())
-                shutil.rmtree(base / "hub")
+                remove_tree(base / "hub")
 
     def test_links_to_projects_and_link_targets_stay_usable(self):
         self.clone_doubles()
         for name, place in (("inside", self.home / ".store/inside"), ("outside", self.root / "outside")):
             place.mkdir(parents=True)
             link = self.home / f".{name}"
-            link.symlink_to(place, target_is_directory=True)
-            (self.home / name).symlink_to(link, target_is_directory=True)
+            link_dir(link, place)
+            link_dir(self.home / name, link)
             for i, root in enumerate(("./repos", str(place), f"~/.{name}/more")):
                 with self.subTest(name=name, root=root):
                     self.project(place, root)
@@ -5033,9 +5044,9 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             self.assertTrue((place / "hub/team/api1/.git").exists())
             self.assertTrue((place / "more/hub/team/api2/.git").exists())
         (self.home / "dotfiles/vim").mkdir(parents=True)
-        (self.home / ".vim").symlink_to("dotfiles/vim")
+        (self.home / ".vim").symlink_to(Path("dotfiles/vim"), target_is_directory=True)
         alias = self.root / "alias"
-        alias.symlink_to(self.home, target_is_directory=True)
+        link_dir(alias, self.home)
         for i, home in enumerate((self.home, alias)):
             self.env["HOME"] = str(home)
             project = self.project("work", "~/dotfiles/vim")
@@ -5057,7 +5068,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         present.mkdir()
         path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
         link = self.home / "work/hub/other"
-        link.symlink_to(present, target_is_directory=True)
+        link_dir(link, present)
         args = ("import", "--fix", "--no-remote-check", "--no-write-config")
         self.hooks()
         out = self.cli(*args, str(self.home / "work"), code=1)
