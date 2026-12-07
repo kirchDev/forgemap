@@ -5,7 +5,7 @@ use crate::{
     git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
     output::printable,
-    tags,
+    platform, tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -91,7 +91,7 @@ fn checkout_at(ctx: &Loaded, path: &Path, scanned: &[Repo]) -> Result<Repo> {
         "Expected a checkout directory: {}",
         path.display()
     );
-    let path = path.canonicalize()?;
+    let path = platform::canonicalize(path)?;
     ensure!(
         path.join(".git").symlink_metadata().is_ok(),
         "Missing .git marker in {}",
@@ -138,7 +138,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             vec![
                 repos
                     .into_iter()
-                    .find(|r| cwd.starts_with(&r.path))
+                    .find(|r| platform::is_within(&cwd, &r.path))
                     .context("Not inside a cloned repo")?,
             ]
         }
@@ -395,21 +395,7 @@ fn check_destination(base: &Path, from: &Path, to: &Path) -> Result<()> {
 }
 
 fn rename_unused(from: &Path, to: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let result = {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let result = {
-        ensure!(
-            to.symlink_metadata().is_err(),
-            "target already exists: {}",
-            to.display()
-        );
-        fs::rename(from, to)
-    };
-    result.map_err(|error| {
+    platform::rename_new(from, to).map_err(|error| {
         let hint = if error.kind() == io::ErrorKind::CrossesDevices {
             ". The checkout stays where it is, because forgemap does not move between file systems"
         } else {

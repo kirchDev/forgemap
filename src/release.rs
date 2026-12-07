@@ -13,6 +13,7 @@ const RELEASE_KEY_FILE: &str = include_str!("../minisign.pub");
 const API: &str = "https://api.github.com/repos/kirchDev/forgemap";
 const DOWNLOADS: &str = "https://github.com/kirchDev/forgemap/releases/download";
 const TAP: &str = "https://raw.githubusercontent.com/kirchDev/homebrew-tap/main";
+const WINDOWS_PACKAGE: &str = "@kirchdev/forgemap-win32-x64";
 /// How long asking for the latest version may take, redirects included.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long downloading an archive, its SHA256SUMS and its signature may
@@ -26,6 +27,7 @@ pub fn target() -> Option<&'static str> {
         ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),
         ("macos", "x86_64") => Some("x86_64-apple-darwin"),
         ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
         _ => None,
     }
 }
@@ -138,6 +140,8 @@ pub enum Failure {
     Network(String),
     /// The release exists but this file is not on it (yet).
     Missing(String),
+    /// The npm release with this version cannot run on Windows.
+    NoPackage(String),
     /// The archive does not match SHA256SUMS.
     Checksum,
     /// The signature does not verify against the release key.
@@ -158,6 +162,10 @@ impl std::fmt::Display for Failure {
             Self::Missing(file) => write!(
                 f,
                 "the release has no {file} yet; it may still be being published, try again in a few minutes"
+            ),
+            Self::NoPackage(version) => write!(
+                f,
+                "forgemap {version} has no npm package for Windows. Keep this version, or install with Cargo or from GitHub Releases"
             ),
             Self::Checksum => write!(f, "the download does not match the release's SHA256SUMS"),
             Self::Signature => write!(f, "the download is not signed by the forgemap release key"),
@@ -248,11 +256,16 @@ pub fn latest_version(source: &str) -> Result<String, Failure> {
         )?;
         let json: serde_json::Value =
             serde_json::from_slice(&body).map_err(|e| Failure::Network(e.to_string()))?;
-        return json["version"]
+        let version = json["version"]
             .as_str()
             .and_then(crate::version::release_version)
             .map(str::to_owned)
-            .ok_or_else(|| Failure::Network("the registry named no release version".into()));
+            .ok_or_else(|| Failure::Network("the registry named no release version".into()))?;
+        // The release workflow can leave this package out, and only this one.
+        if cfg!(windows) && json["optionalDependencies"][WINDOWS_PACKAGE].is_null() {
+            return Err(Failure::NoPackage(version));
+        }
+        return Ok(version);
     }
     if source == "homebrew" {
         let url = format!("{}/Formula/forgemap.rb", base("FORGEMAP_TAP_URL", TAP));
@@ -381,7 +394,7 @@ fn unpack(archive: &[u8]) -> Result<Vec<u8>, Failure> {
         .transpose()
         .map_err(bad)?
         .ok_or_else(|| Failure::Archive("empty archive".into()))?;
-    if entry.path().map_err(bad)?.as_ref() != std::path::Path::new("forgemap")
+    if entry.path().map_err(bad)?.as_ref() != std::path::Path::new(crate::install::PROGRAM)
         || !entry.header().entry_type().is_file()
         || entry.size() > ARCHIVE_LIMIT
     {

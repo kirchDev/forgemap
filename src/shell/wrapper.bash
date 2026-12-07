@@ -47,7 +47,8 @@ FORGEMAP_WRAPPER() {
   if [ "${1-}" = "clone" ]; then
     local target code=0
     target=$(command forgemap "$@") || code=$?
-    if [[ $code == 0 && $target == /* && -e "$target/.git" ]]; then
+    # Git Bash gets a Windows path.
+    if [[ $code == 0 && ( $target == /* || $target == [A-Za-z]:* ) && -e "$target/.git" ]]; then
       builtin cd -- "$target"
       return
     fi

@@ -14,7 +14,7 @@ mod hooks;
 mod import;
 mod inspect;
 mod install;
-use forgemap::{layout, output};
+use forgemap::{layout, output, platform};
 mod moves;
 mod open;
 mod profile;

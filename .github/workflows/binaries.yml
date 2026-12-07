@@ -25,10 +25,13 @@ jobs:
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
           - { target: aarch64-apple-darwin, runner: macos-15 }
           - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
       TAG: ${{ inputs.tag }}
+      # A new Windows does not have the C runtime of Visual Studio.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,15 +42,24 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build and execute the release archive's binary
+        shell: bash
         run: |
           set -eu
           rustup target add "$TARGET"
           cargo build --release --locked --target "$TARGET"
-          bin="target/$TARGET/release/forgemap"
-          version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
-          tar -czf "$RUNNER_TEMP/forgemap-$TARGET.tar.gz" -C "target/$TARGET/release" forgemap
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          tar -czf - -C "target/$TARGET/release" "$name" > "$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binary-${{ matrix.target }}

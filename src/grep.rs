@@ -4,7 +4,7 @@ use crate::{
     exec::{self, Run},
     git, layout,
     output::{printable, report, structured},
-    profile,
+    platform, profile,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -12,7 +12,6 @@ use serde_json::json;
 use std::{
     ffi::OsString,
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
 };
 
 /// Reading a missing object makes Git download it in a partial clone. Git before
@@ -36,11 +35,11 @@ fn command(a: &ArgMatches) -> Result<Vec<OsString>> {
     let pattern = a.get_one::<OsString>("pattern").unwrap();
     // Git would search for each line on its own.
     ensure!(
-        !pattern.as_bytes().contains(&b'\n'),
+        !pattern.as_encoded_bytes().contains(&b'\n'),
         "The pattern must be a single line"
     );
-    let mut command: Vec<OsString> = [
-        "git",
+    let mut command: Vec<OsString> = vec![platform::tool("git", &git::search_path()).into()];
+    let options = [
         "--no-pager",
         "-c",
         "core.fsmonitor=false",
@@ -55,9 +54,8 @@ fn command(a: &ArgMatches) -> Result<Vec<OsString>> {
         "-H",
         "-I",
         if flag(a, "regex") { "-E" } else { "-F" },
-    ]
-    .map(Into::into)
-    .into();
+    ];
+    command.extend(options.map(Into::into));
     if flag(a, "ignore-case") {
         command.push("--ignore-case".into());
     }

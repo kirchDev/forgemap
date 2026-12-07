@@ -1,9 +1,12 @@
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+
+use forgemap::platform::native;
+
+mod shim;
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -11,16 +14,14 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = shim::tempdir();
         let fixture = Self { dir };
         fixture.tool("gh", "echo \"${2#repos/}\"");
         fixture
     }
 
     fn tool(&self, name: &str, body: &str) {
-        let path = self.dir.path().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        shim::tool(&self.dir.path().join(name), body);
     }
 
     fn command(&self, program: &str) -> Command {
@@ -29,7 +30,7 @@ impl Fixture {
         path.extend(env::split_paths(&env::var_os("PATH").unwrap()));
         let mut cmd = Command::new(program);
         cmd.env_clear()
-            .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+            .envs(shim::environment())
             .env("HOME", home)
             .env("PATH", env::join_paths(path).unwrap())
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -60,7 +61,7 @@ impl Fixture {
     }
 
     fn repo(&self, name: &str) -> PathBuf {
-        let repo = self.dir.path().join("comGithub/tools").join(name);
+        let repo = native(self.dir.path().join("comGithub/tools").join(name));
         fs::create_dir_all(&repo).unwrap();
         self.git(&repo, &["init", "-q", "-b", "main"]);
         self.git(&repo, &["commit", "--allow-empty", "-qm", "Fixture"]);
@@ -221,7 +222,7 @@ const INCLUDE_ALL: [&str; 4] = [
 impl Fixture {
     /// Both commands keep the only repository, tools/parent, and say why.
     fn assert_kept(&self, reason: &str, flags: &[&str]) {
-        let repo = self.dir.path().join("comGithub/tools/parent");
+        let repo = native(self.dir.path().join("comGithub/tools/parent"));
         for mode in ["--dry-run", "--yes"] {
             let delete = self.cli(&[&["delete", "github:tools/parent", mode], flags].concat());
             assert_eq!(delete.status.code(), Some(1));
@@ -244,7 +245,8 @@ impl Fixture {
     /// Record everything in the working tree as a pushed commit.
     fn publish(&self, repo: &Path) {
         self.git(repo, &["add", "."]);
-        self.git(repo, &["commit", "-qm", "Update"]);
+        // Git records a junction as a folder, so adding one can change nothing.
+        self.git(repo, &["commit", "--allow-empty", "-qm", "Update"]);
         self.git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
 
@@ -260,7 +262,7 @@ fn nested(root: &Path, checkout: &Path) -> String {
     format!(
         "{} contains another repository or checkout at {}. Move or delete it first",
         root.display(),
-        checkout.display()
+        native(checkout.to_owned()).display()
     )
 }
 
@@ -352,19 +354,19 @@ fn nested_checkouts_block_deletion_but_registered_worktrees_do_not() {
     let repo = f.repo("parent");
     fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
     f.publish(&repo);
-    let topic = repo.join(".worktrees/topic");
+    let topic = native(repo.join(".worktrees/topic"));
     let external = f.dir.path().join("external");
     for tree in [&topic, &external] {
         let path = tree.to_str().unwrap();
         f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
     }
     for root in [&repo, &external] {
-        let clone = root.join("vendor/deep/tool");
+        let clone = native(root.join("vendor/deep/tool"));
         f.local_checkout(&clone);
         f.assert_kept(&nested(root, &clone), &INCLUDE_ALL);
         fs::remove_dir_all(root.join("vendor")).unwrap();
     }
-    let clone = topic.join("vendor/tool");
+    let clone = native(topic.join("vendor/tool"));
     f.local_checkout(&clone);
     f.assert_kept(&nested(&repo, &clone), &INCLUDE_ALL);
     fs::remove_dir_all(topic.join("vendor")).unwrap();
@@ -389,7 +391,7 @@ fn bare_repositories_block_deletion_and_cleanup() {
     let repo = f.repo("parent");
     fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
     f.publish(&repo);
-    let topic = repo.join(".worktrees/topic");
+    let topic = native(repo.join(".worktrees/topic"));
     let external = f.dir.path().join("external");
     for tree in [&topic, &external] {
         let path = tree.to_str().unwrap();
@@ -416,7 +418,7 @@ fn bare_repositories_block_deletion_and_cleanup() {
     let store = f.dir.path().join("store");
     f.git(&repo, &["init", "-q", "--bare", linked.to_str().unwrap()]);
     fs::rename(linked.join("objects"), &store).unwrap();
-    std::os::unix::fs::symlink(&store, linked.join("objects")).unwrap();
+    shim::link_dir(&store, &linked.join("objects"));
     f.assert_kept(&nested(&repo, &linked), &INCLUDE_ALL);
 }
 
@@ -493,10 +495,10 @@ fn committed_links_do_not_cover_the_data_of_a_bare_repository() {
     for part in ["objects", "refs", "objects/pack", "refs/heads"] {
         let store = cache.join("store");
         fs::rename(data.join(part), &store).unwrap();
-        std::os::unix::fs::symlink(&store, data.join(part)).unwrap();
+        shim::link_dir(&store, &data.join(part));
         f.publish(&repo);
         f.assert_kept(&nested(&repo, &data), &INCLUDE_ALL);
-        fs::remove_file(data.join(part)).unwrap();
+        shim::unlink_dir(&data.join(part));
         fs::rename(&store, data.join(part)).unwrap();
     }
 }
@@ -510,7 +512,7 @@ fn a_bare_repository_in_the_root_of_a_checkout_blocks_deletion() {
         "/.worktrees/\n/.gitignore\n/HEAD\n/config\n/objects/\n/refs/\n",
     )
     .unwrap();
-    let topic = repo.join(".worktrees/topic");
+    let topic = native(repo.join(".worktrees/topic"));
     let path = topic.to_str().unwrap();
     f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
     fs::copy(repo.join(".gitignore"), topic.join(".gitignore")).unwrap();
@@ -546,6 +548,37 @@ fn a_bare_repository_in_the_root_of_a_checkout_blocks_deletion() {
 }
 
 #[test]
+fn a_worktree_in_another_one_is_removed_first() {
+    for command in [&["delete", "github:tools/parent"][..], &["cleanup"]] {
+        let f = Fixture::new();
+        let repo = f.repo("parent");
+        fs::write(repo.join(".gitignore"), "/inner/\n").unwrap();
+        f.publish(&repo);
+        let outer = f.dir.path().join("outer");
+        for tree in [&outer, &outer.join("inner")] {
+            let path = tree.to_str().unwrap();
+            f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+        }
+        // Like Git for Windows 2.45, which needs the folder around a worktree.
+        f.tool(
+            "git",
+            r#"if [ "$1 $2" = "worktree remove" ]; then
+  for last; do :; done
+  echo removed >> "$HOME/removed"
+  [ -d "${last%[/\\]*}" ] || exit 1
+fi
+PATH=${PATH#*:} exec git "$@""#,
+        );
+        let out = f.cli(&[command, &["--include-worktrees", "--yes"]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command:?}: {err}");
+        assert!(!repo.exists() && !outer.exists(), "{command:?}: {err}");
+        let removed = fs::read_to_string(f.dir.path().join("removed")).unwrap();
+        assert_eq!(removed.lines().count(), 2);
+    }
+}
+
+#[test]
 fn the_data_of_a_repository_never_blocks_its_own_deletion() {
     let f = Fixture::new();
     let repo = f.repo("parent");
@@ -560,7 +593,7 @@ fn the_data_of_a_repository_never_blocks_its_own_deletion() {
             &["update-ref", &format!("refs/remotes/origin/{name}"), "main"],
         );
     }
-    let topic = repo.join(".worktrees/topic");
+    let topic = native(repo.join(".worktrees/topic"));
     let path = topic.to_str().unwrap();
     f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
     f.git(&topic, &["update-ref", "refs/worktree/mark", "HEAD"]);
@@ -604,7 +637,7 @@ fn an_unreadable_folder_blocks_deletion_and_cleanup() {
     f.publish(&repo);
     let private = repo.join("private");
     fs::create_dir(&private).unwrap();
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    shim::set_listable(&private, false);
     // Root can read every folder.
     if fs::read_dir(&private).is_err() {
         f.assert_kept(
@@ -612,5 +645,5 @@ fn an_unreadable_folder_blocks_deletion_and_cleanup() {
             &INCLUDE_ALL,
         );
     }
-    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    shim::set_listable(&private, true);
 }

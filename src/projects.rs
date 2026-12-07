@@ -4,7 +4,7 @@ use crate::{
     config::{Loaded, flag, strarg},
     git,
     layout::{self, Repo},
-    output, tags, tree,
+    output, platform, tags, tree,
     worktrees::{self, Checkout},
 };
 use anstyle::Style;
@@ -31,7 +31,9 @@ fn git_dir(checkout: &Path) -> Option<PathBuf> {
     if marker.is_dir() {
         return Some(marker);
     }
-    Some(checkout.join(read_path(&marker, "gitdir: ")?))
+    Some(platform::native(
+        checkout.join(read_path(&marker, "gitdir: ")?),
+    ))
 }
 
 /// The Git directory that a linked worktree shares with its main checkout, and
@@ -43,7 +45,7 @@ fn common_dir(checkout: &Path) -> Option<(PathBuf, bool)> {
     }
     let dir = git_dir(checkout)?;
     let common = dir.join(read_path(&dir.join("commondir"), "")?);
-    let common = common.canonicalize().ok()?;
+    let common = platform::canonicalize(&common).ok()?;
     let registered = read_path(&dir.join("gitdir"), "")
         .is_some_and(|path| same(&dir.join(path), &marker))
         && same(dir.parent()?, &common.join("worktrees"));
@@ -97,7 +99,8 @@ fn switch(file: &Path, section: &str, name: &str) -> Option<bool> {
 }
 
 pub fn same(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    a == b
+        || matches!((platform::canonicalize(a), platform::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The `.git` files of all linked worktrees, wherever they are.
@@ -161,7 +164,9 @@ impl Projects {
         let mut mains = HashMap::<PathBuf, Vec<&Repo>>::new();
         if !linked.is_empty() {
             for repo in repos {
-                if let Some(dir) = git_dir(&repo.path).and_then(|dir| dir.canonicalize().ok()) {
+                if let Some(dir) =
+                    git_dir(&repo.path).and_then(|dir| platform::canonicalize(&dir).ok())
+                {
                     mains.entry(dir).or_default().push(repo);
                 }
             }
@@ -218,7 +223,7 @@ impl Projects {
     pub fn origin(&self, repo: &Repo) -> Option<String> {
         let main = match self.linked.get(&key(repo))? {
             Main::Project(main) => main.qualified(),
-            Main::Outside(common) if common.ends_with(".git") => {
+            Main::Outside(common) if common.file_name().is_some_and(platform::is_git_marker) => {
                 common.parent()?.display().to_string()
             }
             Main::Outside(common) => common.display().to_string(),
@@ -293,8 +298,8 @@ impl Projects {
     pub fn registered(&self, repo: &Repo) -> Option<(PathBuf, Vec<PathBuf>)> {
         let common = match self.linked.get(&key(repo)) {
             Some(Main::Outside(common)) => common.clone(),
-            Some(Main::Project(main)) => git_dir(&main.path)?.canonicalize().ok()?,
-            _ => git_dir(&repo.path)?.canonicalize().ok()?,
+            Some(Main::Project(main)) => platform::canonicalize(&git_dir(&main.path)?).ok()?,
+            _ => platform::canonicalize(&git_dir(&repo.path)?).ok()?,
         };
         let markers = registered(&common);
         let paths = markers.iter().filter_map(|m| Some(m.parent()?.to_owned()));

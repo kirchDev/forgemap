@@ -1,0 +1,2 @@
+# The shell wrappers become part of the program, also when it is built on Windows.
+* text=auto eol=lf

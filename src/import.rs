@@ -4,7 +4,7 @@ use crate::{
     git::{checkout_git, remote},
     layout::{self, Repo},
     output::printable,
-    tree,
+    platform, tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -37,7 +37,7 @@ fn discover(server: &Path, p: &Path, out: &mut Vec<Repo>) -> Result<()> {
     if depth >= 2 && (marker || children.is_empty()) {
         out.push(Repo {
             forge: server.file_name().unwrap().to_string_lossy().into(),
-            owner: rel.parent().unwrap().to_string_lossy().into(),
+            owner: layout::slashed(rel.parent().unwrap()),
             name: p.file_name().unwrap().to_string_lossy().into(),
             path: p.into(),
         });
@@ -132,9 +132,10 @@ impl Fix<'_> {
                 ensure!(
                     !config::enters_settings(to, root),
                     "Cannot put a checkout at {}: the path leaves {} for a hidden folder of your home directory \
-                     or your config directory. Move the repository yourself, or import without --fix",
+                     or your config directory{}. Move the repository yourself, or import without --fix",
                     to.display(),
-                    root.display()
+                    root.display(),
+                    platform::MORE_SETTINGS
                 );
                 fs::create_dir_all(to.parent().context("missing parent")?)?;
                 fs::rename(from, to)?;
@@ -157,7 +158,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         matches!(format, "json" | "yaml" | "pretty"),
         "Invalid format"
     );
-    let root = std::path::absolute(a.get_one::<PathBuf>("path").unwrap())?;
+    let root = platform::native(std::path::absolute(a.get_one::<PathBuf>("path").unwrap())?);
     let configured = if config::discover(&root)?.is_some() {
         config::Loaded::load_from(a, &root)?
     } else {
@@ -268,7 +269,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
                 .map(|(owner, name)| format!("{owner}/{name}"));
             match &slug {
                 Some(slug) if *slug != r.slug() => {
-                    let fix = Fix::Move(&r.path, root.join(&r.forge).join(slug));
+                    let fix = Fix::Move(&r.path, platform::native(root.join(&r.forge).join(slug)));
                     let mut msg = finding(
                         "origin-mismatch",
                         format!("folder {} != origin {slug}", r.slug()),

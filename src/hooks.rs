@@ -6,7 +6,7 @@ use crate::{
     exec, git,
     layout::{self, Slug},
     output::printable,
-    profile,
+    platform,
     update_files::open_plain,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -94,7 +94,7 @@ impl Hooks {
             Mark::Info.say(printable(&line));
             let mut program = exec::program(&repo.path, &hook.run);
             git::own_environment(&mut program);
-            let problem = match exec::collect(&mut program) {
+            let problem = match platform::collect(&mut program) {
                 Ok(out) => {
                     let mut lines = exec::labelled(&label, &out.stdout);
                     lines.extend(exec::labelled(&label, &out.stderr));
@@ -196,8 +196,7 @@ fn read() -> Result<Config> {
         }
         return Ok(Config::default());
     };
-    let exposed =
-        profile::others_can_write(&file.metadata()?) || profile::others_can_write(&dir.metadata()?);
+    let exposed = platform::file_exposed(&file)? || platform::dir_exposed(&dir)?;
     let value = config::read(&path, &io::read_to_string(file)?)?;
     if !has_hooks(&value) {
         return Ok(Config::default());
@@ -205,7 +204,10 @@ fn read() -> Result<Config> {
     if exposed {
         ignored(
             &path,
-            "Other users can write to the file or its directory. Review both, then run `chmod go-w` on them",
+            &format!(
+                "Other users can write to the file or its directory. Review both, then {} them",
+                platform::PROTECT
+            ),
         );
         return Ok(Config::default());
     }

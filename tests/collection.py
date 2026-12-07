@@ -1,11 +1,15 @@
 """Public CLI workflows against isolated local Git repositories and tool doubles."""
 
+import contextlib
+import ctypes
+import functools
 import json
 import os
 import re
 import shutil
 import signal
 import sqlite3
+import sys
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -13,12 +17,72 @@ import subprocess
 import tempfile
 import unittest
 
+WINDOWS = os.name == "nt"
+BASH = "bash"
+GIT = "git"
+if WINDOWS:
+    import _winapi
+
+    # System32 can hold a bash.exe that starts WSL.
+    # <install>/<system>/libexec/git-core, where the system is mingw64 or a newer one.
+    GIT_SYSTEM = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[1]
+    GIT_HOME = GIT_SYSTEM.parent
+    # The git.exe on PATH would prefer its own ssh to the double.
+    GIT = str(GIT_SYSTEM / "bin/git.exe")
+    BASH = str(GIT_HOME / "usr/bin/bash.exe")
+    # Shell scripts must not get Windows line endings.
+    Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
+
+# The shell of Git for Windows has paths of its own. Show those that forgemap sees.
+TOOL_PATHS = """[ -z "$HOME" ] || HOME=$(cygpath -m "$HOME")
+pwd() { builtin pwd -W; }
+PWD=$(pwd)
+""" if WINDOWS else ""
+PWD = 'pwd() { cygpath -w "$PWD"; }\n' if WINDOWS else ""
+
+
+def allocated(path):
+    """The space that Windows reserves for a file or folder."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    # Read the attributes of the entry itself, also if it is a folder or a link.
+    handle = ctypes.c_void_p(kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0x02200000, None))
+    info = (ctypes.c_int64 * 3)()
+    if not kernel.GetFileInformationByHandleEx(handle, 1, info, ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel.CloseHandle(handle)
+    return info[0]
+
+
+def remove_tree(path, ignore_errors=False):
+    if not WINDOWS:
+        shutil.rmtree(path, ignore_errors=ignore_errors)
+    elif path.exists() or not ignore_errors:
+        # Git makes its objects read-only, and Windows does not delete such files.
+        def make_writable(function, name, _error):
+            os.chmod(name, 0o600)
+            function(name)
+
+        shutil.rmtree(path, onexc=make_writable)
+
+
+def link_dir(link, target):
+    """Link to a folder. On Windows this is a junction, which every user can create."""
+    if WINDOWS:
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def find_shell(name):
+    return BASH if name == "bash" else shutil.which(name)
+
 
 class Collection(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.tools = self.root / "tools"
         self.tools.mkdir()
         self.home = self.root / "home"
@@ -37,6 +101,15 @@ class Collection(unittest.TestCase):
             "GIT_COMMITTER_DATE": "2018-01-02T03:04:05Z",
             "FORGEMAP_NO_UPDATE_CHECK": "1",
         }
+        if WINDOWS:
+            system = Path(os.environ["SystemRoot"])
+            # Without MSYSTEM, Git puts its own ssh in front of the double.
+            self.env["MSYSTEM"] = GIT_SYSTEM.name.upper()
+            paths = [self.tools, GIT_SYSTEM / "bin", GIT_HOME / "usr/bin", system / "System32", system,
+                     Path(shutil.which("gh")).parent]
+            self.env["PATH"] = os.pathsep.join(map(str, paths))
+            for name in ("SystemRoot", "TEMP", "TMP", "PATHEXT"):
+                self.env[name] = os.environ[name]
         if "LLVM_PROFILE_FILE" in os.environ:
             self.env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
 
@@ -55,11 +128,24 @@ class Collection(unittest.TestCase):
 
     def tool(self, name, body):
         path = self.tools / name
-        path.write_text("#!/bin/sh\n" + body + "\n")
+        if WINDOWS:
+            git = f"/{GIT_SYSTEM.name}/bin/git"
+            body = body.replace("/usr/bin/git", git).replace("command -p git", git)
+            shutil.copy(os.environ["FORGEMAP_FIXTURE_LAUNCHER"], f"{path}.exe")
+        path.write_text("#!/bin/sh\n" + TOOL_PATHS + body + "\n")
         path.chmod(0o755)
 
+    def opener(self, body):
+        """The program that shows folders and web pages on this system."""
+        for name in ("xdg-open", "open", "explorer"):
+            self.tool(name, body)
+
+    def link_forgemap(self):
+        suffix = ".exe" if WINDOWS else ""
+        (self.tools / f"forgemap{suffix}").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+
     def git(self, repo, *args):
-        return subprocess.check_output(["git", "-C", repo, *args], env=self.env, text=True).strip()
+        return subprocess.check_output([GIT, "-C", repo, *args], env=self.env, text=True).strip()
 
     def repo(self, path, origin=None):
         p = self.root / path
@@ -160,6 +246,7 @@ fi""")
             self.assertFalse((checkout / "service").exists())
             self.assertEqual(self.git(checkout, "status", "--porcelain"), "")
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold arbitrary bytes")
     def test_agent_reports_preserve_non_utf8_paths(self):
         root = self.root / os.fsdecode(b"layout-\xff")
         repo = self.repo(root / "comGithub/team/project", "git@github.com:team/project.git")
@@ -194,7 +281,7 @@ fi""")
             json.loads(self.cli("path", "--cloned", "team/project@topic", "--format=json", cwd=root).stdout),
             {"path": None},
         )
-        self.tool("xdg-open", 'printf %s "$1" > opened')
+        self.opener('printf %s "$1" > opened')
         self.assertEqual(json.loads(self.cli("open", "team/project", "--format=json", cwd=root).stdout),
                          {"opened": None})
         self.assertEqual((root / "opened").read_bytes(), os.fsencode(repo))
@@ -209,9 +296,9 @@ fi""")
     def test_agent_format_bypasses_shell_navigation(self):
         (self.root / "forgemap.config.json").write_text("{}")
         repo = self.repo("comGithub/team/project")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         for shell in ("bash", "zsh", "fish", "powershell"):
-            exe = shutil.which("pwsh" if shell == "powershell" else shell)
+            exe = find_shell("pwsh" if shell == "powershell" else shell)
             if not exe:
                 continue
             with self.subTest(shell=shell):
@@ -220,7 +307,7 @@ fi""")
                 if shell == "powershell":
                     args = [exe, "-NoProfile", "-Command", wrapper + "\n" + invocation + "\n(Get-Location).Path"]
                 else:
-                    args = [exe, "-c", wrapper + "\n" + invocation + "\npwd"]
+                    args = [exe, "-c", PWD + wrapper + "\n" + invocation + "\npwd"]
                 out = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
                                      text=True, timeout=30, check=True)
                 document, cwd = out.stdout.rstrip("\n").rsplit("\n", 1)
@@ -297,9 +384,9 @@ fi""")
         self.assertTrue(added.is_dir())
         self.git(main, "show-ref", "--verify", "refs/heads/agents/topic")
 
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         shell = subprocess.run(
-            ["bash", "-ec", 'eval "$(forgemap shell-init bash)"; forgemap wt new/branch; pwd; forgemap cd team/project@main; pwd'],
+            [BASH, "-ec", PWD + 'eval "$(forgemap shell-init bash)"; forgemap wt new/branch; pwd; forgemap cd team/project@main; pwd'],
             cwd=main, env=self.env, text=True, capture_output=True, check=True,
         )
         self.assertEqual(shell.stdout.splitlines(), [str(added), str(main)])
@@ -426,7 +513,7 @@ fi""")
         self.assertGreater(rows[app + 1][0], rows[app][0])
         self.assertCountEqual(self.cli("list", "app-docs").stdout.splitlines(), [docs, str(another)])
         self.git(main, "worktree", "remove", exact)
-        shutil.rmtree(another)
+        remove_tree(another)
 
         head = self.git(main, "rev-parse", "--short=7", "HEAD")
         rows = self.lines("list", "app-docs", "--format=pretty")
@@ -442,8 +529,7 @@ fi""")
             self.assertEqual(self.cli("path", "--cloned", name).stdout, path + "\n")
             self.assertEqual(self.cli("pick", name).stdout, path + "\n")
             self.assertEqual(json.loads(self.cli("cd", name, "--format=json").stdout), {"path": path})
-        self.tool("xdg-open", 'printf %s "$1" > opened')
-        self.tool("open", 'printf %s "$1" > opened')
+        self.opener('printf %s "$1" > opened')
         self.cli("open", "app-docs")
         self.assertEqual((self.root / "opened").read_text(), docs)
 
@@ -466,13 +552,22 @@ fi""")
         relative = team / "relative"
         self.git(main, "worktree", "add", "-qb", "relative", relative)
         admin = main / ".git/worktrees/relative"
+        # Git hides this file on Windows, and Python cannot overwrite a hidden one.
+        (relative / ".git").unlink()
         (relative / ".git").write_text("gitdir: ../main/.git/worktrees/relative\n")
         (admin / "gitdir").write_text("../../../../relative/.git\n")
         self.assertEqual(self.cli("list").stdout, f"{main}\n")
 
+        if WINDOWS:
+            # Every spelling that Windows accepts names the same folders.
+            (admin / "gitdir").write_text(f"{str(relative).upper()}\\.GIT\n")
+            (relative / ".git").write_text(f"gitdir: {admin.as_posix().upper()}\n")
+            self.assertEqual(self.cli("list").stdout, f"{main}\n")
+            self.assertIn(f"main  {main}  +1 worktree\n", self.cli("list", "--format=pretty").stdout)
+
         # Git does not list a copy, and it has no folder for a pruned worktree.
-        (admin / "gitdir").write_text(f"{relative}/.git\n")
-        (relative / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "gitdir").write_text(f"{relative.as_posix()}/.git\n")
+        (relative / ".git").write_text(f"gitdir: {admin.as_posix()}\n")
         copy = team / "copy"
         shutil.copytree(relative, copy)
         for args in (["list"], ["list", "--worktrees"]):
@@ -481,8 +576,8 @@ fi""")
         rows = json.loads(self.cli("status", "--worktrees", "--format=json").stdout)
         self.assertEqual({r["localPath"] for r in rows}, {str(p) for p in (copy, main, relative)})
         self.assertRegex(self.cli("status", "--worktrees").stdout, r"─copy  .*  unregistered worktree\n")
-        shutil.rmtree(copy)
-        shutil.rmtree(admin)
+        remove_tree(copy)
+        remove_tree(admin)
         self.assertEqual(self.cli("list").stdout.splitlines(), [str(main), str(relative)])
 
     def test_an_unusable_project_does_not_hide_its_worktrees(self):
@@ -509,7 +604,7 @@ fi""")
 
         for damage in (bare, worktree_config, hub, empty_head, broken_config):
             with self.subTest(damage=damage.__name__):
-                shutil.rmtree(self.root / "comGithub", ignore_errors=True)
+                remove_tree(self.root / "comGithub", ignore_errors=True)
                 main, trees, other, stray = self.worktree_layout()
                 damage(main)
                 # With a broken config, Git cannot list the worktrees from anywhere.
@@ -559,7 +654,7 @@ fi""")
                     self.assertIn("Multiple matching worktrees",
                                   self.cli("pick", "--worktrees", "app-docs", code=1).stderr)
                 for name in linked - {docs}:
-                    shutil.rmtree(name)
+                    remove_tree(Path(name))
                 self.assertEqual(self.cli("pick", "--worktrees", "app-docs").stdout, docs + "\n")
 
     def test_git_ignores_the_worktree_config_without_its_extension(self):
@@ -588,7 +683,7 @@ fi""")
             out = self.cli("list", "--worktrees", "--format", format, code=1)
             self.assertIn("error: Could not inspect every checkout", out.stderr)
             if format == "pretty":
-                found = re.findall(r"  (/\S+)", out.stdout)
+                found = re.findall(rf"  ({re.escape(str(self.root))}\S+)", out.stdout)
             elif format == "json":
                 found = [r["localPath"] for r in json.loads(out.stdout)]
             elif format == "yaml":
@@ -604,11 +699,11 @@ fi""")
     def test_a_broken_entry_does_not_stop_the_others(self):
         main, trees, other, stray = self.worktree_layout()
         # Git forgot this worktree, and the main checkout of the next one is gone.
-        shutil.rmtree(main / ".git/worktrees/app-docs")
+        remove_tree(main / ".git/worktrees/app-docs")
         orphan = self.root / "comGithub/team/orphan"
         gone = self.repo("comGithub/team/gone")
         self.git(gone, "worktree", "add", "-qb", "orphan", orphan)
-        shutil.rmtree(gone)
+        remove_tree(gone)
         usable = [str(p) for p in (main, trees["fix"], trees["inner"], other, stray)]
         self.assert_formats_agree(usable)
         broken = {str(trees["docs"]), str(orphan)}
@@ -636,7 +731,7 @@ fi""")
         self.git(outside, "worktree", "add", "-qb", "topic", linked)
         # Both name another repository of the layout as theirs.
         for admin in (main / ".git/worktrees/app-docs", outside / ".git/worktrees/linked"):
-            (admin / "commondir").write_text(f"{other}/.git\n")
+            (admin / "commondir").write_text(f"{other.as_posix()}/.git\n")
         # Git does not list a worktree without this file.
         (main / ".git/worktrees/fix/gitdir").unlink()
         shown = [main, docs, linked, other, trees["fix"], stray]
@@ -666,6 +761,7 @@ fi""")
         rows = self.lines("status", "--worktrees")
         self.assertEqual([text.split("  ")[0] for _, text in rows], ["a", "team", "app", "app-docs"])
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold control characters")
     def test_names_cannot_control_the_terminal(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -673,7 +769,7 @@ fi""")
         self.tool("gh", "exit 1")
         evil = self.repo("comGithub/team/e\x1b[2Jvil", "git@github.com:team/new.git")
         self.git(evil, "worktree", "add", "-qb", "topic", self.root / "w\x1b[2Jt")
-        shutil.rmtree(self.root / "w\x1b[2Jt")
+        remove_tree(self.root / "w\x1b[2Jt")
         second = self.repo("comGithub/team/e\x1b[2Jvil2")
         (self.root / "comGithub/team/emp\x1b[2Jty").mkdir()
         shown = "e\\u{1b}[2Jvil"
@@ -704,14 +800,17 @@ fi""")
     def test_color_can_stand_before_the_command_or_the_name(self):
         main, trees, *_ = self.worktree_layout()
         docs = str(trees["docs"])
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         for shell in ("bash", "zsh", "fish", "powershell"):
-            exe = shutil.which("pwsh" if shell == "powershell" else shell)
+            exe = find_shell("pwsh" if shell == "powershell" else shell)
             if not exe:
                 continue
             wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
-            option = ["-NoProfile", "-Command"] if shell == "powershell" else ["-c"]
+            # A file needs no quotes for a Windows command line.
+            script = self.root / ("check.ps1" if shell == "powershell" else "check")
+            option = ["-NoProfile", "-File"] if shell == "powershell" else []
             where = "(Get-Location).Path" if shell == "powershell" else "pwd"
+            setup = PWD if shell == "bash" else ""
             for start, line, expected in [
                 (self.root, "fm cd app-docs", docs),
                 (self.root, "fm cd app-docs --color never", docs),
@@ -727,7 +826,8 @@ fi""")
                 (self.root, "fm cd --color=never", str(self.root)),
             ]:
                 with self.subTest(shell=shell, line=line):
-                    out = subprocess.run([exe, *option, f"{wrapper}\n{line}\n{where}"], cwd=start, env=self.env,
+                    script.write_text(f"{setup}{wrapper}\n{line}\n{where}\n")
+                    out = subprocess.run([exe, *option, script], cwd=start, env=self.env,
                                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                     self.assertEqual(out.stdout.splitlines()[-1], expected, out.stderr)
                     if line.startswith("fm --color never list"):
@@ -739,12 +839,13 @@ fi""")
 
     def test_the_shell_function_works_with_set_u(self):
         main, trees, *_ = self.worktree_layout()
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         for shell in ("bash", "zsh"):
-            exe = shutil.which(shell)
+            exe = find_shell(shell)
             if not exe:
                 continue
             wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
+            script = self.root / "check"
             for line, cwd, error in [
                 ("fm", main, "Usage:"),
                 ("fm cd", main, "Multiple matching worktrees"),
@@ -758,7 +859,8 @@ fi""")
                 ("fm wt inner", trees["inner"], None),
             ]:
                 with self.subTest(shell=shell, line=line):
-                    out = subprocess.run([exe, "-c", f"{wrapper}\nset -u\n{line}\npwd"], cwd=main, env=self.env,
+                    script.write_text(f"{PWD}{wrapper}\nset -u\n{line}\npwd\n")
+                    out = subprocess.run([exe, script], cwd=main, env=self.env,
                                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                     for text in ("unbound variable", "parameter not set"):
                         self.assertNotIn(text, out.stderr)
@@ -770,8 +872,8 @@ fi""")
 
     def test_listing_starts_no_git_process_for_a_repository(self):
         main, trees, *_ = self.worktree_layout()
-        log = self.root / "git.log"
-        self.tool("git", f'echo "$*" >> {log}; exec {shutil.which("git")} "$@"')
+        log = self.home / "git.log"
+        self.tool("git", 'echo "$*" >> "$HOME/git.log"; exec /usr/bin/git "$@"')
         for format in ("pretty", "path", "slug", "json", "yaml"):
             self.cli("list", "--format=" + format)
             self.assertNotIn("comGithub", log.read_text() if log.exists() else "")
@@ -834,7 +936,7 @@ esac""")
             config.write_text(json.dumps({**json.loads(config.read_text()), "profiles": {"me": {"user.name": "Me"}}}))
 
         for prepare, args, code, symbol, text in [
-            (lambda: shutil.rmtree(new, ignore_errors=True), ["clone", "team/new"], 0, green, "Cloned github:team/new"),
+            (lambda: remove_tree(new, ignore_errors=True), ["clone", "team/new"], 0, green, "Cloned github:team/new"),
             (None, ["clone", "team/new"], 0, cyan, f"Already cloned at {new}"),
             (None, ["clone", "team/absent"], 1, red, "Clone failed"),
             (None, ["move", "--all", "--no-remote-check"], 0, cyan, "Nothing to move."),
@@ -865,12 +967,11 @@ esac""")
                 if args[0] in ("clone", "list", "path"):
                     self.assertEqual(outputs["never"].stdout, outputs["always"].stdout)
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
     def test_prompts_follow_the_color_choice(self):
-        try:
-            import pty
-            import select
-        except ImportError:
-            self.skipTest("needs a pseudo terminal")
+        import pty
+        import select
+
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
         self.env["FORGEMAP_CONFIG"] = str(config)
@@ -924,12 +1025,11 @@ esac""")
                     if expected:
                         self.assertEqual(out, expected)
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
     def test_the_active_row_is_visible_without_its_color(self):
-        try:
-            import pty
-            import select
-        except ImportError:
-            self.skipTest("needs a pseudo terminal")
+        import pty
+        import select
+
         (self.root / "forgemap.config.json").write_text("{}")
         names = ["one", "three", "two"]
         found = json.dumps([{"full_name": f"team/{name}", "archived": False} for name in names])
@@ -941,7 +1041,7 @@ else
 fi""")
         for color, active, checked in (("always", "❯", "✔"), ("never", ">", "[x]")):
             with self.subTest(color=color):
-                shutil.rmtree(self.root / "comGithub", ignore_errors=True)
+                remove_tree(self.root / "comGithub", ignore_errors=True)
                 master, slave = pty.openpty()
                 run = subprocess.Popen(
                     [os.environ["FORGEMAP_FIXTURE_BINARY"], "clone", "--forge=github", "--color", color],
@@ -1001,27 +1101,25 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
                 self.assertNotIn(b"\x1b", out.stdout)
 
     def test_color_choice_depends_on_the_stream_and_the_environment(self):
-        try:
-            import pty
-        except ImportError:
-            self.skipTest("needs a pseudo terminal")
         forge = {"type": "unknown", "host": "forge.test", "dir": "forge"}
         (self.root / "forgemap.config.json").write_text(
             json.dumps({"defaultForge": "forge", "forges": {"forge": forge}}))
 
         def colored(args=(), terminal=None, **env):
             """Whether stdout and stderr are colored, with one of them on a terminal."""
-            master, slave = pty.openpty()
             streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
             if terminal:
+                import pty
+
+                master, slave = pty.openpty()
                 streams[terminal] = slave
             run = subprocess.run(
                 [os.environ["FORGEMAP_FIXTURE_BINARY"], "validate", *args],
                 env={"TERM": "xterm", **self.env, **env}, cwd=self.root, stdin=subprocess.DEVNULL, **streams,
             )
-            os.close(slave)
             texts = {"stdout": run.stdout, "stderr": run.stderr}
             if terminal:
+                os.close(slave)
                 texts[terminal] = b""
                 while True:
                     try:
@@ -1031,28 +1129,76 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
                     if not part:
                         break
                     texts[terminal] += part
-            os.close(master)
+                os.close(master)
             self.assertIn(b"Validation failed.", texts["stdout"])
             self.assertIn(b"error:", texts["stderr"])
             return tuple(b"\x1b[" in texts[name] for name in ("stdout", "stderr"))
 
         self.assertEqual(colored(), (False, False))
-        self.assertEqual(colored(terminal="stdout"), (True, False))
-        self.assertEqual(colored(terminal="stderr"), (False, True))
         for env in ({"NO_COLOR": "1"}, {"TERM": "dumb"}, {"NO_COLOR": "1", "CLICOLOR_FORCE": "1"},
                     {"TERM": "dumb", "CLICOLOR_FORCE": "1"}):
-            self.assertEqual(colored(terminal="stdout", **env), (False, False), env)
+            self.assertEqual(colored(**env), (False, False), env)
             self.assertEqual(colored(["--color=always"], **env), (True, True), env)
-        self.assertEqual(colored(terminal="stdout", NO_COLOR=""), (True, False))
+            # Python has no pseudo terminal on Windows. The next test uses a console there.
+            if not WINDOWS:
+                self.assertEqual(colored(terminal="stdout", **env), (False, False), env)
         self.assertEqual(colored(CLICOLOR_FORCE="1"), (True, True))
         self.assertEqual(colored(CLICOLOR_FORCE="0"), (False, False))
-        self.assertEqual(colored(["--color", "never"], terminal="stdout", CLICOLOR_FORCE="1"), (False, False))
+        if not WINDOWS:
+            self.assertEqual(colored(terminal="stdout"), (True, False))
+            self.assertEqual(colored(terminal="stderr"), (False, True))
+            self.assertEqual(colored(terminal="stdout", NO_COLOR=""), (True, False))
+            self.assertEqual(colored(["--color", "never"], terminal="stdout", CLICOLOR_FORCE="1"), (False, False))
         self.cli("list", "--color=blue", code=2)
         # A usage error cannot be parsed, but it still follows the option.
         self.assertIn("\x1b[", self.cli("--color", "always", "unknown", code=2).stderr)
         self.env["CLICOLOR_FORCE"] = "1"
         self.assertNotIn("\x1b[", self.cli("unknown", "--color=never", code=2).stderr)
         self.assertNotIn("\x1b[", self.cli("--color", "never", "--help").stdout)
+
+    @unittest.skipUnless(WINDOWS, "only a Windows console has to turn escape codes on")
+    def test_color_turns_on_escape_codes_in_a_windows_console(self):
+        # The parent process can be without a console, so a new process gets one of its own.
+        script = self.root / "console.py"
+        script.write_text("""
+import ctypes, json, msvcrt, os, subprocess, sys
+kernel = ctypes.WinDLL("kernel32")
+results = []
+for stream in ("stdout", "stderr"):
+    for color in ("auto", "always", "never"):
+        console = os.open("CONOUT$", os.O_RDWR)
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(console))
+        mode = ctypes.c_uint32()
+        # 1 and 2 are the usual output modes, and 4 stands for escape codes.
+        assert kernel.SetConsoleMode(handle, 3)
+        other = "stderr" if stream == "stdout" else "stdout"
+        run = subprocess.run([sys.argv[1], "validate", "--color", color],
+                             stdin=subprocess.DEVNULL, **{stream: console, other: subprocess.PIPE})
+        assert kernel.GetConsoleMode(handle, ctypes.byref(mode))
+        text = (run.stderr or b"") + (run.stdout or b"")
+        # Read what the console shows. A code that it does not understand stays visible.
+        shown = ctypes.create_unicode_buffer(8001)
+        count = ctypes.c_uint32()
+        assert kernel.ReadConsoleOutputCharacterW(handle, shown, 8000, 0, ctypes.byref(count))
+        results.append([stream, color, bool(mode.value & 4), b"\\x1b[" in text,
+                        "\\x1b" in shown[:count.value] or "[0m" in shown[:count.value]])
+        os.close(console)
+with open(sys.argv[2], "w") as file:
+    json.dump(results, file)
+""")
+        forge = {"type": "unknown", "host": "forge.test", "dir": "forge"}
+        (self.root / "forgemap.config.json").write_text(
+            json.dumps({"defaultForge": "forge", "forges": {"forge": forge}}))
+        report = self.root / "report.json"
+        out = subprocess.run([sys.executable, script, os.environ["FORGEMAP_FIXTURE_BINARY"], report],
+                             cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for stream, color, escapes, other_colored, raw in json.loads(report.read_text()):
+            with self.subTest(stream=stream, color=color):
+                self.assertTrue(escapes or color == "never")
+                self.assertEqual(other_colored, color == "always")
+                self.assertFalse(raw)
 
     def test_worktree_remove_preserves_nested_registered_checkouts(self):
         config = self.root / "forgemap.config.json"
@@ -1094,7 +1240,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
             result = self.cli("wt", "remove", "outer", "--include-dirty", mode, cwd=main, code=1)
             self.assertIn(str(nested), result.stderr)
             self.assertEqual(note.read_text(), "keep this")
-            self.assertIn(f"worktree {nested}", self.git(other, "worktree", "list", "--porcelain"))
+            self.assertIn(f"worktree {nested.as_posix()}", self.git(other, "worktree", "list", "--porcelain"))
 
         external = self.root / "external"
         self.git(other, "worktree", "unlock", nested)
@@ -1341,6 +1487,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
         self.cli("profile", "apply", "--yes")
         self.assertEqual(self.git(repo, "config", "user.name"), "Two")
 
+    @unittest.skipIf(WINDOWS, "Unix file modes; tests/windows.rs covers access lists")
     def test_profile_apply_keeps_generated_files_private(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
             "profiles": {"p": {"user.name": "One"}}, "defaultForge": "f",
@@ -1359,7 +1506,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
             path.chmod(0o755)
         self.cli("profile", "apply", "--yes")
         self.assertEqual((base / "git").stat().st_mode & 0o777, 0o700)
-        shutil.rmtree(base / "git")
+        remove_tree(base / "git")
         base.chmod(0o775)
         self.cli("profile", "apply", "--yes", code=1)
         self.assertFalse((base / "git").exists())
@@ -1504,6 +1651,7 @@ echo "${{2#repos/}}" """)
         self.cli("delete", "team/frozen", "--yes")
         self.assertFalse(frozen.exists())
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold control characters")
     def test_cleanup_reports_the_real_path_of_a_late_freeze(self):
         late = self.repo("comGithub/team/la\x1b[2Jte", "https://github.com/team/late")
         self.tool("gh", f"""
@@ -1566,10 +1714,10 @@ exec /usr/bin/git "$@"
                 self.assertIn(f"{repos[2]}: frozen, not moved", out)
                 self.assertIn("Invalid value for forgemap.frozen", out)
             self.assertEqual([repo.exists() for repo in repos], [True, True, True, False])
-            shutil.rmtree(self.root / "comGithub" / owner)
+            remove_tree(self.root / "comGithub" / owner)
 
     def test_named_wrapper_completes_nested_commands_and_flags(self):
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         script = """
             eval "$(forgemap shell-init bash --name fm)"
             handler=$(complete -p fm) || exit 1
@@ -1579,7 +1727,7 @@ exec /usr/bin/git "$@"
             "$handler" fm --fo migrate
             printf '%s\n' "${COMPREPLY[@]}"
         """
-        out = subprocess.run(["bash", "-ec", script], cwd=self.root, env=self.env,
+        out = subprocess.run([BASH, "-ec", script], cwd=self.root, env=self.env,
                              capture_output=True, text=True, check=True)
         self.assertIn("--format", out.stdout.splitlines())
 
@@ -1587,7 +1735,7 @@ exec /usr/bin/git "$@"
     def test_bash_tab_completes_across_readline_word_breaks(self):
         import pty
 
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         (self.root / "forgemap.config.json").write_text("{}")
         (self.root / "comGithub/team/tool/.git").mkdir(parents=True)
         (self.root / "team settings [draft].json").write_text("{}")
@@ -1641,7 +1789,7 @@ fm() { printf '%s\\n' "$@" >> completed; }
         fish = shutil.which("fish")
         if not fish:
             self.skipTest("fish unavailable")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         script = "forgemap shell-init fish --name fm | source; complete -C 'fm config migrate --fo'"
         out = subprocess.run([fish, "--no-config", "-c", script], cwd=self.root, env=self.env,
                              capture_output=True, text=True, check=True)
@@ -1654,11 +1802,16 @@ fm() { printf '%s\\n' "$@" >> completed; }
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("pwsh unavailable for interactive shell assertions")
-        (self.tools / "pwsh").symlink_to(pwsh)
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        if WINDOWS:
+            self.env["PATH"] += os.pathsep + str(Path(pwsh).parent)
+        else:
+            (self.tools / "pwsh").symlink_to(pwsh)
+        self.link_forgemap()
         (self.root / "forgemap.config.json").write_text("{}")
         repo = self.repo("comGithub/team/tool")
         quoted = [f"team/q{i}{c}a b{c}{c} $x" for i, c in enumerate("'\u2018\u2019\u201a\u201b\"\u201c\u201d\u201e`")]
+        if WINDOWS:
+            quoted = [slug for slug in quoted if '"' not in slug]
         quoted.append("team/q-all'\u2018\u2019\u201a\u201b")
         for slug in quoted:
             (self.root / "comGithub" / slug / ".git").mkdir(parents=True)
@@ -1695,11 +1848,12 @@ Get-Content -LiteralPath $PROFILE
         for value in ["--format", "slug", "team/tool", str(repo), "shell-init powershell --name fm"]:
             self.assertIn(value, out.stdout)
 
+    @unittest.skipIf(WINDOWS, "selects an edition through HOME, which PowerShell on Windows ignores")
     def test_install_uses_the_selected_powershell_edition(self):
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("pwsh unavailable")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         (self.tools / "pwsh").symlink_to(pwsh)
         self.tool("powershell", 'export HOME="$HOME/desktop"; exec "$TEST_PWSH" "$@"')
         self.env.update(SHELL=str(self.tools / "powershell"), TEST_PWSH=pwsh)
@@ -1897,15 +2051,14 @@ Get-Content -LiteralPath $PROFILE
             "local": {"type": "git", "host": "private.example", "dir": "local"}
         }}))
         self.env["FORGEMAP_CONFIG"] = str(config)
-        self.tool("xdg-open", 'touch "$HOME/opened"')
+        self.opener('touch "$HOME/opened"')
         self.assertEqual(self.cli("open", "--print", "ssh://dev@git.example:2222/g/sub/r.git").stdout,
                          "https://git.example:8443/g/sub/r\n")
         self.assertEqual(self.cli("open", "--web", "--print", "plain:g/sub/r").stdout,
                          "https://web.example:9443/projects/g/sub/r\n")
         self.assertIn("webBase", self.cli("open", "--web", "local:g/r", code=1).stderr)
         self.assertFalse((self.home / "opened").exists())
-        for opener in ["xdg-open", "open"]:
-            self.tool(opener, 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
         self.cli("open", "--web", "plain:g/sub/r")
         self.assertEqual((self.home / "opened").read_text(), "https://web.example:9443/projects/g/sub/r\n")
 
@@ -1932,11 +2085,11 @@ Get-Content -LiteralPath $PROFILE
             "org/My%20Project/App%20(old)",
         ]:
             with self.subTest(address=address):
-                self.assertEqual(self.cli("path", address).stdout, f"{base}/org/My Project/App (old)\n")
+                self.assertEqual(self.cli("path", address).stdout, f"{base / 'org/My Project/App (old)'}\n")
                 self.assertEqual(self.cli("open", "--print", address).stdout,
                                  "https://dev.azure.com/org/My%20Project/_git/App%20(old)\n")
         for address in ["https://dev.azure.com/org/_git/tool", "git@ssh.dev.azure.com:v3/org/tool/tool"]:
-            self.assertEqual(self.cli("path", address).stdout, f"{base}/org/tool/tool\n")
+            self.assertEqual(self.cli("path", address).stdout, f"{base / 'org/tool/tool'}\n")
 
         checkout = self.repo(base / "org/Größe/tool", "git@ssh.dev.azure.com:v3/org/Gr%C3%B6%C3%9Fe/tool")
         self.assertEqual(self.cli("open", "--print", cwd=checkout).stdout,
@@ -1953,10 +2106,10 @@ Get-Content -LiteralPath $PROFILE
                 for address in [f"https://dev.azure.com/org/{part}/_git/{part}", f"az:org/{name}/{name}",
                                 f"git@ssh.dev.azure.com:v3/org/{part}/{part}",
                                 f"ssh://git@ssh.dev.azure.com/v3/org/{part}/{part}"]:
-                    self.assertEqual(self.cli("path", address).stdout, f"{base}/org/{name}/{name}\n")
+                    self.assertEqual(self.cli("path", address).stdout, f"{base / 'org' / name / name}\n")
                 web = self.cli("open", "--print", f"az:org/{name}/{name}").stdout.strip()
                 self.assertEqual(unquote(web), f"https://dev.azure.com/org/{name}/_git/{name}")
-                self.assertEqual(self.cli("path", web).stdout, f"{base}/org/{name}/{name}\n")
+                self.assertEqual(self.cli("path", web).stdout, f"{base / 'org' / name / name}\n")
 
     def test_azure_names_with_an_at_sign_keep_worktree_addresses(self):
         base = self.azure_config()
@@ -2038,7 +2191,7 @@ exec /usr/bin/git "$@\"""")
                 self.assertEqual((self.root / "cloned").read_text().splitlines()[-1], url)
                 self.assertEqual(self.git(path, "remote", "get-url", "origin"), url)
         again = self.cli("clone", "https://dev.azure.com/ORG/my%20project/_git/One")
-        self.assertEqual(again.stdout, f"{base}/org/My Project/one\n")
+        self.assertEqual(again.stdout, f"{base / 'org/My Project/one'}\n")
         self.assertIn("unsupported", self.cli("create", "az:org/My Project/new", code=1).stderr)
         self.cli("clone", "--list", "--forge", "az", code=1)
 
@@ -2121,11 +2274,11 @@ exec /usr/bin/git "$@\"""")
             cases += [(("me@bb-work:team/app.git",), "me@bb-work:team/app.git")] if aliases else [(("--https", new), web)]
             for args, url in cases:
                 with self.subTest(args=args, aliases=aliases):
-                    self.assertEqual(self.cli("path", args[-1]).stdout, f"{base}/team/app\n")
-                    self.assertEqual(self.cli("clone", *args).stdout, f"{base}/team/app\n")
+                    self.assertEqual(self.cli("path", args[-1]).stdout, f"{base / 'team/app'}\n")
+                    self.assertEqual(self.cli("clone", *args).stdout, f"{base / 'team/app'}\n")
                     origin = self.git(base / "team/app", "remote", "get-url", "origin")
                     self.assertEqual(origin.lower(), url)
-                    shutil.rmtree(base)
+                    remove_tree(base)
         self.cli("path", "https://ssh.bitbucket.org/team/app", code=1)
 
         # Bitbucket Data Center has one host.
@@ -2142,11 +2295,11 @@ exec /usr/bin/git "$@\"""")
             with self.subTest(forge=forge):
                 base = self.bitbucket_config({"named": forge})
                 origin = "git@ssh.bitbucket.org:team/app.git"
-                self.assertEqual(self.cli("path", origin).stdout, f"{self.root}/repos/named/team/app\n")
+                self.assertEqual(self.cli("path", origin).stdout, f"{self.root / 'repos/named/team/app'}\n")
                 # A checkout stays in its own forge.
                 checkout = self.repo(base / "team/app", origin)
                 self.assertIn("already", self.cli("move", "--no-remote-check", cwd=checkout).stdout)
-                shutil.rmtree(base)
+                remove_tree(base)
 
     def test_bitbucket_checkouts_match_with_both_hosts(self):
         base = self.bitbucket_config()
@@ -2187,7 +2340,7 @@ exec /usr/bin/git "$@\"""")
         self.cli("backup", "repos.json")
         entries = json.loads((self.root / "repos.json").read_text())["repositories"]
         self.assertEqual([(e["host"], e["name"]) for e in entries], [("bitbucket.org", "new"), ("bitbucket.org", "old")])
-        shutil.rmtree(base)
+        remove_tree(base)
         self.backup_file(("bitbucket.org", "team", "old"), ("ssh.bitbucket.org", "team", "new"))
         self.cli("restore", "repos.json", "--yes")
         for name in ("old", "new"):
@@ -2230,7 +2383,7 @@ exec /usr/bin/git "$@\"""")
                 base = self.bitbucket_config(host=host, aliases=[alias] if alias else [])
                 self.cli("clone", address)
                 self.assertEqual(self.noted(), ["app ran"] if expected else [])
-                shutil.rmtree(base)
+                remove_tree(base)
 
     def test_open_preserves_literal_dash_in_plain_git_namespace(self):
         config = self.root / "forgemap.config.json"
@@ -2243,8 +2396,7 @@ exec /usr/bin/git "$@\"""")
         checkout = self.repo("plain/dept/team/-/repo", origin)
         expected = "https://browse.example/repos/dept/team/-/repo\n"
         opened = self.home / "opened"
-        for opener in ["xdg-open", "open"]:
-            self.tool(opener, 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
 
         for args in [("plain:dept/team/-/repo",), (origin,), ()]:
             with self.subTest(args=args):
@@ -2287,13 +2439,14 @@ exec /usr/bin/git "$@\"""")
         nested = linked / "subdirectory"
         nested.mkdir()
         self.assertEqual(self.cli("open", "--print", cwd=nested).stdout, "https://two.example/code/org/new\n")
-        self.tool("explorer.exe", 'printf "%s\\n" "$1" > "$HOME/opened"')
+        self.tool("explorer" if WINDOWS else "explorer.exe", 'printf "%s\\n" "$1" > "$HOME/opened"')
         self.env["WSL_DISTRO_NAME"] = "Example"
         self.cli("open", "--web", cwd=nested)
         self.assertEqual((self.home / "opened").read_text(), "https://two.example/code/org/new\n")
         self.cli("open", cwd=nested)
-        self.assertEqual((self.home / "opened").read_text().strip(),
-                         r"\\wsl$\Example" + str(linked).replace("/", "\\"))
+        # Only a Linux program in WSL needs a share name.
+        share = "" if WINDOWS else r"\\wsl$\Example"
+        self.assertEqual((self.home / "opened").read_text().strip(), share + str(linked).replace("/", "\\"))
         self.git(checkout, "remote", "set-url", "origin", "https://unknown.example/team/demo.git")
         self.assertIn("No forge configured", self.cli("open", "--print", cwd=linked, code=1).stderr)
 
@@ -2309,13 +2462,16 @@ exec /usr/bin/git "$@\"""")
         edited = self.home / "edited"
 
         self.env["VISUAL"] = r"""'my editor' --title "a \"b\"" c\ d '$HOME;' """
+        if WINDOWS:
+            # A backslash separates folders there, so it escapes nothing.
+            self.env["VISUAL"] = """'my editor' --title "a 'b'" "c d" '$HOME;' """
         self.env["EDITOR"] = "other"
         for args, cwd, target in [(("team/project",), None, repo), (("proj",), None, repo), ((), linked, linked)]:
             with self.subTest(args=args):
                 edited.unlink(missing_ok=True)
                 self.assertEqual(self.cli("open", "--editor", *args, cwd=cwd).stdout, "from-editor\n")
                 self.assertEqual(edited.read_text().splitlines(),
-                                 ["--title", 'a "b"', "c d", "$HOME;", str(target)])
+                                 ["--title", "a 'b'" if WINDOWS else 'a "b"', "c d", "$HOME;", str(target)])
         report = self.cli("open", "--editor", "team/project", "--format=json")
         self.assertEqual(json.loads(report.stdout), {"opened": str(repo)})
         self.assertIn("from-editor", report.stderr)
@@ -2341,9 +2497,13 @@ exec /usr/bin/git "$@\"""")
         self.env["VISUAL"] = self.env["EDITOR"] = ""
         fails("No editor is set")
         self.env["EDITOR"] = "works"
-        for value, message in [("broken", "exit status: 7"), ("missing-editor -w", "Cannot start the editor missing-editor"),
-                               ("works 'open", "Cannot read $VISUAL"), ("# works", "$VISUAL names no program"),
-                               (os.fsdecode(b"works-\xff"), "$VISUAL is not valid UTF-8")]:
+        values = [("broken", "exit code: 7" if WINDOWS else "exit status: 7"),
+                  ("missing-editor -w", "Cannot start the editor missing-editor"),
+                  ("works 'open", "Cannot read $VISUAL")]
+        if not WINDOWS:
+            values += [("# works", "$VISUAL names no program"),
+                       (os.fsdecode(b"works-\xff"), "$VISUAL is not valid UTF-8")]
+        for value, message in values:
             with self.subTest(value=value):
                 self.env["VISUAL"] = value
                 fails(message)
@@ -2353,6 +2513,7 @@ exec /usr/bin/git "$@\"""")
             fails("cannot be used with", code=2, args=(other, "team/project"))
         self.assertFalse((self.home / "edited").exists())
 
+    @unittest.skipIf(WINDOWS, "Windows has no signals")
     def test_open_editor_owns_terminal_signals(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -2431,8 +2592,8 @@ exec /usr/bin/git "$@\"""")
                 out = self.cli("sync", "--dry-run", code=1)
                 self.assertIn("Would fetch team/tool", out.stdout)
                 self.assertIn(problem, out.stderr)
-                out = self.cli("exec", "--", "pwd", code=1)
-                self.assertIn(str(kept), out.stdout)
+                out = self.cli("exec", "--", "git", "rev-parse", "--show-toplevel", code=1)
+                self.assertIn(kept.as_posix(), out.stdout)
                 self.assertIn(problem, out.stderr)
                 fuzzy = self.cli("path", "--cloned", "too", code=1)
                 self.assertEqual(fuzzy.stdout.strip(), str(kept))
@@ -2446,7 +2607,7 @@ exec /usr/bin/git "$@\"""")
                 # An exact lookup does not depend on the other forge.
                 for query in ("team/tool", "hub:team/tool", str(kept)):
                     self.assertEqual(self.cli("path", "--cloned", query).stderr, "")
-                self.assertIn(problem, self.cli("validate", "--json", code=1).stdout)
+                self.assertIn(json.dumps(problem)[1:-1], self.cli("validate", "--json", code=1).stdout)
                 self.assertIn(problem, self.cli("clone", "work:team/new", code=1).stderr)
                 self.assertFalse((self.root / "disk").is_dir())
             (self.root / "disk").write_text("")
@@ -2473,18 +2634,17 @@ exec /usr/bin/git "$@\"""")
         self.several_roots()
         kept = self.repo("main/src/team/tool")
         (self.root / "disk").rmdir()
-        binary = Path(os.environ["FORGEMAP_FIXTURE_BINARY"])
-        (self.tools / "forgemap").symlink_to(binary)
+        self.link_forgemap()
         out = subprocess.run(
-            ["bash", "--noprofile", "--norc", "-c",
-             'eval "$(command forgemap shell-init bash)"; forgemap cd too; echo $?; pwd; '
+            [BASH, "--noprofile", "--norc", "-c",
+             PWD + 'eval "$(command forgemap shell-init bash)"; forgemap cd too; echo $?; pwd; '
              'forgemap cd absent; echo $?; pwd'],
             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(out.stdout.splitlines(), ["1", str(kept)] * 2, out.stderr)
 
     def test_overlapping_forge_directories_are_a_config_error(self):
-        (self.root / "link").symlink_to("main")
+        (self.root / "link").symlink_to("main", target_is_directory=True)
         for extra in [{"root": "disk", "dir": "src"}, {"root": "disk", "dir": "src/nested"},
                       {"root": ".", "dir": "disk"}, {"root": "link", "dir": "src"},
                       {"root": "gone/../main", "dir": "src"}]:
@@ -2493,8 +2653,8 @@ exec /usr/bin/git "$@\"""")
                 error = self.cli("list", code=1).stderr
                 self.assertIn("overlap", error)
                 self.assertIn("third", error)
-                shutil.rmtree(self.root / "main")
-                shutil.rmtree(self.root / "disk")
+                remove_tree(self.root / "main")
+                remove_tree(self.root / "disk")
         self.several_roots()
         config = self.root / "forgemap.config.json"
         original = config.read_bytes()
@@ -2575,7 +2735,7 @@ forges:
         self.env["FORGEMAP_CONFIG"] = str(absent)
         add = ("add", "hub", "--type", "github", "--dir", "hub")
         for args in (add, ("edit", "hub", "--dir", "x"), ("remove", "hub")):
-            self.assertIn(f"{absent}: No such file", self.cli("forge", *args, code=1).stderr)
+            self.assertIn(f"{absent}: " + ("The system cannot find" if WINDOWS else "No such file"), self.cli("forge", *args, code=1).stderr)
             self.assertFalse(absent.exists())
         # Only an explicit --config names a file to create.
         named = self.root / "named.yaml"
@@ -2713,14 +2873,15 @@ forges:
         self.assertEqual(self.cli("pick", "tool").stdout.strip(), str(path))
         self.assertIn("No matching", self.cli("pick", "absent", code=1).stderr)
         self.assertIn("shell wrapper", self.cli("cd", code=1).stderr)
-        self.tool("xdg-open", 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
         self.tool("open", 'echo "$1" > "$HOME/opened"')
         self.cli("open", "tool")
         self.assertEqual((self.home / "opened").read_text().strip(), str(path))
-        self.env["WSL_DISTRO_NAME"] = "Fixture"
-        self.tool("explorer.exe", 'echo "$1" > "$HOME/opened"')
-        self.cli("open", "tool")
-        self.assertIn("Fixture", (self.home / "opened").read_text())
+        if not WINDOWS:
+            self.env["WSL_DISTRO_NAME"] = "Fixture"
+            self.tool("explorer.exe", 'echo "$1" > "$HOME/opened"')
+            self.cli("open", "tool")
+            self.assertIn("Fixture", (self.home / "opened").read_text())
         self.assertIn("tool", self.cli("status", "--filter", "TEAM").stdout)
         self.repo("comGithub/team/other")
         cached = self.cli("status", "--format", "json").stdout
@@ -2748,7 +2909,7 @@ forges:
         }))
         exact = self.repo("hub/team/skills", "https://github.com/team/skills")
         scattered = self.repo("hub/some-kinds/illustrations")
-        self.tool("xdg-open", 'echo "$1" > "$HOME/opened"')
+        self.opener('echo "$1" > "$HOME/opened"')
         self.tool("open", 'echo "$1" > "$HOME/opened"')
 
         def path(*args):
@@ -2856,7 +3017,7 @@ forges:
         ]
         transcript.write_text("".join(json.dumps(e) + "\n" for e in events))
         db_file = codex / "state_1.sqlite"
-        with sqlite3.connect(db_file) as db:
+        with contextlib.closing(sqlite3.connect(db_file)) as db, db:
             db.execute("create table threads (cwd text)")
             db.execute("insert into threads values (?)", (old_path + "/src",))
         self.cli("move", "team/old", "--agents", "--no-remote-check")
@@ -2870,7 +3031,7 @@ forges:
         self.assertEqual(lines[0]["payload"]["cwd"], new_path)
         self.assertEqual(lines[1]["payload"]["roots"], [new_path + "/src", old_path + "-other"])
         self.assertEqual(lines[2], events[2])
-        with sqlite3.connect(db_file) as db:
+        with contextlib.closing(sqlite3.connect(db_file)) as db:
             self.assertEqual(
                 db.execute("select cwd from threads").fetchall(), [(new_path + "/src",)]
             )
@@ -2886,7 +3047,7 @@ forges:
         git_config = outer / ".git/config"
         initial = git_config.read_bytes()
         report = self.cli("validate", "--fix", "--yes", "--json", code=1)
-        self.assertIn(str(broken), report.stdout)
+        self.assertIn(json.dumps(str(broken))[1:-1], report.stdout)
         self.assertIn("inspect", report.stdout.lower())
         self.cli("move", str(broken), "--no-remote-check", code=1)
         self.assertEqual(git_config.read_bytes(), initial)
@@ -2923,7 +3084,7 @@ forges:
         checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
         warnings = [row["message"] for row in checks if row["severity"] == "warn"]
         self.assertTrue(any("case" in msg and str(old) in msg for msg in warnings), warnings)
-        self.assertTrue(any(str(moved) in msg and "elsewhere/project" in msg for msg in warnings))
+        self.assertTrue(any(str(moved) in msg and str(Path("elsewhere/project")) in msg for msg in warnings))
         self.assertTrue(any(str(plain) in msg for msg in warnings))
         self.assertTrue(old.exists() and moved.exists() and plain.exists())
 
@@ -3007,11 +3168,11 @@ forges:
         old = self.repo("comGithub/team/old", "git@github.com:team/new.git")
         new = old.with_name("new")
         self.git(old, "worktree", "add", "-qb", "topic", str(self.root / "linked"))
-        self.tool("git", f'if [ "$PWD" = "{new}" ] && [ "$1 $2" = "worktree repair" ]; then exit 1; fi\nexec /usr/bin/git "$@"')
+        self.tool("git", f'if [ "$PWD" = "{new.as_posix()}" ] && [ "$1 $2" = "worktree repair" ]; then exit 1; fi\nexec /usr/bin/git "$@"')
         self.cli("move", "team/old", "--no-remote-check", code=1)
         self.assertTrue(old.joinpath(".git").is_dir())
         self.assertFalse(new.exists())
-        self.assertIn(str(old), self.git(self.root / "linked", "worktree", "list"))
+        self.assertIn(old.as_posix(), self.git(self.root / "linked", "worktree", "list"))
 
     def test_validate_does_not_choose_between_repos_with_the_same_destination(self):
         self.tool("gh", "exit 0")
@@ -3025,7 +3186,7 @@ forges:
     def test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied(self):
         old = self.repo("comGithub/team/OLD", "git@github.com:team/new.git")
         new = old.with_name("new")
-        self.tool("git", f'if [ "$PWD" = "{new}" ] && [ "$1 $2" = "worktree repair" ]; then mkdir "{old}"; exit 1; fi\nexec /usr/bin/git "$@"')
+        self.tool("git", f'if [ "$PWD" = "{new.as_posix()}" ] && [ "$1 $2" = "worktree repair" ]; then mkdir "{old}"; exit 1; fi\nexec /usr/bin/git "$@"')
         result = json.loads(self.cli("validate", "--fix", "--yes", "--json", code=1).stdout)
         error = next(row["message"] for row in result["checks"] if row["severity"] == "fail")
         self.assertIn(str(old), error)
@@ -3058,7 +3219,11 @@ forges:
         json.loads(self.cli("validate", "--fix", "--agents", "--yes", "--json").stdout)
         self.assertEqual(json.loads(session.read_text())["projects"], {str(new): {"value": 1}})
         self.assertEqual(self.git(new / ".worktrees/work", "branch", "--show-current"), "work")
-        self.assertIn(str(new / ".worktrees/work"), self.git(new, "worktree", "list"))
+        listed, expected = self.git(new, "worktree", "list"), (new / ".worktrees/work").as_posix()
+        if WINDOWS:
+            # Git keeps a recorded path that differs only in case.
+            listed, expected = listed.casefold(), expected.casefold()
+        self.assertIn(expected, listed)
 
     def test_validate_preserves_occupied_destinations_and_skips_linked_worktrees(self):
         old = self.repo("comGithub/team/original", "git@github.com:team/target.git")
@@ -3069,7 +3234,7 @@ forges:
         self.git(old, "worktree", "add", "-qb", "work", str(linked))
         result = self.cli("validate", "--fix", "--yes", "--json")
         self.assertIn("already exists", result.stdout)
-        self.assertNotIn(str(linked), result.stdout)
+        self.assertNotIn(json.dumps(str(linked))[1:-1], result.stdout)
         self.assertTrue(old.joinpath(".git").is_dir())
         self.assertEqual((target / "untracked").read_text(), "keep")
         (target / "untracked").unlink()
@@ -3397,7 +3562,7 @@ esac
         self.assertIn("Remote upstream", self.cli("fork", "team/tool", code=1).stderr)
         self.assertEqual((target / ".git/config").read_bytes(), config)
         self.assertNotIn("POST", calls.read_text())
-        shutil.rmtree(target)
+        remove_tree(target)
 
         self.fork_json("renamed.json", parent=9, name="Me/renamed")
         # GitHub answers with the account's fork of another repository in the network.
@@ -3576,7 +3741,8 @@ git -C "$dir" remote set-url origin "https://{host}/$slug.git"
                     self.assertIn(f"{forge}:new/app", out.stderr)
                     self.assertFalse(repos.exists())
         # A client that cannot start says nothing about the branch.
-        (self.tools / "glab").rename(self.tools / "off")
+        glab = "glab.exe" if WINDOWS else "glab"
+        (self.tools / glab).rename(self.tools / "off")
         out = self.cli("clone", "lab:new/app", "--branch", "main", code=1)
         self.assertNotIn("branch", out.stderr)
         self.assertFalse(repos.exists())
@@ -3676,13 +3842,13 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
                 path = repos / slug.replace(":", "/")
                 self.assertEqual(self.cli("clone", slug, "--submodules").stdout, f"{path}\n")
                 check(path)
-        shutil.rmtree(repos)
+        remove_tree(repos)
         for args in ([], ["--sequential"]):
             with self.subTest(args=args):
                 self.assertEqual(self.cli("clone", *slugs, "--submodules", *args).stdout, "")
                 for slug in slugs:
                     check(repos / slug.replace(":", "/"))
-                shutil.rmtree(repos)
+                remove_tree(repos)
         self.cli("clone", "--list", "--submodules", code=2)
 
         self.cli("clone", "plain:team/app", "--submodules", "--shallow")
@@ -3707,7 +3873,8 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
         self.cli("clone", "hub:team/app", "--submodules")
         self.git(path, "remote", "set-url", "origin", "https://github.com/team/renamed.git")
         out = self.cli("move", "hub:team/app", "--no-remote-check", code=1)
-        self.assertIn(f"{path} contains another repository or checkout at {path}/lib. Move or delete it first", out.stderr)
+        self.assertIn(
+            f"{path} contains another repository or checkout at {path / 'lib'}. Move or delete it first", out.stderr)
         self.assertTrue((path / "lib/inner/.git").is_file())
         self.assertFalse((repos / "hub/team/renamed").exists())
 
@@ -3728,7 +3895,7 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
                 self.assertIn("1 clone(s) failed", out.stderr)
                 self.assertEqual(self.git(path, "rev-parse", "HEAD"), commits["broken"])
                 retry = error.split("To retry, run: ")[1]
-                shutil.rmtree(path)
+                remove_tree(path)
         for forge in ("hub", "plain"):
             inner = repos / forge / "team/app/lib/inner"
             self.assertEqual(self.git(inner, "rev-parse", "HEAD"), commits["inner"])
@@ -3795,7 +3962,7 @@ fi
                         self.assert_clone_size(path, size)
                         branch = "feature/login" if "--branch" in args else "main"
                         self.assertEqual(self.git(path, "branch", "--show-current"), branch)
-                    shutil.rmtree(repos)
+                    remove_tree(repos)
 
     def test_clone_size_flags_exclude_each_other_and_keep_existing_clones(self):
         repos, _ = self.sized_forges()
@@ -3819,7 +3986,7 @@ fi
                 self.assertEqual(out.stderr.count("filtering not recognized by server"), len(slugs))
                 for slug in slugs:
                     self.assert_clone_size(repos / slug.replace(":", "/"), "full")
-                shutil.rmtree(repos)
+                remove_tree(repos)
 
     def test_status_never_guesses_ahead_and_behind_counts(self):
         repos, served = self.sized_forges()
@@ -3855,14 +4022,14 @@ fi
         self.cli("sync", "--pull")
         check(0, 0)
         # A rewritten branch shares only history that the clone does not have.
-        shutil.rmtree(path)
+        remove_tree(path)
         self.cli("clone", "hub:team/app", "--shallow")
         self.git(served, "reset", "-q", "--hard", "HEAD~1")
         self.git(served, "commit", "-qm", "rewritten", "--allow-empty")
         self.cli("sync")
         check(None, None)
 
-        shutil.rmtree(path)
+        remove_tree(path)
         self.cli("clone", "hub:team/app", "--partial")
         self.git(path, "commit", "-qm", "local", "--allow-empty")
         self.commit_file(served, "notes", "newest")
@@ -3895,7 +4062,7 @@ fi
         self.assertFalse((self.home / "connections").exists())
 
         # A new worktree needs the contents.
-        shutil.rmtree(path)
+        remove_tree(path)
         self.cli("clone", "hub:team/app", "--partial")
         self.cli("wt", "add", "old", "--base", "HEAD~2", cwd=path)
         self.assertEqual((path / ".worktrees/old/notes").read_text(), "old\n" * 50)
@@ -3924,10 +4091,10 @@ fi
         repo = self.repo("lab/team/project", "https://gitlab.example/Team/Project.git")
         self.assertEqual(self.cli("clone", "lab:team/project").stdout, f"{repo}\n")
 
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         wrapper = self.cli("shell-init", "bash", "--name", "fm").stdout
         out = subprocess.run(
-            ["bash", "-c", wrapper + "\nfm clone lab:TEAM/PROJECT && pwd"],
+            [BASH, "-c", PWD + wrapper + "\nfm clone lab:TEAM/PROJECT && pwd"],
             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -3957,7 +4124,7 @@ fi
         self.assertIn("one, two", error)
         self.assertIn("qualified slug", error)
         self.assertEqual(self.cli("path", "https://forge.example/team/sub/demo/-/issues/42").stdout,
-                         f"{self.root}/work/team/sub/demo/-/issues/42\n")
+                         f"{self.root / 'work/team/sub/demo/-/issues/42'}\n")
 
     def test_clone_compares_the_entire_transport_path(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
@@ -3990,7 +4157,7 @@ fi
         self.git(lab, "remote", "set-url", "origin", f"https://lab.example/{page}.git")
         self.assertEqual(self.cli("clone", f"https://lab.example/{page}", code=1).stdout, "")
         for scheme in ("ssh://git@lab.example/", "git@lab.example:"):
-            self.assertEqual(self.cli("path", scheme + page).stdout, f"{self.root}/lab/{page}\n")
+            self.assertEqual(self.cli("path", scheme + page).stdout, f"{self.root / 'lab' / page}\n")
 
     def test_single_clone_leaves_prompts_and_ssh_command_to_the_user(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
@@ -4013,6 +4180,7 @@ exec git-upload-pack '{self.root}/served'""")
         self.assertNotIn("BatchMode", default)
         self.assertRegex(custom, r"^my-ssh\|\|-i work ")
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold arbitrary bytes")
     def test_single_clone_preserves_checkout_path_bytes(self):
         parent = self.root / os.fsdecode(b"root-\xff")
         parent.mkdir()
@@ -4027,20 +4195,20 @@ exec git-upload-pack '{self.root}/served'""")
 
     def test_shell_clone_enters_one_checkout_and_preserves_batch_and_path(self):
         config = self.root / "custom.json"
-        root_name = "my\nrepos:work" if os.name == "posix" else "my\nrepos"
+        root_name = "my\nrepos:work" if os.name == "posix" else "my repos"
         config.write_text(json.dumps({"root": root_name}))
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         self.tool(
             "gh",
             'git init -q "$4" && git -C "$4" remote add origin "https://github.com/${3}.git"',
         )
         for shell in ("bash", "zsh", "fish"):
-            executable = shutil.which(shell)
+            executable = find_shell(shell)
             if not executable:
                 continue
             with self.subTest(shell=shell):
                 wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
-                script = wrapper + f"""
+                script = PWD + wrapper + f"""
 fm clone --config custom.json team/{shell} || exit 1
 pwd
 builtin cd "$HOME/.." || exit 1
@@ -4065,7 +4233,7 @@ pwd
     def test_clone_never_enters_a_different_or_missing_checkout(self):
         self.cli("config", "init")
         repo = self.repo("comGithub/team/present", "https://github.com/wrong/present.git")
-        (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
+        self.link_forgemap()
         wrapper = self.cli("shell-init", "bash", "--name", "fm").stdout
         for origin in (
             "https://github.com/wrong/present.git",
@@ -4076,7 +4244,7 @@ pwd
         ):
             self.git(repo, "remote", "set-url", "origin", origin)
             out = subprocess.run(
-                ["bash", "-c", wrapper + "\nfm clone team/present; pwd"],
+                [BASH, "-c", PWD + wrapper + "\nfm clone team/present; pwd"],
                 env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(out.stdout, f"{self.root}\n")
@@ -4192,7 +4360,7 @@ git init -q "$4" && git -C "$4" remote add origin "$3"
         checks = json.loads(self.cli("validate", "--json", cwd=tree).stdout)["checks"]
         drift = [c["message"] for c in checks if c["name"] == "origin layout"]
         self.assertEqual(len(drift), 1)
-        self.assertIn("lab/group/three", drift[0])
+        self.assertIn(str(Path("lab/group/three")), drift[0])
 
 
     def test_import_rejects_conflicting_destination_forges_before_writing(self):
@@ -4514,6 +4682,7 @@ fi""",
         self.assertEqual((self.root / "cloned").read_text().splitlines()[-1], "me/tool")
         self.assertNotIn("group/pkg", (self.root / "cloned").read_text())
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
     def test_clone_picker_marks_forks_and_keeps_paths_off_stdout(self):
         import pty
         import select
@@ -4634,11 +4803,11 @@ fi""",
         self.assertIn("Use type: git", result.stderr)
         self.assertEqual(
             (self.home / "gh-args").read_text().splitlines(),
-            [f"repo clone team/missing {self.root}/github/team/missing"],
+            [f"repo clone team/missing {self.root / 'github/team/missing'}"],
         )
         self.assertEqual(
             (self.home / "git-args").read_text().strip(),
-            f"clone git@code.example:team/tool.git {self.root}/git/team/tool",
+            f"clone git@code.example:team/tool.git {self.root / 'git/team/tool'}",
         )
         self.cli("clone", "--https", "plain:team/https")
         self.cli("clone", "--ssh", "hub:team/ssh", code=1)
@@ -4670,7 +4839,7 @@ rmdir "active/$$" """)
                 peaks = [int(n) for n in (self.root / "peaks").read_text().split()]
                 self.assertEqual((len(peaks), max(peaks)), (6, limit))
                 (self.root / "peaks").unlink()
-                shutil.rmtree(self.root / "comGithub")
+                remove_tree(self.root / "comGithub")
         self.cli("clone", *slugs, "--concurrency", "many", code=1)
         self.assertFalse((self.root / "comGithub").exists())
 
@@ -4827,7 +4996,7 @@ exec git-upload-pack '{self.root}/served'""")
             "GIT_CONFIG_VALUE_0": "my-ssh -i work",
         }
         # Git only applies this include once the new repository exists.
-        include = f'[includeIf "gitdir:{self.root}/plain/include/"]\npath = work\n'
+        include = f'[includeIf "gitdir:{self.root.as_posix()}/plain/include/"]\npath = work\n'
         base = self.env
         for owner, config, env, expected in (
             ("global", ssh, {}, "my-ssh force -i work "),
@@ -4847,6 +5016,7 @@ exec git-upload-pack '{self.root}/served'""")
                 for line in lines:
                     self.assertTrue(line.startswith(expected), line)
 
+    @unittest.skipIf(WINDOWS, "Windows has no file modes")
     def test_parallel_clone_keeps_its_ssh_program_private_under_any_umask(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
             "defaultForge": "plain",
@@ -4970,7 +5140,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
         (other / "forgemap.config.json").write_text(json.dumps(config))
         seed = self.repo("seed")
         url = "https://dev.azure.com/org/My%20Project/_git/App"
-        git = shutil.which("git", path=self.env["PATH"])
+        git = f"'{shutil.which('git', path=self.env['PATH'])}'"
         self.tool("git", f"""if [ "$1" = clone ]; then
   test "$2" = "{url}" || exit 9
   {git} clone -q "{seed}" "$3" && exec {git} -C "$3" remote set-url origin "$2"
@@ -4996,8 +5166,8 @@ exec {git} "$@" """)
         self.assertIn("2 of 3 repositories could not be recorded", out.stderr)
         self.assertNotIn("s3cret", out.stderr)
         self.assertEqual(target.read_text(), "previous")
-        shutil.rmtree(local)
-        shutil.rmtree(foreign)
+        remove_tree(local)
+        remove_tree(foreign)
         # A forge folder that cannot be listed must not count as an empty one.
         (self.root / "lab").write_text("")
         self.assertIn("Cannot read", self.cli("backup", "repos.json", code=1).stderr)
@@ -5010,7 +5180,8 @@ exec {git} "$@" """)
         self.cli("backup", "link.json")
         self.assertTrue((self.root / "link.json").is_symlink())
         self.assertEqual(json.loads(target.read_text())["version"], 1)
-        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        if not WINDOWS:
+            self.assertEqual(target.stat().st_mode & 0o777, 0o640)
 
     def test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories(self):
         self.backup_config()
@@ -5020,13 +5191,13 @@ exec {git} "$@" """)
         target = self.root / "repos.json"
         original = target.read_bytes()
         for folder in (self.root / "lab", self.root / "lab/group/sub"):
-            for mode in (0o444, 0o000, 0o111):
+            for mode in (0,) if WINDOWS else (0o444, 0o000, 0o111):
                 with self.subTest(folder=folder.name, mode=oct(mode)):
                     self.deny(folder, mode)
                     out = self.cli("backup", "repos.json", code=1)
-                    self.assertRegex(out.stderr, f"Cannot read {re.escape(str(folder))}/?: ")
+                    self.assertRegex(out.stderr, rf"Cannot read {re.escape(str(folder))}[/\\]?: ")
                     self.assertEqual(target.read_bytes(), original)
-                folder.chmod(0o755)
+                self.allow(folder)
         self.cli("backup", "repos.json")
         self.assertEqual(target.read_bytes(), original)
 
@@ -5128,6 +5299,7 @@ exec {git} "$@" """)
         self.assertEqual(self.cloned(), ["team/new"])
         self.assertTrue((self.root / "work/team/new/.git").exists())
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
     def test_restore_asks_once(self):
         import pty
 
@@ -5174,9 +5346,11 @@ case "$*" in fail) exit 3 ;; esac""")
     def test_hooks_run_in_order_in_new_checkouts_only(self):
         self.backup_config()
         self.clone_doubles()
+        # The shell of Git for Windows cannot reopen the pipe of another program.
+        script = "git rev-parse --show-toplevel; echo a >&2; echo b " + (">&2" if WINDOWS else "> /dev/stderr")
         self.hooks(
             {"host": "github.com", "run": ["note", "$HOME; *", "two words"]},
-            {"host": "github.com", "namespace": "team", "run": ["sh", "-c", "git rev-parse --show-toplevel; echo a >&2; echo b > /dev/stderr"]},
+            {"host": "github.com", "namespace": "team", "run": ["sh", "-c", script]},
             {"host": "lab.example:8443", "run": ["note", "lab"]},
         )
         self.env["GIT_INDEX_FILE"] = self.env["GIT_DIR"] = str(self.root / "elsewhere")
@@ -5188,8 +5362,8 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertIn(
             "github:team/api: Running note $HOME; * two words\n"
             "github:team/api: said $HOME; * two words\n"
-            "github:team/api: Running sh -c git rev-parse --show-toplevel; echo a >&2; echo b > /dev/stderr\n"
-            f"github:team/api: {path}\ngithub:team/api: a\ngithub:team/api: b\n",
+            f"github:team/api: Running sh -c {script}\n"
+            f"github:team/api: {path.as_posix()}\ngithub:team/api: a\ngithub:team/api: b\n",
             out.stderr,
         )
         self.assertEqual(self.noted(), ["api $HOME; * two words"])
@@ -5214,14 +5388,14 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 bad, gone, good = json.loads(out.stdout)
                 self.assertEqual(
                     bad["error"],
-                    f"Hook note failed (exit status: 3). The checkout stays at {self.root / 'hub/bad/a'}",
+                    f"Hook note failed ({'exit code' if WINDOWS else 'exit status'}: 3). The checkout stays at {self.root / 'hub/bad/a'}",
                 )
                 self.assertIn("Cannot run hook no-such-program", gone["error"])
                 self.assertEqual(good["path"], str(self.root / "hub/good/c"))
                 self.assertIn(f"github:bad/a: {bad['error']}", out.stderr)
                 self.assertTrue((self.root / "hub/bad/a/.git").exists())
                 self.assertEqual(sorted(self.noted()), ["a fail", "c last"])
-                shutil.rmtree(self.root / "hub")
+                remove_tree(self.root / "hub")
 
     def test_only_the_user_level_config_defines_hooks(self):
         self.clone_doubles()
@@ -5241,7 +5415,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             out = self.cli("clone", "team/api", *flags, cwd=work)
             self.assertIn(f"Ignored the hooks in {config}", out.stderr)
             self.assertEqual(self.noted(), expected)
-            shutil.rmtree(work / "repos/comGithub/team/api")
+            remove_tree(work / "repos/comGithub/team/api")
             self.env.pop("FORGEMAP_CONFIG", None)
             config.unlink()
 
@@ -5278,7 +5452,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 user.unlink()
                 self.cli("clone", "team/other", cwd=work)
                 self.assertEqual(self.noted(), [])
-                shutil.rmtree(work / "comGithub")
+                remove_tree(work / "comGithub")
 
         del self.env["XDG_CONFIG_HOME"]
         planted.parent.rename(work / "moved")
@@ -5291,7 +5465,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.assertEqual(info["config"]["source"], "default")
                 self.cli("clone", "team/api", cwd=work)
                 self.assertEqual(self.noted(), [])
-                shutil.rmtree(work / "comGithub")
+                remove_tree(work / "comGithub")
 
     def test_hooks_match_the_real_host_and_whole_namespace_parts(self):
         served = self.repo("served")
@@ -5329,7 +5503,7 @@ exec git-upload-pack "{served}" """)
             with self.subTest(address=address):
                 self.cli("clone", address)
                 self.assertEqual(self.noted(), expected)
-                shutil.rmtree(self.root / "repos")
+                remove_tree(self.root / "repos")
 
         # The forge sent the clone to another repository of the same namespace.
         self.backup_config()
@@ -5351,7 +5525,8 @@ exec git-upload-pack "{served}" """)
             "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab", "aliases": ["lab-ssh"]},
         }}))
         for name in ("gh", "glab"):
-            self.tool(name, 'git init -q "$4" && git -C "$4" remote add origin "$(cat "$HOME/stored")"')
+            # Written to the file, because the shell of Git for Windows changes a backslash in an argument.
+            self.tool(name, 'git init -q "$4" && cat "$HOME/stored" >> "$4/.git/config"')
         for address, path, stored, accepted in (
             ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/Team/API.git", True),
             ("git@hub-ssh:team/api.git", "hub/team/api", "git@github.com:team/api.git", True),
@@ -5371,7 +5546,8 @@ exec git-upload-pack "{served}" """)
         ):
             for batch in ([], ["hub:team/present"]):
                 with self.subTest(stored=stored, batch=batch):
-                    (self.home / "stored").write_text(stored)
+                    value = stored.replace("\\", "\\\\")
+                    (self.home / "stored").write_text(f'[remote "origin"]\nurl = "{value}"\n')
                     if batch:
                         self.repo("hub/team/present", "https://github.com/team/present.git")
                     out = self.cli("clone", address, *batch, code=0 if accepted else 1)
@@ -5381,7 +5557,7 @@ exec git-upload-pack "{served}" """)
                     if not accepted:
                         self.assertIn(f"Origin at {self.root / path} does not match", out.stderr)
                     for forge in ("hub", "lab"):
-                        shutil.rmtree(self.root / forge, ignore_errors=True)
+                        remove_tree(self.root / forge, ignore_errors=True)
 
     def test_hooks_need_the_ssh_alias_in_the_user_level_config(self):
         served = self.repo("served")
@@ -5412,7 +5588,7 @@ exec git-upload-pack "{served}" """)
                 self.assertEqual(self.noted(), expected or [])
                 message = f"does not list the SSH alias {alias} for {host}"
                 self.assertEqual(out.stderr.count(message), 0 if expected else 1)
-                shutil.rmtree(self.root / "repos")
+                remove_tree(self.root / "repos")
 
     def test_hooks_need_an_origin_that_is_written_as_it_is_read(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "lab", "forges": {
@@ -5432,7 +5608,7 @@ exec git-upload-pack "{served}" """)
                 (self.home / "stored").write_text(stored)
                 self.cli("clone", "team/api")
                 self.assertEqual(self.noted(), expected)
-                shutil.rmtree(self.root / "lab")
+                remove_tree(self.root / "lab")
 
     def placement(self, root, dir, **extra):
         (self.root / "forgemap.config.json").write_text(json.dumps({"root": str(root), "forges": {
@@ -5494,7 +5670,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.git(base / "team/api", "remote", "set-url", "origin", "git@github.com:team/new.git")
                 self.cli("move", "team/api", "--no-remote-check")
                 self.assertTrue((base / "team/new/.git").exists())
-                shutil.rmtree(base)
+                remove_tree(base)
 
     def test_moves_and_worktrees_stay_out_of_the_user_level_config(self):
         self.tool("gh", "exit 0")
@@ -5512,15 +5688,15 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.assertIn(message, self.cli("validate", "--fix", "--yes").stdout)
                 self.assertTrue((path / ".git").exists())
                 self.assertTrue((outside / ".git").exists())
-                shutil.rmtree(path)
-                shutil.rmtree(outside)
+                remove_tree(path)
+                remove_tree(outside)
         self.assertFalse(config.exists())
 
         path = self.repo("home/.config/forgemap/team/api", "git@github.com:git/current.git")
         out = self.cli("import", str(config), "--fix", "--no-remote-check", "--no-write-config", code=1)
         self.assertIn(message, out.stderr)
         self.assertTrue((path / ".git").exists())
-        shutil.rmtree(config)
+        remove_tree(config)
 
         repo = self.repo("home/team/api", "git@github.com:team/api.git")
         for dir, branch in (("~/.config", "forgemap"), ("~/.config", "git"),
@@ -5548,7 +5724,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
     def test_project_configs_keep_new_checkouts_out_of_hidden_home_folders(self):
         self.clone_doubles()
         project = self.project("work")
-        (project / "link").symlink_to(self.home, target_is_directory=True)
+        link_dir(project / "link", self.home)
         (self.home / ".present").mkdir()
         for root, dir, slug in (
             ("~", ".", ".tool/settings"),
@@ -5558,7 +5734,8 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             ("..", ".tool", "team/api"),
             (".", "link", ".tool/settings"),
             ("new/../link", ".", ".tool/settings"),
-            ("new/../link/../home", ".", ".tool/settings"),
+            # Windows removes `..` before it follows a link, so this is a folder in the project.
+            *([] if WINDOWS else [("new/../link/../home", ".", ".tool/settings")]),
         ):
             with self.subTest(root=root, dir=dir, slug=slug):
                 self.project("work", root, dir)
@@ -5574,7 +5751,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         (self.root / "forgemap.config.json").unlink()
         plain = self.home / "plain"
         plain.mkdir()
-        (plain / "comGithub").symlink_to(self.home / ".present", target_is_directory=True)
+        link_dir(plain / "comGithub", self.home / ".present")
         out = self.cli("clone", "team/api", cwd=plain, code=1)
         self.assertIn(f"the default config {self.HIDDEN}", out.stderr)
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
@@ -5619,23 +5796,23 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         """Give the home directory hidden links, and yield each with its target."""
         self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
         (self.home / "settings").mkdir()
-        (self.home / ".chain").symlink_to(".inside")
+        (self.home / ".chain").symlink_to(".inside", target_is_directory=True)
         for link, target in ((".inside", self.home / "dotfiles/a"), (".outside", self.root / "elsewhere"),
                              (".config", self.home / "dotfiles/b"), ("settings/tool", self.home / "dotfiles/c")):
             target.mkdir(parents=True)
-            (self.home / link).symlink_to(target, target_is_directory=True)
+            link_dir(self.home / link, target)
             yield link, target
         yield ".chain", self.home / "dotfiles/a"
         # The home directory itself can be a link.
         alias = self.root / "alias"
-        alias.symlink_to(self.home, target_is_directory=True)
+        link_dir(alias, self.home)
         self.env["HOME"] = str(alias)
         yield ".inside", self.home / "dotfiles/a"
 
     def test_hidden_links_in_the_home_directory_count_as_hidden_folders(self):
         self.fork_github()
         project = self.project("work")
-        (project / "step").symlink_to(self.home, target_is_directory=True)
+        link_dir(project / "step", self.home)
         file = self.backup_file(("github.com", "team", "api"))
         mine = self.repo("home/work/hub/team/mine", "git@github.com:team/mine.git")
         moved = self.repo("outside", "git@github.com:team/moved.git")
@@ -5657,7 +5834,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                     out = self.cli(*args, cwd=project)
                     self.assertIn(self.HIDDEN, out.stdout + out.stderr)
                 self.assertTrue((old / ".git").exists())
-                shutil.rmtree(target / "hub")
+                remove_tree(target / "hub")
         self.assertFalse((self.home / "fork.json").exists())
         self.assertTrue((moved / ".git").exists())
 
@@ -5668,7 +5845,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         for link, target in self.linked_homes():
             with self.subTest(link=link, home=self.env["HOME"]):
                 namespace = work / "hub/other"
-                namespace.symlink_to(self.home / link, target_is_directory=True)
+                link_dir(namespace, self.home / link)
                 out = self.cli(*args, str(work), code=1)
                 self.assertIn("import without --fix", out.stderr)
                 self.assertTrue((path / ".git").exists())
@@ -5681,15 +5858,15 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.repo(base / "hub/team/api", "git@github.com:other/tool.git")
                 self.cli(*args, str(self.home / link))
                 self.assertTrue((base / "hub/other/tool/.git").exists())
-                shutil.rmtree(base / "hub")
+                remove_tree(base / "hub")
 
     def test_links_to_projects_and_link_targets_stay_usable(self):
         self.clone_doubles()
         for name, place in (("inside", self.home / ".store/inside"), ("outside", self.root / "outside")):
             place.mkdir(parents=True)
             link = self.home / f".{name}"
-            link.symlink_to(place, target_is_directory=True)
-            (self.home / name).symlink_to(link, target_is_directory=True)
+            link_dir(link, place)
+            link_dir(self.home / name, link)
             for i, root in enumerate(("./repos", str(place), f"~/.{name}/more")):
                 with self.subTest(name=name, root=root):
                     self.project(place, root)
@@ -5698,9 +5875,9 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             self.assertTrue((place / "hub/team/api1/.git").exists())
             self.assertTrue((place / "more/hub/team/api2/.git").exists())
         (self.home / "dotfiles/vim").mkdir(parents=True)
-        (self.home / ".vim").symlink_to("dotfiles/vim")
+        (self.home / ".vim").symlink_to(Path("dotfiles/vim"), target_is_directory=True)
         alias = self.root / "alias"
-        alias.symlink_to(self.home, target_is_directory=True)
+        link_dir(alias, self.home)
         for i, home in enumerate((self.home, alias)):
             self.env["HOME"] = str(home)
             project = self.project("work", "~/dotfiles/vim")
@@ -5722,7 +5899,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         present.mkdir()
         path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
         link = self.home / "work/hub/other"
-        link.symlink_to(present, target_is_directory=True)
+        link_dir(link, present)
         args = ("import", "--fix", "--no-remote-check", "--no-write-config")
         self.hooks()
         out = self.cli(*args, str(self.home / "work"), code=1)
@@ -5825,6 +6002,7 @@ cp "$4/.gitconfig" "$4/git/config" """)
         self.cli("clone", "team/three", "team/four")
         self.assertEqual(self.noted(), [])
 
+    @unittest.skipIf(WINDOWS, "tests/windows.rs covers the lookup of .exe files")
     def test_validate_finds_programs_like_the_commands_that_start_them(self):
         self.backup_config()
         tools = self.root / "only"
@@ -5842,6 +6020,7 @@ cp "$4/.gitconfig" "$4/git/config" """)
         self.env["PATH"] = f"{self.tools}:{tools}"
         self.assertEqual(self.cli("validate", code=1).stdout.count("install from"), 1)
 
+    @unittest.skipIf(WINDOWS, "tests/windows.rs covers the lookup of .exe files")
     def test_programs_come_only_from_absolute_path_entries(self):
         self.backup_config()
         self.hooks({"host": "github.com", "run": ["note", "ran"]})
@@ -5867,6 +6046,7 @@ done""")
         self.cli("grep", "nothing", code=1)
         self.assertEqual(self.noted(), [])
 
+    @unittest.skipIf(WINDOWS, "Unix file modes; tests/windows.rs covers access lists")
     def test_unusable_user_level_hooks_are_skipped_with_a_message(self):
         self.backup_config()
         self.tool("gh", """[ "$2" = clone ] || exit 0
@@ -5878,7 +6058,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             for args in (["clone", "team/api"], ["create", "team/api"]):
                 self.assertIn(message, self.cli(*args).stderr)
                 self.assertEqual(self.noted(), [])
-                shutil.rmtree(self.root / "hub")
+                remove_tree(self.root / "hub")
 
         for path, mode in ((user, 0o620), (user, 0o602), (user.parent, 0o770), (user.parent, 0o707)):
             with self.subTest(path=path, mode=oct(mode)):
@@ -5891,7 +6071,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         skipped("must be a regular file, not a symbolic link")
         real.write_text("{}")
         self.assertNotIn("hooks", self.cli("clone", "team/api").stderr)
-        shutil.rmtree(self.root / "hub")
+        remove_tree(self.root / "hub")
         user.unlink()
 
         legacy = user.with_suffix(".ts")
@@ -5925,7 +6105,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertEqual(self.noted(), ["tool origin upstream"])
         self.cli("fork", "team/tool")
         self.assertEqual(self.noted(), [])
-        shutil.rmtree(target)
+        remove_tree(target)
         self.cli("fork", "team/tool", "--no-hooks")
         self.assertEqual(self.noted(), [])
 
@@ -5939,7 +6119,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         )
         self.cli("restore", str(file), "--yes")
         self.assertEqual(sorted(self.noted()), ["fourth origin", "third origin"])
-        shutil.rmtree(self.root / "comGithub")
+        remove_tree(self.root / "comGithub")
         self.cli("restore", str(file), "--yes", "--no-hooks")
         self.assertEqual(self.noted(), [])
 
@@ -6004,8 +6184,8 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                                             "--format", "json").stdout), [])
 
     def test_status_and_sync_use_the_selected_checkout_root(self):
-        (self.root / "forgemap.config.json").write_text(json.dumps({"root": "client:archive"}))
-        project = self.repo("client:archive/comGithub/team/project")
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": "client" if WINDOWS else "client:archive"}))
+        project = self.repo(("client" if WINDOWS else "client:archive") + "/comGithub/team/project")
         row, = json.loads(self.cli("status", "--strict", "--format", "json").stdout)
         self.assertFalse(row["status"]["dirty"])
         self.assertEqual(self.cli("sync", "--dry-run").stdout.strip(), "Would fetch team/project")
@@ -6109,9 +6289,28 @@ exec /usr/bin/git "$@"
                          "Would fetch team/shared\n")
 
     def disk_usage(self, path):
+        if WINDOWS:
+            # `du` of Git for Windows rounds each file up.
+            files = {}
+            for folder, folders, names in os.walk(path):
+                for name in [".", *folders, *names]:
+                    entry = os.path.join(folder, name)
+                    files[os.lstat(entry).st_ino] = allocated(entry)
+            return sum(files.values())
         return int(subprocess.check_output(["du", "-sk", path], text=True).split()[0]) * 1024
 
+    def allow(self, path):
+        if WINDOWS:
+            subprocess.check_output(["icacls", path, "/remove:d", "*S-1-1-0"])
+        else:
+            path.chmod(0o755)
+
     def deny(self, path, mode=0):
+        if WINDOWS:
+            # For the folder and everything in it: list, start, and read the attributes.
+            subprocess.check_output(["icacls", path, "/deny", "*S-1-1-0:(OI)(CI)(RD,X,RA,REA)"])
+            self.addCleanup(self.allow, path)
+            return
         original = path.stat().st_mode
         path.chmod(mode)
         self.addCleanup(path.chmod, original)
@@ -6262,13 +6461,13 @@ exec /usr/bin/git "$@"
         self.env["GIT_DIR"] = str(self.root / "elsewhere")
         out = self.cli("exec", "--filter", "team", "--", "show", "$HOME *", "--format", "json")
         self.assertEqual(out.stdout, (
-            f"==> github:team/a <==\n{a}|$HOME *|--format|json|\n"
-            f"==> github:team/b <==\n{b}|$HOME *|--format|json|\n"
+            f"==> github:team/a <==\n{a.as_posix()}|$HOME *|--format|json|\n"
+            f"==> github:team/b <==\n{b.as_posix()}|$HOME *|--format|json|\n"
         ))
         self.assertEqual(out.stderr, "github:team/a: note\ngithub:team/b: note\n")
         rows = json.loads(self.cli("exec", "--query", "team/b", "--format", "json", "--",
                                    "git", "rev-parse", "--show-toplevel").stdout)
-        self.assertEqual(rows, [{"slug": "github:team/b", "path": str(b), "stdout": f"{b}\n",
+        self.assertEqual(rows, [{"slug": "github:team/b", "path": str(b), "stdout": f"{b.as_posix()}\n",
                                  "stderr": "", "exitCode": 0, "error": None}])
         self.assertIn("exitCode: 0", self.cli("exec", "--format", "yaml", "--", "true").stdout)
 
@@ -6283,11 +6482,16 @@ esac
 printf done""")
         out = self.cli("exec", "--format", "json", "--", "change", code=1)
         rows = json.loads(out.stdout)
+        killed = rows[1]["exitCode"]
         self.assertEqual([(r["slug"][-1], r["exitCode"], r["stdout"], r["stderr"]) for r in rows], [
-            ("a", 3, "", "broken\n"), ("b", None, "", ""), ("c", None, "", ""), ("d", 0, "done", ""),
+            ("a", 3, "", "broken\n"), ("b", killed, "", ""), ("c", None, "", ""), ("d", 0, "done", ""),
         ])
         self.assertIsNone(rows[0]["error"])
-        self.assertIn("signal", rows[1]["error"])
+        if WINDOWS:
+            self.assertNotEqual(killed, 0)
+        else:
+            self.assertIsNone(killed)
+            self.assertIn("signal", rows[1]["error"])
         self.assertIn("Cannot resolve checkout", rows[2]["error"])
         self.assertIsNone(rows[3]["error"])
         self.assertIn("3 of 4", out.stderr)
@@ -6323,6 +6527,7 @@ basename "$PWD"
         out = self.cli("exec", "--format", "json", "--", "sh", "-c", script)
         return [(row["stdout"], row["stderr"]) for row in json.loads(out.stdout)]
 
+    @unittest.skipIf(WINDOWS, "the shell of Git for Windows cannot reopen the pipe of another program")
     def test_exec_keeps_output_when_the_program_reopens_its_streams(self):
         self.repo("comGithub/team/a")
         self.assertEqual(
@@ -6343,6 +6548,7 @@ basename "$PWD"
             self.assertTrue(stdout.startswith("first\n"), stdout[:40])
             self.assertIn("last\n", stdout)
 
+    @unittest.skipIf(WINDOWS, "uses a Unix process id; tests/windows.rs has its own")
     def test_exec_does_not_wait_for_a_background_process(self):
         self.repo("comGithub/team/a")
         (stdout, _), = self.exec_rows("sleep 25 & echo $!")
@@ -6429,7 +6635,7 @@ wait""")
         self.cli("grep", "text", "--config", "missing.yaml", code=2)
         self.assertIn("github:team/a: fatal:", self.cli("grep", "--regex", "(", code=2).stderr)
         # The cached selection still holds the checkout that was removed.
-        shutil.rmtree(gone)
+        remove_tree(gone)
         out = self.cli("grep", "text", code=2)
         self.assertEqual(out.stdout, "==> github:team/a <==\nf:1:text\n")
         self.assertIn("github:team/b: Cannot resolve checkout", out.stderr)
@@ -6448,11 +6654,12 @@ wait""")
 
     def test_grep_does_not_trust_the_repository(self):
         marker = self.root / "ran"
+        name = "f" if WINDOWS else "f\n\x1b[2J"
         self.tool("mark", f"echo x >> '{marker}'; cat \"$1\"")
         sub = self.tracked("served", {"inner": b"text\n"})
         self.git(sub, "commit", "-qm", "inner")
         a = self.tracked("comGithub/team/a", {
-            ".gitattributes": b"* diff=evil\n", "f\n\x1b[2J": b"\ttext \x1b]0;title\x07 \xc2\x9b \xff\n",
+            ".gitattributes": b"* diff=evil\n", name: b"\ttext \x1b]0;title\x07 \xc2\x9b \xff\n",
         })
         self.git(a, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", sub, "sub")
         for key, value in {
@@ -6465,10 +6672,10 @@ wait""")
         out = self.cli("grep", "text")
         self.assertEqual(out.stdout, (
             "==> github:team/a <==\n"
-            "f\\n\\u{1b}[2J:1:\ttext \\u{1b}]0;title\\u{7} \\u{9b} \ufffd\n"
+            + ("f" if WINDOWS else "f\\n\\u{1b}[2J") + ":1:\ttext \\u{1b}]0;title\\u{7} \\u{9b} \ufffd\n"
         ))
         rows = json.loads(self.cli("grep", "text", "--format=json").stdout)
-        self.assertEqual(rows[0]["matches"][0]["file"], "f\n\x1b[2J")
+        self.assertEqual(rows[0]["matches"][0]["file"], name)
         self.assertFalse(marker.exists())
 
     def test_grep_reports_a_partial_clone_instead_of_downloading(self):

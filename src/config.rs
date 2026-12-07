@@ -1,5 +1,8 @@
-use crate::color::{self, Mark};
-use crate::output::printable;
+use crate::{
+    color::{self, Mark},
+    output::printable,
+    platform,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use indexmap::{IndexMap, IndexSet};
@@ -165,15 +168,16 @@ impl Default for Config {
 }
 /// Resolve symbolic links in the part of a path that exists.
 pub fn physical(path: &Path) -> PathBuf {
+    let path = &platform::without_parents(path);
     for dir in path.ancestors() {
-        if let (Ok(mut real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
+        if let (Ok(mut real), Ok(rest)) = (platform::canonicalize(dir), path.strip_prefix(dir)) {
             for part in rest.components() {
                 if part == Component::ParentDir {
                     real.pop();
                 } else {
                     real.push(part);
                     // After `missing/..` the path can exist again and be a link.
-                    real = real.canonicalize().unwrap_or(real);
+                    real = platform::canonicalize(&real).unwrap_or(real);
                 }
             }
             return real;
@@ -198,7 +202,8 @@ impl std::fmt::Display for Overlap<'_> {
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let (a, b) = (platform::folded(a), platform::folded(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 impl Config {
@@ -307,12 +312,7 @@ pub struct Loaded {
 }
 /// The current directory must never stand in for the home directory.
 pub fn home() -> Result<PathBuf> {
-    let home = env::var_os("HOME");
-    #[cfg(windows)]
-    let home = home.or_else(|| env::var_os("USERPROFILE"));
-    home.map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("HOME is unset or not an absolute path")
+    platform::home().context(platform::NO_HOME)
 }
 /// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
 /// the global config, so it is ignored.
@@ -320,6 +320,7 @@ fn config_home() -> Result<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+        .map(platform::native)
         .map_or_else(|| Ok(home()?.join(".config")), Ok)
 }
 /// The user-level config directory. Fails without a home directory.
@@ -331,13 +332,13 @@ fn folded(path: &Path) -> PathBuf {
     PathBuf::from(physical(path).to_string_lossy().to_lowercase())
 }
 /// Every place that Git would pass on the way to `path`, including each symbolic link.
-/// The folder around each place has its real name.
-fn steps(path: &Path) -> Vec<PathBuf> {
+/// The folder around each place has its real name, and a folder in `known` that name.
+fn steps(path: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
     let parts = |path: &Path| {
         let parts = path.components().rev();
         parts.map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>()
     };
-    let mut pending = parts(path);
+    let mut pending = parts(&platform::without_parents(path));
     let mut real = PathBuf::new();
     let mut seen = Vec::new();
     let mut links = 0;
@@ -345,61 +346,88 @@ fn steps(path: &Path) -> Vec<PathBuf> {
         if part == ".." {
             real.pop();
         } else if part != "." {
-            real.push(part);
-            seen.push(real.clone());
+            real.push(&part);
+            // A drive without its root is the current directory on that drive.
+            if let Some(Component::Prefix(_)) = Path::new(&part).components().next() {
+                continue;
+            }
             match fs::read_link(&real) {
                 // Systems give up after at most 40 links.
                 Ok(target) if links < 40 => {
                     links += 1;
+                    seen.push(platform::folded(&real));
                     real.pop();
                     pending.extend(parts(&target));
                 }
-                _ => real = real.canonicalize().unwrap_or(real),
+                _ => {
+                    real = platform::canonicalize(&real).unwrap_or(real);
+                    real = platform::known_name(real, known);
+                    seen.push(platform::folded(&real));
+                }
             }
         }
     }
     seen
 }
-/// Whether the way to `path` enters a hidden folder of the home directory or the
-/// directory for user-level configs. Places below `from` and on the way to it are fine.
+/// Whether the way to `path` enters a hidden folder of the home directory or a directory
+/// for user-level settings. Places below `from` and on the way to it are fine.
 pub fn enters_settings(path: &Path, from: &Path) -> bool {
-    let home = home().ok().map(|home| folded(&home));
-    let configs = config_home()
-        .ok()
-        .map(|dir| folded(&dir))
-        // A home directory inside it holds more than settings.
-        .filter(|dir| home.as_ref().is_none_or(|home| !home.starts_with(dir)));
+    let homes: Vec<_> = platform::homes().iter().map(|dir| folded(dir)).collect();
+    // A home directory inside it holds more than settings.
+    let only_settings = |dir: &PathBuf| homes.first().is_none_or(|home| !home.starts_with(dir));
+    let system: Vec<_> = platform::settings_dirs()
+        .iter()
+        .map(|dir| folded(dir))
+        .filter(only_settings)
+        .collect();
+    let configs: Vec<_> = config_home()
+        .iter()
+        .map(|dir| folded(dir))
+        .filter(only_settings)
+        .chain(system.iter().cloned())
+        .collect();
     let settings = |place: &Path| {
         let place = PathBuf::from(place.to_string_lossy().to_lowercase());
-        let hidden = home
-            .as_ref()
-            .and_then(|home| place.strip_prefix(home).ok()?.components().next())
+        let hidden = homes
+            .iter()
+            .filter_map(|home| place.strip_prefix(home).ok())
+            .min_by_key(|rest| rest.components().count())
+            .and_then(|rest| rest.components().next())
             .is_some_and(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."));
-        hidden || configs.as_ref().is_some_and(|dir| place.starts_with(dir))
+        hidden || configs.iter().any(|dir| place.starts_with(dir))
     };
-    // A `from` above one of the two directories does not cover it. The home directory
+    // A `from` above one of these directories does not cover it. The home directory
     // and the folders in it cover what is below them.
     let source = folded(from);
-    let covers = [&home, &configs]
-        .into_iter()
-        .flatten()
-        .any(|dir| source.starts_with(dir))
-        || ![&home, &configs]
-            .into_iter()
-            .flatten()
-            .any(|dir| dir.starts_with(&source));
-    let base = physical(from);
-    if covers && physical(path).starts_with(&base) {
+    let mut known: Vec<_> = homes.iter().chain(&configs).cloned().collect();
+    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
+    let covers = system.iter().any(|dir| source.starts_with(dir))
+        || known.iter().any(|dir| source.starts_with(dir))
+            // A config in Documents does not cover the settings there.
+            && (homes.contains(&source) || !around(&source))
+        || !known.iter().any(|dir| dir.starts_with(&source));
+    let base = platform::folded(&physical(from));
+    if covers && platform::folded(&physical(path)).starts_with(&base) {
         return false;
     }
-    let way = steps(from);
-    steps(path).iter().any(|place| {
-        settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
-    })
+    // The folder for settings may not exist yet, but the one around it can be recognised.
+    known.extend(
+        system
+            .iter()
+            .filter_map(|dir| Some(dir.parent()?.to_owned())),
+    );
+    let way = steps(from, &known);
+    let places = steps(path, &known);
+    // A checkout in place of a missing Documents folder would supply the settings in it.
+    places.last().is_some_and(|place| around(&folded(place)))
+        || places.iter().any(|place| {
+            settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
+        })
 }
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
 pub fn check_placement(path: &Path) -> Result<()> {
+    platform::check_names(path)?;
     let Ok(base) = config_home() else {
         return Ok(());
     };
@@ -469,9 +497,9 @@ impl Loaded {
     fn find(explicit: Option<&Path>, start: &Path) -> Result<(Option<PathBuf>, &'static str)> {
         let cwd = env::current_dir()?;
         let (file, source) = if let Some(p) = explicit {
-            (Some(cwd.join(p)), "flag")
+            (Some(platform::native(cwd.join(p))), "flag")
         } else if let Some(p) = env::var_os("FORGEMAP_CONFIG") {
-            (Some(cwd.join(p)), "env")
+            (Some(platform::native(cwd.join(p))), "env")
         } else {
             let mut found = None;
             for d in start.ancestors() {
@@ -539,13 +567,14 @@ impl Loaded {
         ensure!(
             self.is_own() || !enters_settings(path, &self.dir),
             "Cannot put a checkout at {}: {} cannot use hidden folders of your home directory \
-             or your config directory. Use your user-level config, or name a config with \
+             or your config directory{}. Use your user-level config, or name a config with \
              --config or FORGEMAP_CONFIG",
             path.display(),
             self.file.as_ref().map_or_else(
                 || "the default config".into(),
                 |file| format!("the config {}", file.display())
-            )
+            ),
+            platform::MORE_SETTINGS
         );
         Ok(())
     }
@@ -558,7 +587,7 @@ impl Loaded {
     }
     /// The directory that holds the namespaces of a forge.
     pub fn forge_dir(&self, forge: &Forge) -> Result<PathBuf> {
-        Ok(self.forge_root(forge)?.join(&forge.dir))
+        Ok(platform::native(self.forge_root(forge)?.join(&forge.dir)))
     }
     pub fn overlaps(&self) -> Result<Vec<String>> {
         let found = self.cfg.overlaps(&self.dir)?;
@@ -579,7 +608,7 @@ fn expand(base: &Path, root: &Path) -> Result<PathBuf> {
     } else {
         base.join(root)
     };
-    Ok(std::path::absolute(path)?)
+    Ok(platform::native(std::path::absolute(path)?))
 }
 pub fn print_json(value: Value) -> Result<()> {
     let mut out = std::io::stdout().lock();

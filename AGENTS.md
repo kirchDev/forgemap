@@ -18,6 +18,11 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
   - `azure-devops` → plain `git clone`; its address rules live in `azure_parts` in `src/layout.rs`. No listing, no `create`.
   - `gitea` / `codeberg` are typed but unimplemented — the adapter returns an error and points at `type: 'git'`.
 
+## Platforms
+
+- **Platform differences live in `src/unix.rs` and `src/windows.rs`**, which offer the same functions as `platform`. Use `platform::canonicalize`, never the one of `std`, or `\\?\` paths reach Git and the output.
+- Where Unix checks owner and mode, Windows checks the access list. A check that cannot be made refuses.
+
 ## Config
 
 YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_CONFIG`, walk-up from cwd, then `$XDG_CONFIG_HOME/forgemap`. See `forgemap.schema.json`.
@@ -26,7 +31,7 @@ YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_
 
 ## Gate
 
-`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 88% Rust line coverage through `pnpm test:coverage`. `src/self_update_tests.rs` runs the updater from a temporary home against a loopback release server; its signing key and release version exist only under `cfg(test)`, never in a shipped build. Run the synthetic fixtures with disposable Git, shell and agent state.
+`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 88% Rust line coverage through `pnpm test:coverage`. `src/self_update_tests.rs` runs the updater from a temporary home against a loopback release server; its signing key and release version exist only under `cfg(test)`, never in a shipped build. The `Windows` CI job runs the same tests. `tests/shim` turns a fixture script into a program there. Run the synthetic fixtures with disposable Git, shell and agent state.
 
 ## House style
 

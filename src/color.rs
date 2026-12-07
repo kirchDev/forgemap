@@ -1,6 +1,9 @@
 //! Color for text that people read. Reports, paths, slugs and shell scripts never use it.
 //! The 16 standard colors follow the theme of the terminal.
-use crate::output::{printable, printable_lines, structured};
+use crate::{
+    output::{printable, printable_lines, structured},
+    platform,
+};
 use anstyle::{AnsiColor, Style};
 use clap::{ArgMatches, builder::Styles};
 use dialoguer::theme::{ColorfulTheme, SimpleTheme, Theme};
@@ -46,10 +49,9 @@ pub fn choose(value: Option<&str>) {
     });
 }
 
-fn enabled(stream: &impl IsTerminal) -> bool {
-    let terminal = stream.is_terminal();
-    // Only Windows has to turn escape codes on, and an old console cannot.
-    let capable = terminal && anstyle_query::windows::enable_ansi_colors().unwrap_or(true);
+/// `escapes` says whether the terminal understands escape codes.
+fn enabled(stream: &impl IsTerminal, escapes: bool) -> bool {
+    let capable = escapes && stream.is_terminal();
     if let Some(forced) = FORCED.get().copied().flatten() {
         return forced;
     }
@@ -62,11 +64,11 @@ fn enabled(stream: &impl IsTerminal) -> bool {
 }
 
 fn stdout() -> bool {
-    *STDOUT.get_or_init(|| enabled(&io::stdout()))
+    *STDOUT.get_or_init(|| enabled(&io::stdout(), platform::enable_escapes(&io::stdout())))
 }
 
 fn stderr() -> bool {
-    *STDERR.get_or_init(|| enabled(&io::stderr()))
+    *STDERR.get_or_init(|| enabled(&io::stderr(), platform::enable_escapes(&io::stderr())))
 }
 
 /// Escape the text first, so only the style itself can reach the terminal.

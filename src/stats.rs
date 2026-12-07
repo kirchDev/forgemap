@@ -4,22 +4,21 @@ use crate::{
     git,
     layout::{self, Repo},
     output::{self, printable},
-    tree,
+    platform, tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 /// The allocated space below a checkout. One unreadable entry makes the whole size unknown.
 fn disk_usage(root: &Path) -> Result<u64> {
     let unreadable = |path: &Path| format!("Cannot read {}", path.display());
-    // st_blocks counts 512-byte units whatever the block size of the filesystem.
-    let mut blocks = root
+    let (mut bytes, _) = root
         .symlink_metadata()
-        .with_context(|| unreadable(root))?
-        .blocks();
+        .and_then(|meta| platform::usage(root, &meta))
+        .with_context(|| unreadable(root))?;
     let mut links = HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -30,19 +29,23 @@ fn disk_usage(root: &Path) -> Result<u64> {
         };
         for entry in entries {
             let entry = entry.with_context(|| unreadable(&dir))?;
-            let meta = match entry.metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                meta => meta.with_context(|| unreadable(&entry.path()))?,
+            let usage = |meta: fs::Metadata| {
+                let (size, link) = platform::usage(&entry.path(), &meta)?;
+                Ok((meta.is_dir(), size, link))
             };
-            if meta.is_dir() {
+            let (is_dir, size, link) = match entry.metadata().and_then(usage) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                usage => usage.with_context(|| unreadable(&entry.path()))?,
+            };
+            if is_dir {
                 pending.push(entry.path());
-            } else if meta.nlink() > 1 && !links.insert((meta.dev(), meta.ino())) {
+            } else if link.is_some_and(|link| !links.insert(link)) {
                 continue;
             }
-            blocks += meta.blocks();
+            bytes += size;
         }
     }
-    Ok(blocks * 512)
+    Ok(bytes)
 }
 
 fn human(bytes: Option<u64>) -> String {
