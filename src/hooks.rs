@@ -1,5 +1,7 @@
 use crate::{
-    config::{self, AZURE_HOST, Config, Forge, Hook, Loaded, flag},
+    config::{
+        self, AZURE_HOST, BITBUCKET_SSH_HOST, Config, Forge, Hook, Loaded, bitbucket_host, flag,
+    },
     exec, git,
     layout::{self, Slug},
     profile,
@@ -57,9 +59,16 @@ impl Hooks {
             .iter()
             .filter(|hook| self.applies(hook, &origin, &address))
             .collect();
-        if let Some(alias) = &checkout.ssh_alias {
-            let host = &ctx.cfg.forges[&repo.forge].host;
-            let same_host = |other: &str| other.eq_ignore_ascii_case(host);
+        let forge = &ctx.cfg.forges[&repo.forge];
+        // The SSH host of Bitbucket Cloud is a real host, even if a config lists it as an alias.
+        let alias = checkout.ssh_alias.as_ref().filter(|alias| {
+            forge.ssh_host() != BITBUCKET_SSH_HOST
+                || !alias.eq_ignore_ascii_case(BITBUCKET_SSH_HOST)
+        });
+        if let Some(alias) = alias {
+            let host = &forge.host;
+            let same_host =
+                |other: &str| bitbucket_host(other).eq_ignore_ascii_case(bitbucket_host(host));
             let listed = self.0.forges.values().any(|forge| {
                 same_host(&forge.host)
                     && forge.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias))
@@ -102,15 +111,16 @@ impl Hooks {
     /// Only the user-level forges may say which host an SSH alias stands for.
     fn applies(&self, hook: &Hook, text: &str, origin: &Slug) -> bool {
         let azure = hook.host.eq_ignore_ascii_case(AZURE_HOST);
+        let host = bitbucket_host(&hook.host);
         let unlisted = Forge {
             kind: if azure { "azure-devops" } else { "git" }.into(),
-            host: hook.host.clone(),
+            host: host.into(),
             ..Forge::default()
         };
         self.0
             .forges
             .values()
-            .filter(|forge| forge.host.eq_ignore_ascii_case(&hook.host))
+            .filter(|forge| bitbucket_host(&forge.host).eq_ignore_ascii_case(host))
             .chain([&unlisted])
             .filter(|forge| origin.matches_host(forge))
             .filter_map(|forge| Some((forge, origin.address_for(forge).ok()?)))
