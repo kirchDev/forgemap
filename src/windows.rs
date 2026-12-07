@@ -838,6 +838,11 @@ pub fn ensure_unused(path: &Path) -> Result<()> {
     result
 }
 
+/// A path as a word of a command in cmd or PowerShell. A name cannot hold a double quote.
+pub fn quoted(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
 /// A private SSH program for parallel clones. Git for Windows needs none: the settings
 /// of `refuse_prompts` already make its ssh fail instead of asking.
 pub fn ssh_program(_command: &str) -> Option<(tempfile::TempDir, PathBuf)> {

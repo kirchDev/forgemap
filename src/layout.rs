@@ -195,7 +195,11 @@ pub fn check_root(ctx: &Loaded, key: &str) -> Result<()> {
     let dir = ctx.forge_dir(forge)?;
     let result = match fs::read_dir(&dir) {
         Err(e) if e.kind() == ErrorKind::NotFound && !dangling(&dir) => {
-            fs::metadata(&root).map(drop)
+            match fs::metadata(&root) {
+                // Windows reports a folder below a file as missing.
+                Ok(meta) if !meta.is_dir() => Err(ErrorKind::NotADirectory.into()),
+                other => other.map(drop),
+            }
         }
         other => other.map(drop),
     };

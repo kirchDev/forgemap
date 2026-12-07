@@ -367,6 +367,11 @@ pub fn ensure_unused(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A path as a word of a shell command.
+pub fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
 /// A private SSH program for parallel clones, or none if it cannot be used.
 pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
     // Created private: with a permissive umask, others could replace the program.

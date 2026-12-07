@@ -591,9 +591,9 @@ fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
     ensure!(
         fetched,
         "Cannot fetch the submodules of {label}. The checkout stays at {}. \
-         To retry, run: git -C '{}' {}",
+         To retry, run: git -C {} {}",
         repo.path.display(),
-        repo.path.display().to_string().replace('\'', r"'\''"),
+        platform::quoted(&repo.path),
         ARGS.join(" ")
     );
     Ok(())
