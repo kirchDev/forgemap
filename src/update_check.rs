@@ -5,6 +5,7 @@
 //! Adapted from kirchDev/gitignore-sync (MIT). The directory is trusted only when it is
 //! this user's alone ([`dir`]); a cache that is not is no cache.
 
+use crate::color;
 use crate::install::Install;
 use std::fs::File;
 use std::io::{IsTerminal, Write};
@@ -224,7 +225,8 @@ pub fn after_run() -> Option<()> {
         write(&dir, &c)?;
         let _ = writeln!(
             std::io::stderr(),
-            "ℹ forgemap {} is available (you have {}). Run {cmd}",
+            "{} forgemap {} is available (you have {}). Run {cmd}",
+            color::err(color::INFO, "ℹ"),
             c.latest,
             crate::VERSION
         );

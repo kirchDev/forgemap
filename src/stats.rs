@@ -1,5 +1,5 @@
 use crate::{
-    color::{self, out},
+    color::{self, Mark, out},
     config::{Loaded, strarg},
     git,
     layout::{self, Repo},
@@ -144,7 +144,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     for folder in &scan.unreadable {
         let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
-        eprintln!("{}", printable(&line));
+        Mark::Error.say(printable(&line));
         total.incomplete = true;
         let forge = forges.entry(folder.forge.clone()).or_default();
         forge.total.incomplete = true;
@@ -165,7 +165,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if output::structured(a) {
         output::report(a, report(&total, &forges, &scan.unreadable))?;
     } else if total.repositories == 0 && !total.incomplete {
-        eprintln!("No repos to report on.");
+        Mark::Info.say("No repos to report on.");
     } else {
         print(&total, &forges);
     }

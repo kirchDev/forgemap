@@ -1,10 +1,9 @@
 mod agents;
 mod backup;
 mod cli;
-mod color;
 mod completion;
 mod create;
-use forgemap::config;
+use forgemap::{color, config};
 mod delete;
 mod discovery;
 mod exec;
@@ -38,6 +37,7 @@ const VERSION: &str = env!("FORGEMAP_VERSION");
 #[cfg(test)]
 const VERSION: &str = "1.0.0";
 use anyhow::{Result, bail};
+use color::Mark;
 use config::{Loaded, flag, strarg};
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
@@ -125,8 +125,7 @@ fn main() {
     let result = run();
     update_check::after_run();
     if let Err(err) = result {
-        let message = output::printable_lines(&format!("{err:#}"));
-        eprintln!("{} {message}", color::err(color::BAD, "error:"));
+        Mark::Error.labelled("error:", format!("{err:#}"));
         std::process::exit(1)
     }
     if layout::incomplete() {

@@ -1,3 +1,4 @@
+use crate::color::{self, Mark};
 use crate::config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg};
 use crate::output::printable;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -163,7 +164,7 @@ impl Layout {
         let mut reported = REPORTED.lock().unwrap();
         for (forge, message) in &self.unavailable {
             if only.is_none_or(|key| key == forge) && reported.insert(message.clone()) {
-                eprintln!("{}", printable(message));
+                Mark::Error.say(printable(message));
             }
         }
     }
@@ -580,7 +581,7 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
         [one] => Ok(one.clone()),
         many if std::io::stderr().is_terminal() && std::io::stdin().is_terminal() => {
             let names: Vec<_> = many.iter().map(|r| printable(&r.qualified())).collect();
-            let i = dialoguer::Select::new()
+            let i = dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("Select a repository")
                 .items(&names)
                 .interact()?;

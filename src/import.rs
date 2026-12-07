@@ -1,5 +1,5 @@
 use crate::{
-    color::{self, out},
+    color::{self, Mark, out},
     config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, bitbucket_host, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
@@ -354,7 +354,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
     } else {
         println!("Scanned {} (forgemap)\n", root.display());
         if pretty.is_empty() {
-            eprintln!("No repos found.");
+            Mark::Info.say("No repos found.");
         } else {
             tree::print(&pretty);
             println!();

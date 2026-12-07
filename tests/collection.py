@@ -804,12 +804,125 @@ fi""")
                 painted = self.cli("--color", "always", *args, code=code)
                 for before, after in ((plain.stdout, painted.stdout), (plain.stderr, painted.stderr)):
                     self.assertNotIn("\x1b", before)
-                    # Nothing but styles differs, so the text and its alignment are complete.
+                    # Nothing but styles and the symbols of messages differs.
+                    after = re.sub(r"(?m)^\x1b\S*[✔ℹ⚠✖](?:\x1b\[0m)? ", "", after)
                     self.assertEqual(codes.sub("", after), before)
                     self.assertNotIn("\x1b[2J", after)
                 self.assertRegex(painted.stdout + painted.stderr, codes)
         found = self.cli("grep", "needle", "--ignore-case", "--color=always").stdout
         self.assertIn("\\u{1b}[2J \x1b[1m\x1b[31mNeedle\x1b[0m and \x1b[1m\x1b[31mneedle\x1b[0m\n", found)
+
+    def test_messages_have_a_symbol_only_with_color(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        new = self.root / "comGithub/team/new"
+        self.tool("gh", """
+case "$1 $2 $3" in
+    "repo clone team/new") git init -qb main "$4" && git -C "$4" commit -qm seed --allow-empty &&
+        git -C "$4" remote add origin https://github.com/team/new.git;;
+    *) exit 1;;
+esac""")
+        green, cyan, yellow, red = ("\x1b[32m✔\x1b[0m ", "\x1b[36mℹ\x1b[0m ", "\x1b[33m⚠\x1b[0m ",
+                                    "\x1b[1m\x1b[31m✖\x1b[0m ")
+        failed = "\x1b[1m\x1b[31m✖ error:\x1b[0m "
+
+        def dirty():
+            (new / "change").write_text("dirty")
+
+        def stale():
+            config.write_text(json.dumps({**json.loads(config.read_text()), "profiles": {"me": {"user.name": "Me"}}}))
+
+        for prepare, args, code, symbol, text in [
+            (lambda: shutil.rmtree(new, ignore_errors=True), ["clone", "team/new"], 0, green, "Cloned github:team/new"),
+            (None, ["clone", "team/new"], 0, cyan, f"Already cloned at {new}"),
+            (None, ["clone", "team/absent"], 1, red, "Clone failed"),
+            (None, ["move", "--all", "--no-remote-check"], 0, cyan, "Nothing to move."),
+            (None, ["cleanup", "--dry-run"], 0, cyan, "Nothing to delete."),
+            (None, ["status", "--query=absent"], 0, cyan, "No repos to report on."),
+            (None, ["backup", "backup.json"], 0, green, None),
+            (dirty, ["sync", "--pull"], 0, yellow, "team/new — skipped (dirty)"),
+            (None, ["exec", "--", "false"], 1, red, "github:team/new: Exited with code 1"),
+            (None, ["path", "--cloned", "absent"], 1, failed, None),
+            (None, ["absent"], 2, red, None),
+            (stale, ["list"], 0, yellow, "Git profile files are stale; run forgemap profile apply"),
+        ]:
+            with self.subTest(args=args):
+                outputs = {}
+                for color in ("never", "always"):
+                    if prepare:
+                        prepare()
+                    outputs[color] = subprocess.run(
+                        [os.environ["FORGEMAP_FIXTURE_BINARY"], *args[:1], "--color", color, *args[1:]], env=self.env,
+                        cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    self.assertEqual(outputs[color].returncode, code, outputs[color].stderr)
+                plain, painted = outputs["never"].stderr, outputs["always"].stderr
+                self.assertNotRegex(plain, "[\x1b✔ℹ⚠✖]")
+                self.assertIn(symbol, painted)
+                if text:
+                    self.assertIn(text + "\n", plain)
+                    self.assertIn(symbol + text + "\n", painted)
+                if args[0] in ("clone", "list", "path"):
+                    self.assertEqual(outputs["never"].stdout, outputs["always"].stdout)
+
+    def test_prompts_follow_the_color_choice(self):
+        try:
+            import pty
+            import select
+        except ImportError:
+            self.skipTest("needs a pseudo terminal")
+        config = self.root / "forgemap.config.json"
+        config.write_text("{}")
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        first = self.repo("comGithub/team/first")
+        self.repo("comGithub/team/second", "https://github.com/team/renamed")
+
+        def prompt(args, keys, color=(), **env):
+            master, slave = pty.openpty()
+            run = subprocess.Popen([os.environ["FORGEMAP_FIXTURE_BINARY"], *args, *color], cwd=self.root,
+                                   env={"TERM": "xterm", **self.env, **env}, stdin=slave, stderr=slave,
+                                   stdout=subprocess.PIPE)
+            text = b""
+
+            def read(timeout):
+                """Whether the terminal had more to read."""
+                nonlocal text
+                ready = select.select([master], [], [], timeout)[0]
+                if ready:
+                    text += os.read(master, 65536)
+                return bool(ready)
+
+            try:
+                while b"Select" not in text and b"Move these" not in text:
+                    self.assertTrue(read(20), text)
+                os.write(master, keys)
+                out = run.communicate(timeout=20)[0]
+                while read(0):
+                    pass
+            finally:
+                run.kill()
+                os.close(slave)
+                os.close(master)
+            return out.decode(), text.decode()
+
+        styles = r"\x1b\[[0-9;]*m"
+        for args, keys, expected in [
+            (["pick"], b"j\r", f"{first}\n"),
+            (["pick", "--worktrees"], b"j\r", f"{first}\n"),
+            (["move", "--all", "--no-remote-check"], b"n", None),
+        ]:
+            for color, env, painted in [
+                ((), {}, True), (("--color=never",), {}, False), (("--color=always",), {}, True),
+                ((), {"NO_COLOR": "1"}, False), (("--color=always",), {"NO_COLOR": "1"}, True),
+                (("--color=always",), {"TERM": "dumb"}, True), ((), {"TERM": "dumb"}, False),
+                ((), {"TERM": "dumb", "CLICOLOR_FORCE": "1"}, False),
+            ]:
+                with self.subTest(args=args, color=color, env=env):
+                    out, text = prompt(args, keys, color, **env)
+                    (self.assertRegex if painted else self.assertNotRegex)(text, styles)
+                    self.assertEqual("›" in text or "❯" in text, painted)
+                    if expected:
+                        self.assertEqual(out, expected)
 
     def test_output_for_programs_is_never_colored(self):
         main, *_ = self.worktree_layout()

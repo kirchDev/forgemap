@@ -1,5 +1,5 @@
 use crate::{
-    color::{self, out},
+    color::{self, Mark, out},
     config::{Forge, Loaded, flag, strarg},
     hooks::Hooks,
     layout::{self, Repo},
@@ -520,7 +520,7 @@ fn needed_prompt(output: &str) -> bool {
 }
 
 fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
-    eprintln!("Cloning {label}");
+    Mark::Info.say(format!("Cloning {}", printable(label)));
     let (success, output) = captured(cmd, label, ssh)?;
     ensure!(
         success || !needed_prompt(&output),
@@ -665,15 +665,19 @@ pub fn clone_one(
         if verify_path {
             verify_clone_path(ctx, &r)?;
         }
-        eprintln!("Already cloned at {}", r.path.display());
+        let path = printable(&r.path.to_string_lossy());
+        Mark::Info.say(format!("Already cloned at {path}"));
         if let Some(branch) = branch {
-            eprintln!("The branch was not switched to {branch}");
+            Mark::Info.say(format!(
+                "The branch was not switched to {}",
+                printable(branch)
+            ));
         }
         if submodules {
-            eprintln!("The submodules were not fetched");
+            Mark::Info.say("The submodules were not fetched");
         }
         if let Some((name, _)) = size {
-            eprintln!("The existing clone was not made {name}");
+            Mark::Info.say(format!("The existing clone was not made {name}"));
         }
         return Ok(Checkout {
             repo: r,
@@ -737,7 +741,7 @@ pub fn clone_one(
         verify_alias_clone(ctx, &r, &sources)?;
         checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
     }
-    eprintln!("Cloned {}", r.qualified());
+    Mark::Success.say(format!("Cloned {}", printable(&r.qualified())));
     if verify_path || submodules {
         verify_clone_path(ctx, &r)?;
     }
@@ -857,9 +861,12 @@ pub fn clone_batch(
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
                     match &targets[i] {
-                        _ if mode == CloneMode::Single => eprintln!("{e}"),
-                        Some(repo) => eprintln!("{}: {e}", repo.qualified()),
-                        None => eprintln!("Repository argument {}: {e}", i + 1),
+                        _ if mode == CloneMode::Single => Mark::Error.say(e),
+                        Some(repo) => {
+                            let name = printable(&repo.qualified());
+                            Mark::Error.say(format!("{name}: {e}"));
+                        }
+                        None => Mark::Error.say(format!("Repository argument {}: {e}", i + 1)),
                     }
                 }
                 (i, result)
@@ -1023,7 +1030,7 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         let rows: Vec<_> = repos.iter().zip(states).map(row).collect();
         crate::output::report(a, json!(rows))?;
     } else if repos.is_empty() {
-        eprintln!("No repos to report on.");
+        Mark::Info.say("No repos to report on.");
     } else {
         let row = |(r, s): (&Repo, &Result<Value>)| {
             let origin = projects.origin(r);
@@ -1120,7 +1127,8 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 } else if dry_run {
                     println!("Would skip {} ({reason})", printable(&slug));
                 } else {
-                    eprintln!("{} — skipped ({reason})", printable(&slug));
+                    let name = printable(&slug);
+                    Mark::Warning.say(format!("{name} — skipped ({reason})"));
                 }
             }
             Ok(Synced::Ran(action)) => {
@@ -1132,7 +1140,7 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             Err(error) => {
                 failed = true;
-                eprintln!("{}", printable(&error.to_string()));
+                Mark::Error.say(printable(&error.to_string()));
                 report.push(json!({"slug":slug,"error":error.to_string()}));
             }
         }

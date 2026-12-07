@@ -1,5 +1,5 @@
 use crate::{
-    color::{self, out},
+    color::{self, Mark, out},
     config::{Loaded, flag},
     git, layout, moves,
     output::printable,
@@ -46,7 +46,7 @@ pub fn info(a: &ArgMatches) -> Result<()> {
             }
         }
         if let Some(e) = config["error"].as_str() {
-            eprintln!("{e}");
+            Mark::Error.say(e);
         }
         Ok(())
     }

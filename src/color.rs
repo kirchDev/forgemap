@@ -1,8 +1,9 @@
 //! Color for text that people read. Reports, paths, slugs and shell scripts never use it.
 //! The 16 standard colors follow the theme of the terminal.
-use crate::output::{printable, structured};
+use crate::output::{printable, printable_lines, structured};
 use anstyle::{AnsiColor, Style};
 use clap::{ArgMatches, builder::Styles};
+use dialoguer::theme::{ColorfulTheme, SimpleTheme, Theme};
 use std::{
     ffi::OsString,
     fmt::Display,
@@ -16,6 +17,7 @@ pub const NAMESPACE: Style = AnsiColor::Cyan.on_default();
 pub const NAME: Style = Style::new().bold();
 pub const WORKTREE: Style = AnsiColor::Magenta.on_default();
 pub const DIM: Style = Style::new().dimmed();
+pub const INFO: Style = AnsiColor::Cyan.on_default();
 pub const GOOD: Style = AnsiColor::Green.on_default();
 pub const WARN: Style = AnsiColor::Yellow.on_default();
 pub const BAD: Style = AnsiColor::Red.on_default().bold();
@@ -102,6 +104,70 @@ pub fn heading(slug: &str) -> String {
     )
 }
 
+/// The symbol in front of a message for people. Without color there is none, so logs and
+/// scripts see only the text.
+#[derive(Clone, Copy)]
+pub enum Mark {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+impl Mark {
+    fn line(self, on: bool, label: &str, text: impl Display) -> String {
+        // A message can have line breaks of its own. Escape those in a name before.
+        let text = printable_lines(&text.to_string());
+        let gap = if label.is_empty() { "" } else { " " };
+        if !on {
+            return format!("{label}{gap}{text}");
+        }
+        let (style, symbol) = match self {
+            Self::Success => (GOOD, "✔"),
+            Self::Info => (INFO, "ℹ"),
+            Self::Warning => (WARN, "⚠"),
+            Self::Error => (BAD, "✖"),
+        };
+        format!("{style}{symbol}{gap}{label}{style:#} {text}")
+    }
+
+    /// Print a message to stderr.
+    pub fn say(self, text: impl Display) {
+        self.labelled("", text);
+    }
+
+    /// Print a message to stderr that starts with a fixed word.
+    pub fn labelled(self, label: &str, text: impl Display) {
+        eprintln!("{}", self.line(stderr(), label, text));
+    }
+
+    /// A message for stderr.
+    pub fn err(self, text: impl Display) -> String {
+        self.line(stderr(), "", text)
+    }
+
+    /// A message for stdout.
+    pub fn out(self, text: impl Display) -> String {
+        self.line(stdout(), "", text)
+    }
+
+    /// A message for the writer of `output::progress`.
+    pub fn progress(self, a: &ArgMatches, text: impl Display) -> String {
+        let on = if structured(a) { stderr() } else { stdout() };
+        self.line(on, "", text)
+    }
+}
+
+/// The look of every prompt. They all write to stderr.
+pub fn theme() -> Box<dyn Theme> {
+    if !stderr() {
+        return Box::new(SimpleTheme);
+    }
+    // The library would look at the environment again.
+    dialoguer::console::set_colors_enabled_stderr(true);
+    Box::new(ColorfulTheme::default())
+}
+
 /// Print the help or a usage error like clap does, but with the same choice of color as
 /// everywhere else. The arguments could not be parsed, so look for `--color` in them.
 pub fn exit(error: &clap::Error, args: &[OsString]) -> ! {
@@ -127,7 +193,11 @@ pub fn exit(error: &clap::Error, args: &[OsString]) -> ! {
         }
     };
     let _ = if error.use_stderr() {
-        io::stderr().write_all(text(stderr()).as_bytes())
+        let mut text = text(stderr());
+        if stderr() && error.render().to_string().starts_with("error:") {
+            text.insert_str(0, &Mark::Error.err(""));
+        }
+        io::stderr().write_all(text.as_bytes())
     } else {
         io::stdout().write_all(text(stdout()).as_bytes())
     };

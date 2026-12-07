@@ -1,9 +1,9 @@
 use crate::{
-    color::{self, err, out},
+    color::{self, Mark, out},
     config::flag,
     exec::{self, Run},
     git, layout,
-    output::{printable, printable_lines, report, structured},
+    output::{printable, report, structured},
     profile,
 };
 use anyhow::{Context, Result, ensure};
@@ -104,7 +104,7 @@ fn report_errors(run: &Run) -> bool {
         }
     }
     if let Some(error) = run.error() {
-        eprintln!("{slug}: {}", printable(&error));
+        Mark::Error.say(format!("{slug}: {error}"));
     }
     failed
 }
@@ -163,7 +163,7 @@ fn search(a: &ArgMatches) -> Result<bool> {
         let slug = run.repo.qualified();
         let stdout = run.outcome.as_ref().map_or(&[][..], |out| &out.stdout);
         let matches = parse(stdout).unwrap_or_else(|e| {
-            eprintln!("{}: {e:#}", printable(&slug));
+            Mark::Error.say(format!("{}: {e:#}", printable(&slug)));
             broken = true;
             Vec::new()
         });
@@ -186,7 +186,7 @@ fn search(a: &ArgMatches) -> Result<bool> {
     if structured(a) {
         report(a, json!(rows))?;
     } else if runs.is_empty() {
-        eprintln!("No repos selected.");
+        Mark::Info.say("No repos selected.");
     }
     ensure!(
         failed == 0,
@@ -203,8 +203,7 @@ pub fn run(a: &ArgMatches) -> i32 {
         Ok(_) if layout::incomplete() => 2,
         Ok(found) => i32::from(!found),
         Err(e) => {
-            let message = printable_lines(&format!("{e:#}"));
-            eprintln!("{} {message}", err(color::BAD, "error:"));
+            Mark::Error.labelled("error:", format!("{e:#}"));
             2
         }
     }

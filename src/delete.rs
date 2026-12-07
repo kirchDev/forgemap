@@ -1,5 +1,5 @@
 use crate::{
-    color,
+    color::{self, Mark},
     config::{Loaded, flag, strarg},
     git::{checkout_path, git, remote},
     layout::{self, Repo},
@@ -396,7 +396,7 @@ pub fn remove_checkout(
     let mut removed = false;
     if flag(a, "dry-run") {
         let path = printable(&selected.path.to_string_lossy());
-        eprintln!("Would remove worktree {path}");
+        Mark::Info.say(format!("Would remove worktree {path}"));
     } else if confirm(
         a,
         &format!("Type \"yes\" to remove {}", selected.path.display()),
@@ -454,10 +454,10 @@ fn confirm(a: &ArgMatches, prompt: &str) -> Result<bool> {
         return Ok(true);
     }
     if !std::io::stdin().is_terminal() {
-        eprintln!("Aborted — nothing deleted.");
+        Mark::Info.say("Aborted — nothing deleted.");
         return Ok(false);
     }
-    let answer: String = dialoguer::Input::new()
+    let answer: String = dialoguer::Input::with_theme(&*color::theme())
         .with_prompt(printable(prompt))
         .interact_text()?;
     Ok(answer.trim() == "yes")
@@ -526,7 +526,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let mut deleted = false;
     if flag(a, "dry-run") {
-        eprintln!("Dry run — nothing deleted.");
+        Mark::Info.say("Dry run — nothing deleted.");
     } else if confirm(
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
@@ -656,14 +656,11 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             writeln!(out)?;
         }
-        eprintln!(
-            "{}",
-            if candidates.is_empty() {
-                "Nothing to delete."
-            } else {
-                "Dry run — nothing deleted."
-            }
-        );
+        Mark::Info.say(if candidates.is_empty() {
+            "Nothing to delete."
+        } else {
+            "Dry run — nothing deleted."
+        });
         return crate::output::result(a, report);
     }
     if !candidates.is_empty() && !confirm(a, "Type \"yes\" to delete these repositories locally")? {
@@ -676,7 +673,8 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             deleted.push(json!(path));
         } else {
             let shown = printable(&e.repo.path.to_string_lossy());
-            writeln!(out, "Kept {shown}: frozen")?;
+            let line = format!("Kept {shown}: frozen");
+            writeln!(out, "{}", Mark::Info.progress(a, line))?;
             let kept = report["kept"].as_array_mut().unwrap();
             kept.push(json!({"path":path,"reason":"frozen"}));
         }

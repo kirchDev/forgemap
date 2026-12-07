@@ -1,5 +1,5 @@
 use crate::{
-    color,
+    color::{self, Mark},
     config::Loaded,
     git,
     layout::Repo,
@@ -194,9 +194,11 @@ fn print_stderr(run: &Run) -> io::Result<()> {
     };
     let label = printable(&slug);
     if let Some(error) = run.error() {
-        writeln!(lines, "{label}: {}", printable(&error))?;
+        let line = format!("{label}: {}", printable(&error));
+        writeln!(lines, "{}", Mark::Error.err(line))?;
     } else if let Some(code) = run.exit_code().filter(|code| *code != 0) {
-        writeln!(lines, "{label}: Exited with code {code}")?;
+        let line = format!("{label}: Exited with code {code}");
+        writeln!(lines, "{}", Mark::Error.err(line))?;
     }
     io::stderr().write_all(&lines)
 }
@@ -242,7 +244,7 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             .collect();
         printed = report(a, json!(rows));
     } else if runs.is_empty() {
-        eprintln!("No repos selected.");
+        Mark::Info.say("No repos selected.");
     }
     let failed = runs.iter().filter(|run| run.exit_code() != Some(0)).count();
     ensure!(

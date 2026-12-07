@@ -1,5 +1,5 @@
 use crate::{
-    color::{self, out},
+    color::{self, Mark, out},
     config::{Loaded, strarg},
     git::{checkout_bytes, checkout_git, checkout_path, git, pool},
     layout::{self, Repo},
@@ -278,7 +278,7 @@ fn select<'a>(
         [one] => Ok(one),
         _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
             let names: Vec<_> = matched.iter().map(|t| t.description(repo)).collect();
-            let index = dialoguer::Select::new()
+            let index = dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("Select a worktree")
                 .items(&names)
                 .interact()?;
@@ -521,7 +521,8 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         .map_or(branch, String::as_str);
     args.extend([OsStr::new("--"), dest.as_os_str(), OsStr::new(reference)]);
     checkout_git(&repo.path, &args)?;
-    eprintln!("Created worktree at {}", dest.display());
+    let path = printable(&dest.to_string_lossy());
+    Mark::Success.say(format!("Created worktree at {path}"));
     Ok(dest)
 }
 
@@ -725,7 +726,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
             1 => 0,
             _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
                 let names: Vec<_> = rows.iter().map(|(r, (t, _))| t.description(r)).collect();
-                dialoguer::Select::new()
+                dialoguer::Select::with_theme(&*color::theme())
                     .with_prompt("Select a checkout")
                     .items(&names)
                     .interact()?
@@ -738,7 +739,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         let mut failed = false;
         entries.retain(|entry| {
             if let Err(error) = &entry.tree {
-                eprintln!("{}", printable(&error.to_string()));
+                Mark::Error.say(printable(&error.to_string()));
                 failed = true;
             }
             entry.tree.is_ok()
@@ -813,7 +814,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         let rows: Vec<_> = entries.iter().zip(states).map(report).collect();
         crate::output::report(a, json!(rows))?;
     } else if entries.is_empty() {
-        eprintln!("No repos to report on.");
+        Mark::Info.say("No repos to report on.");
     } else {
         let mut lines = vec![];
         for (entry, state) in entries.iter().zip(&states) {

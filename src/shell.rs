@@ -1,4 +1,6 @@
+use crate::color::Mark;
 use crate::config::{flag, home, strarg};
+use crate::output::printable;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use std::{env, fs, io::Write, path::Path};
@@ -125,7 +127,8 @@ pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
         fs::create_dir_all(file.parent().unwrap())?;
         fs::write(&file, encode_profile(&next, bom))?;
     }
-    eprintln!("Shell integration in {}", file.display());
+    let path = printable(&file.to_string_lossy());
+    Mark::Success.say(format!("Shell integration in {path}"));
     crate::output::result(a, serde_json::json!({"shell":shell,"path":file.to_str()}))
 }
 

@@ -1,9 +1,11 @@
 use crate::{
+    color::Mark,
     config::{Forge, Loaded, strarg},
     create::{api, body, decode, encoded, response},
     git,
     hooks::Hooks,
     layout::{self, Repo},
+    output::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -293,7 +295,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     };
     let slug = remote_slug(&fork)?;
     let fork = resolve(ctx, alias, slug)?;
-    eprintln!("Fork of {}: {}", original.qualified(), fork.qualified());
+    let line = format!("Fork of {}: {}", original.qualified(), fork.qualified());
+    Mark::Success.say(printable(&line));
 
     let retry = || {
         format!(

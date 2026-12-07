@@ -1,5 +1,6 @@
 use crate::{
-    agents, color,
+    agents,
+    color::{self, Mark},
     config::{Loaded, check_placement, flag, strarg},
     git::{checkout_command, checkout_git, create_parents, remote},
     layout::{self, Repo},
@@ -217,7 +218,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         )
     };
     if plans.is_empty() {
-        eprintln!("Nothing to move.");
+        Mark::Info.say("Nothing to move.");
         return report(false, &moves, &skipped);
     }
     if all && !dry && !confirm(a)? {
@@ -253,7 +254,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
     }
     if dry {
-        eprintln!("Dry run — nothing moved.");
+        Mark::Info.say("Dry run — nothing moved.");
     }
     report(!dry && !done.is_empty(), &done, &skipped)
 }
@@ -266,7 +267,7 @@ pub fn confirm(a: &ArgMatches) -> Result<bool> {
         io::stdin().is_terminal(),
         "Refusing to move without --yes: nobody to confirm."
     );
-    Ok(dialoguer::Confirm::new()
+    Ok(dialoguer::Confirm::with_theme(&*color::theme())
         .with_prompt("Move these repos?")
         .default(false)
         .interact()?)
