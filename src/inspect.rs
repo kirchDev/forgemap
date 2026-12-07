@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Result, bail};
 use clap::ArgMatches;
 use serde_json::{Value, json};
-use std::{env, path::Path, process::Command};
+use std::{env, path::Path};
 
 pub fn info(a: &ArgMatches) -> Result<()> {
     let config = match Loaded::load(a) {
@@ -128,7 +128,7 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             continue;
         }
         if cmd == "gh" {
-            if git::success(Command::new("gh").args(["auth", "status"]).output()) {
+            if git::success(git::tool("gh").args(["auth", "status"]).output()) {
                 push("gh auth", "ok", "authenticated".into())
             } else {
                 push(

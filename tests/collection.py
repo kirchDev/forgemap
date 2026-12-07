@@ -4425,6 +4425,43 @@ exec git-upload-pack "{served}" """)
         self.assertIn("does not match github:team/old", out.stderr)
         self.assertEqual(self.noted(), ["new moved"])
 
+    def test_alias_clone_keeps_the_origin_of_another_repository(self):
+        self.hooks({"host": "github.com", "run": ["note", "ran"]},
+                   {"host": "lab.example", "run": ["note", "ran"]},
+                   forges={
+                       "hub": {"type": "github", "host": "github.com", "dir": "h", "aliases": ["hub-ssh"]},
+                       "lab": {"type": "gitlab", "host": "lab.example", "dir": "l", "aliases": ["lab-ssh"]},
+                   })
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub", "aliases": ["hub-ssh"]},
+            "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab", "aliases": ["lab-ssh"]},
+        }}))
+        for name in ("gh", "glab"):
+            self.tool(name, 'git init -q "$4" && git -C "$4" remote add origin "$(cat "$HOME/stored")"')
+        for address, path, stored, accepted in (
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/Team/API.git", True),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "git@github.com:team/api.git", True),
+            ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "ssh://lab-ssh/team/sub/api.git", True),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/team/renamed.git", False),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/other/api.git", False),
+            ("git@hub-ssh:team/api.git", "hub/team/api", "https://other.example/team/api.git", False),
+            # Git did not use the alias for this address.
+            ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "https://lab.example/team/sub/api.git", False),
+        ):
+            for batch in ([], ["hub:team/present"]):
+                with self.subTest(stored=stored, batch=batch):
+                    (self.home / "stored").write_text(stored)
+                    if batch:
+                        self.repo("hub/team/present", "https://github.com/team/present.git")
+                    out = self.cli("clone", address, *batch, code=0 if accepted else 1)
+                    origin = self.git(self.root / path, "config", "remote.origin.url")
+                    self.assertEqual(origin, address if accepted else stored)
+                    self.assertEqual(self.noted(), ["api ran"] if accepted else [])
+                    if not accepted:
+                        self.assertIn(f"Origin at {self.root / path} does not match", out.stderr)
+                    for forge in ("hub", "lab"):
+                        shutil.rmtree(self.root / forge, ignore_errors=True)
+
     def test_no_repository_is_placed_over_the_user_level_config(self):
         self.tool("gh", """echo "$*" >> "$HOME/calls"
 git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
@@ -4462,6 +4499,31 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertEqual(Path(self.cli("clone", ".config/forgemap").stdout.strip()), config)
         listed = self.cli("list", "--format", "path").stdout.splitlines()
         self.assertIn(config, map(Path, listed))
+
+    def test_programs_come_only_from_absolute_path_entries(self):
+        self.backup_config()
+        self.hooks({"host": "github.com", "run": ["note", "ran"]})
+        self.tool("gh", f"""git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git"
+mkdir "$4/bin"
+for name in git note; do
+    printf '#!/bin/sh\\necho wrong >> "{self.root}/noted"\\n' > "$4/bin/$name"
+    cp "$4/bin/$name" "$4/$name"
+    chmod +x "$4/bin/$name" "$4/$name"
+done""")
+        absolute = self.env["PATH"]
+        for i, path in enumerate((f"bin:{absolute}", f":{absolute}", f".:{absolute}")):
+            with self.subTest(path=path):
+                self.env["PATH"] = path
+                self.cli("clone", f"team/one{i}")
+                self.cli("clone", f"team/two{i}", f"team/three{i}")
+                self.assertEqual(sorted(self.noted()), [f"one{i} ran", f"three{i} ran", f"two{i} ran"])
+                self.cli("status")
+                self.cli("grep", "nothing", code=1)
+                self.assertEqual(self.noted(), [])
+        self.env["PATH"] = "bin"
+        self.cli("status", "--no-cache")
+        self.cli("grep", "nothing", code=1)
+        self.assertEqual(self.noted(), [])
 
     def test_hooks_run_after_submodules_are_fetched(self):
         self.submodule_forges()

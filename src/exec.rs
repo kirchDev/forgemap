@@ -47,7 +47,7 @@ pub fn run(
     repos: &[Repo],
     workers: usize,
     command: &[OsString],
-    env: &[(&str, &str)],
+    env: &[(&str, OsString)],
     done: impl FnMut(&Run) + Send,
 ) -> Vec<Run> {
     let indexes: Vec<_> = (0..repos.len()).collect();
@@ -86,11 +86,11 @@ pub fn program(checkout: &Path, command: &[impl AsRef<OsStr>]) -> Command {
     program
 }
 
-fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, &str)]) -> Result<Option<Output>> {
+fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, OsString)]) -> Result<Option<Output>> {
     if git::is_linked(&repo.path)? {
         return Ok(None);
     }
-    collect(program(&repo.path, command).envs(env.iter().copied()))
+    collect(program(&repo.path, command).envs(env.iter().map(|(key, value)| (key, value))))
         .with_context(|| format!("Cannot run {}", command[0].display()))
         .map(Some)
 }

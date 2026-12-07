@@ -126,7 +126,9 @@ fn search(a: &ArgMatches) -> Result<bool> {
     let mut found = false;
     let mut failed = 0;
     let mut printed = Ok(());
-    let runs = exec::run(&repos, workers, &command, &ENV, |run| {
+    let mut env = ENV.map(|(key, value)| (key, value.into())).to_vec();
+    env.push(("PATH", git::search_path()));
+    let runs = exec::run(&repos, workers, &command, &env, |run| {
         let mut broken = report_errors(run);
         let slug = run.repo.qualified();
         let stdout = run.outcome.as_ref().map_or(&[][..], |out| &out.stdout);

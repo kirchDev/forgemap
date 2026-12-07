@@ -8,7 +8,7 @@ use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -83,13 +83,31 @@ pub fn current_checkout() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The absolute entries of PATH. A relative or empty entry would find programs in
+/// the checkout they run in.
+pub fn search_path() -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let entries = std::env::split_paths(&path).filter(|entry| entry.is_absolute());
+    std::env::join_paths(entries)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "/usr/bin:/bin".into())
+}
+
+/// Git or a forge client. All of them start here.
+pub fn tool(name: &str) -> Command {
+    let mut command = Command::new(name);
+    command.env("PATH", search_path());
+    command
+}
+
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
 pub fn checkout_command(path: &Path) -> Result<Command> {
     let root = path
         .canonicalize()
         .with_context(|| format!("Cannot resolve checkout {}", path.display()))?;
     let command = || {
-        let mut git = Command::new("git");
+        let mut git = tool("git");
         git.current_dir(&root)
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
@@ -144,7 +162,7 @@ fn path_line(bytes: &[u8]) -> &Path {
 }
 
 pub fn git(p: &Path, args: &[&str]) -> Result<String> {
-    git_output(Command::new("git").current_dir(p), p, args)
+    git_output(tool("git").current_dir(p), p, args)
 }
 
 fn git_output(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Result<String> {
@@ -179,16 +197,16 @@ const BATCH_SSH: &str = "ssh -oBatchMode=yes -oConnectTimeout=5";
 fn forge_command(f: &Forge) -> Result<Command> {
     Ok(match f.kind.as_str() {
         "github" => {
-            let mut cmd = Command::new("gh");
+            let mut cmd = tool("gh");
             cmd.env("GH_HOST", &f.host);
             cmd
         }
         "gitlab" => {
-            let mut cmd = Command::new("glab");
+            let mut cmd = tool("glab");
             cmd.env("GITLAB_HOST", &f.host);
             cmd
         }
-        "git" | "azure-devops" => Command::new("git"),
+        "git" | "azure-devops" => tool("git"),
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
     })
 }
@@ -305,7 +323,7 @@ fn alias_clone_target(
     forge: &Forge,
     prefix: &str,
     repo: &Repo,
-) -> Result<String> {
+) -> Result<(String, Vec<String>)> {
     let path = repo.remote_path(forge, true);
     let (endpoint, sources) = match forge.kind.as_str() {
         "github" => {
@@ -324,7 +342,7 @@ fn alias_clone_target(
             let endpoint = format!("ssh://{host}/");
             (endpoint.clone(), vec![endpoint])
         }
-        _ => return Ok(format!("{prefix}{path}")),
+        _ => return Ok((format!("{prefix}{path}"), Vec::new())),
     };
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
@@ -340,7 +358,35 @@ fn alias_clone_target(
         )
         .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
     }
-    Ok(format!("{endpoint}{path}"))
+    Ok((format!("{endpoint}{path}"), sources))
+}
+
+/// Before origin gets the SSH alias: the client must have cloned the requested
+/// repository, from an address that Git replaced with the alias.
+fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<()> {
+    // The stored value, since get-url expands insteadOf rules.
+    let origin = checkout_git(&repo.path, &["config", "--get", "remote.origin.url"])?;
+    let requested = sources.iter().any(|source| origin.starts_with(source))
+        && layout::parse_remote(&origin).is_ok_and(|remote| {
+            remote
+                .address_for(&ctx.cfg.forges[&repo.forge])
+                .is_ok_and(|(owner, name)| {
+                    let cloned = Repo {
+                        owner: owner.into(),
+                        name: name.into(),
+                        ..repo.clone()
+                    };
+                    cloned.identity(ctx) == repo.identity(ctx)
+                })
+        });
+    ensure!(
+        requested,
+        "Origin at {} does not match {}. The forge may have renamed the repository. \
+         The checkout stays there with the origin it was cloned from",
+        repo.path.display(),
+        repo.qualified()
+    );
+    Ok(())
 }
 
 pub fn alias_prefix(input: &str) -> Result<String> {
@@ -606,8 +652,11 @@ pub fn clone_one(
         .as_ref()
         .map(|p| format!("{p}{}", r.remote_path(f, true)));
     let mut c = forge_command(f)?;
+    let mut sources = Vec::new();
     let target = if let Some(prefix) = &prefix {
-        alias_clone_target(&mut c, f, prefix, &r)?
+        let target;
+        (target, sources) = alias_clone_target(&mut c, f, prefix, &r)?;
+        target
     } else {
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
@@ -644,12 +693,13 @@ pub fn clone_one(
         }
     }
     cloned?;
+    layout::invalidate()?;
     if let Some(url) = alias_url
         && url != target
     {
+        verify_alias_clone(ctx, &r, &sources)?;
         checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
     }
-    layout::invalidate()?;
     eprintln!("Cloned {}", r.qualified());
     if verify_path || submodules {
         verify_clone_path(ctx, &r)?;

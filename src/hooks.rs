@@ -57,6 +57,7 @@ impl Hooks {
         for hook in hooks {
             eprintln!("{label}: Running {}", hook.run.join(" "));
             let mut program = exec::program(&repo.path, &hook.run);
+            program.env("PATH", git::search_path());
             let problem = match exec::collect(&mut program) {
                 Ok(out) => {
                     let mut lines = exec::labelled(&label, &out.stdout);

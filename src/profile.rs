@@ -10,7 +10,6 @@ use std::{
     io::{IsTerminal, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub fn user_dir() -> Result<PathBuf> {
@@ -43,7 +42,7 @@ fn quote(s: &str) -> Result<String> {
 }
 
 /// The config only the user controls, whichever config is active.
-pub fn user_config() -> Result<Option<serde_json::Value>> {
+fn user_config() -> Result<Option<serde_json::Value>> {
     let Some(path) = config::discover(&user_dir()?)? else {
         return Ok(None);
     };
@@ -268,7 +267,7 @@ fn supported_git() -> Result<()> {
 fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> {
     for (key, value) in values {
         let git_accepts = |kind: &str| {
-            Command::new("git")
+            git::tool("git")
                 .args(["config", "--file"])
                 .arg(staged)
                 .args(["--no-includes", "--type", kind, "--get-all", key])
@@ -290,6 +289,10 @@ fn validate_settings(name: &str, values: &Profile, staged: &Path) -> Result<()> 
     Ok(())
 }
 
+pub fn others_can_write(file: &fs::Metadata) -> bool {
+    file.permissions().mode() & 0o022 != 0
+}
+
 fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     // Git runs commands named in these files, so no other user may change them.
     let base = user_dir()?;
@@ -299,7 +302,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             .recursive(true)
             .mode(0o700)
             .create(path)?;
-        Ok(path.metadata()?.permissions().mode() & 0o022 == 0)
+        Ok(!others_can_write(&path.metadata()?))
     };
     ensure!(
         private(&base)?,
@@ -346,7 +349,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let include = current.join("rules.inc");
     let value = include.to_str().context("Profile path is not UTF-8")?;
-    let list = Command::new("git")
+    let list = git::tool("git")
         .args([
             "config",
             "--global",
