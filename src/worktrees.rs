@@ -49,25 +49,113 @@ pub fn git_common(path: &Path) -> Result<PathBuf> {
 /// Check the directories an operation would move or remove, including ignored ones.
 /// A nested Git marker may belong to a repository outside the configured layout.
 pub fn ensure_no_nested_checkouts(root: &Path, allowed: &[PathBuf]) -> Result<()> {
+    walk_nested(root, allowed, false)
+}
+
+/// The same check before a removal. It also finds repositories without a Git marker,
+/// and those inside the `.git` directory.
+pub fn ensure_removable(root: &Path, allowed: &[PathBuf]) -> Result<()> {
+    walk_nested(root, allowed, true)
+}
+
+/// Git's own data in `.git`. A branch name can make any folder in `refs` and `logs`,
+/// and submodule data has its own check.
+const GIT_DATA: [&str; 5] = ["logs", "modules", "objects", "refs", "worktrees"];
+
+fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
+    let nested = |dir: &Path| {
+        format!(
+            "{} contains another repository or checkout at {}. Move or delete it first",
+            root.display(),
+            dir.display()
+        )
+    };
+    let known = |dir: &Path| dir == root || allowed.iter().any(|path| path == dir);
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
+        // Only the .git directory of a known checkout gets here.
+        let metadata = dir.file_name().is_some_and(|name| name == ".git");
+        let mut bare_parts = 0;
         let entries = fs::read_dir(&dir)
             .with_context(|| format!("Cannot inspect {} for nested checkouts", dir.display()))?;
         for entry in entries {
             let entry = entry?;
-            if entry.file_name() == ".git" {
-                ensure!(
-                    dir == root || allowed.contains(&dir),
-                    "{} contains nested checkout {}",
-                    root.display(),
-                    dir.display()
-                );
-            } else if entry.file_type()?.is_dir() {
+            let name = entry.file_name();
+            if name == ".git" {
+                ensure!(known(&dir), nested(&dir));
+                if !removal {
+                    continue;
+                }
+            }
+            if ["HEAD", "objects", "refs"].iter().any(|part| name == *part) {
+                bare_parts += 1;
+            }
+            if entry.file_type()?.is_dir()
+                && !(metadata && GIT_DATA.iter().any(|data| name == *data))
+            {
                 pending.push(entry.path());
             }
         }
+        if removal && bare_parts == 3 && !metadata && is_bare(&dir) {
+            let owner = allowed
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([root])
+                .filter(|tree| dir.starts_with(tree))
+                .max_by_key(|tree| tree.components().count())
+                .unwrap_or(root);
+            ensure!(
+                is_committed(owner, &dir)?,
+                if known(&dir) {
+                    format!(
+                        "{} also contains the files of a bare repository (HEAD, objects, refs and others). Move them out first",
+                        dir.display()
+                    )
+                } else {
+                    nested(&dir)
+                }
+            );
+        }
     }
     Ok(())
+}
+
+/// Git may reach these folders through symbolic links.
+fn is_bare(dir: &Path) -> bool {
+    !dir.join("HEAD").is_dir() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Whether a bare repository consists only of unchanged files of the current commit,
+/// like the test data of a Git tool. The checkout around it then covers its content.
+fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
+    // In the root of a checkout, the other files belong to the checkout.
+    let parts: &[&str] = if dir == checkout {
+        &["HEAD", "objects", "packed-refs", "refs", "reftable"]
+    } else {
+        &[""]
+    };
+    let mut specs = vec![std::ffi::OsString::from("--")];
+    for part in parts {
+        let mut spec = std::ffi::OsString::from(":(literal)");
+        spec.push(dir.strip_prefix(checkout)?.join(part));
+        specs.push(spec);
+    }
+    let run = |args: &[&str]| {
+        let args = args.iter().map(OsStr::new);
+        let args: Vec<_> = args.chain(specs.iter().map(|s| s.as_os_str())).collect();
+        checkout_git(checkout, &args)
+    };
+    let files = run(&["ls-files", "--stage"])?;
+    // A symbolic link can lead to data that is not committed.
+    let complete = !files.is_empty() && !files.lines().any(|file| file.starts_with("120000 "));
+    Ok(complete
+        && run(&[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+        ])?
+        .is_empty())
 }
 
 /// Return the relative paths of this repository's nested worktrees that can move with it.
@@ -388,7 +476,7 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         None
     };
     let directory = worktree_dir(ctx, repo)?;
-    crate::config::check_placement(&directory.join(branch))?;
+    ctx.check_placement(&directory.join(branch))?;
     let metadata = git_common(&repo.path)?;
     let ancestor = directory
         .ancestors()

@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, flag, strarg},
+    config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, bitbucket_host, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
 };
@@ -118,13 +118,21 @@ impl Fix<'_> {
         }
     }
 
-    fn apply(&self) -> Result<bool> {
+    fn apply(&self, root: &Path) -> Result<bool> {
         match self {
             Self::Move(from, to) => {
                 if to.exists() {
                     return Ok(false);
                 }
                 config::check_placement(to)?;
+                // The imported directory decides the place, not a config.
+                ensure!(
+                    !config::enters_settings(to, root),
+                    "Cannot put a checkout at {}: the path leaves {} for a hidden folder of your home directory \
+                     or your config directory. Move the repository yourself, or import without --fix",
+                    to.display(),
+                    root.display()
+                );
                 fs::create_dir_all(to.parent().context("missing parent")?)?;
                 fs::rename(from, to)?;
             }
@@ -166,7 +174,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
             let h = if h.eq_ignore_ascii_case(AZURE_SSH_HOST) {
                 AZURE_HOST
             } else {
-                h
+                bitbucket_host(h)
             };
             *hosts.entry(h.to_owned()).or_default() += 1;
         }
@@ -330,7 +338,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         // Update origins at their current location before moving any folders.
         fixes.sort_by_key(|fix| matches!(fix, Fix::Move(..)));
         for fix in &fixes {
-            if fix.apply()? {
+            if fix.apply(&root)? {
                 applied.push(fix.report());
             }
         }

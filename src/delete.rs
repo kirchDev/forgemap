@@ -241,7 +241,7 @@ impl Evaluation {
             let root = self.repo.path.canonicalize()?;
             let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
             for dir in std::iter::once(&root).chain(external) {
-                crate::worktrees::ensure_no_nested_checkouts(dir, &inspected)?;
+                crate::worktrees::ensure_removable(dir, &inspected)?;
             }
             Ok(())
         };
@@ -259,6 +259,7 @@ impl Evaluation {
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
             && !(f.is_azure() && slug.matches_host(f))
+            && !slug.on_bitbucket_ssh(f)
         {
             return Some("remote unreachable".into());
         }
@@ -356,7 +357,7 @@ pub fn remove_checkout(
                 nested.path.display()
             );
         }
-        crate::worktrees::ensure_no_nested_checkouts(&record.path, &[])?;
+        crate::worktrees::ensure_removable(&record.path, &[])?;
         let common = crate::worktrees::git_common(&repo.path)?;
         let tree = inspect_one(record, false, Some(&common));
         ensure!(

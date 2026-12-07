@@ -211,8 +211,9 @@ fn files(ctx: &Loaded, generation: &Path) -> Result<BTreeMap<String, String>> {
                 }
                 pattern
             });
+            let implied = ctx.cfg.implied_ssh_host(forge).map(str::to_owned);
             let scp_scope = if prefix.is_empty() { "*/**" } else { &scope };
-            for ssh in std::iter::once(ssh).chain(alias_patterns) {
+            for ssh in std::iter::once(ssh).chain(implied).chain(alias_patterns) {
                 for url in [
                     format!("ssh://{ssh}/{scope}"),
                     format!("ssh://*@{ssh}/{scope}"),
@@ -614,6 +615,7 @@ fn describe(ctx: &Loaded, repo: &Path) -> Result<Description> {
                     let configured = url::Url::parse(&format!("https://{}", f.host));
                     matches!((actual,configured),(Ok(a),Ok(b)) if a.host_str().is_some_and(|h|
                         b.host_str().is_some_and(|other| other.eq_ignore_ascii_case(h)) ||
+                        ctx.cfg.implied_ssh_host(f).is_some_and(|other| other.eq_ignore_ascii_case(h)) ||
                         f.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(h))))
                 } else {
                     f.host == host
