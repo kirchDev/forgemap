@@ -2,6 +2,7 @@ use crate::{
     config::{Loaded, strarg},
     git::{checkout_bytes, checkout_git, checkout_path, git},
     layout::{self, Repo},
+    platform,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -10,7 +11,6 @@ use std::{
     ffi::OsStr,
     fs,
     io::IsTerminal,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -74,25 +74,27 @@ fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         // Only the .git directory of a known checkout gets here.
-        let metadata = dir.file_name().is_some_and(|name| name == ".git");
+        let metadata = dir.file_name().is_some_and(platform::is_git_marker);
         let mut bare_parts = 0;
         let entries = fs::read_dir(&dir)
             .with_context(|| format!("Cannot inspect {} for nested checkouts", dir.display()))?;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            if name == ".git" {
+            let is = |other: &&str| {
+                name.to_str()
+                    .is_some_and(|name| platform::same_name(name, other))
+            };
+            if platform::is_git_marker(&name) {
                 ensure!(known(&dir), nested(&dir));
                 if !removal {
                     continue;
                 }
             }
-            if ["HEAD", "objects", "refs"].iter().any(|part| name == *part) {
+            if ["HEAD", "objects", "refs"].iter().any(is) {
                 bare_parts += 1;
             }
-            if entry.file_type()?.is_dir()
-                && !(metadata && GIT_DATA.iter().any(|data| name == *data))
-            {
+            if entry.file_type()?.is_dir() && !(metadata && GIT_DATA.iter().any(is)) {
                 pending.push(entry.path());
             }
         }
@@ -125,6 +127,26 @@ fn is_bare(dir: &Path) -> bool {
     !dir.join("HEAD").is_dir() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
+/// Whether there is a link at `path` or below it. Git records a junction as a folder.
+fn has_links(path: &Path) -> Result<bool> {
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            meta => meta?,
+        };
+        if meta.is_symlink() {
+            return Ok(true);
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a bare repository consists only of unchanged files of the current commit,
 /// like the test data of a Git tool. The checkout around it then covers its content.
 fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
@@ -136,8 +158,16 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
     };
     let mut specs = vec![std::ffi::OsString::from("--")];
     for part in parts {
+        // A link can lead to data that is not committed.
+        if has_links(&dir.join(part))? {
+            return Ok(false);
+        }
         let mut spec = std::ffi::OsString::from(":(literal)");
-        spec.push(dir.strip_prefix(checkout)?.join(part));
+        let path = dir.strip_prefix(checkout)?.join(part);
+        match path.to_str() {
+            Some(text) => spec.push(platform::git_text(text)),
+            None => spec.push(path),
+        }
         specs.push(spec);
     }
     let run = |args: &[&str]| {
@@ -146,7 +176,7 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
         checkout_git(checkout, &args)
     };
     let files = run(&["ls-files", "--stage"])?;
-    // A symbolic link can lead to data that is not committed.
+    // Where links are not enabled, Git writes a committed one as a file.
     let complete = !files.is_empty() && !files.lines().any(|file| file.starts_with("120000 "));
     Ok(complete
         && run(&[
@@ -160,7 +190,7 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
 
 /// Return the relative paths of this repository's nested worktrees that can move with it.
 pub fn nested_to_repair(root: &Path) -> Result<Vec<PathBuf>> {
-    let root = root.canonicalize()?;
+    let root = platform::canonicalize(root)?;
     let common = git_common(&root)?;
     let allowed = records(&root)?
         .into_iter()
@@ -187,7 +217,7 @@ pub fn records(repo: &Path) -> Result<Vec<Checkout>> {
             let path = record[0]
                 .strip_prefix(b"worktree ")
                 .context("Invalid worktree list")?;
-            let path = PathBuf::from(OsStr::from_bytes(path));
+            let path = platform::git_path(path);
             let mut tree = Checkout {
                 path,
                 branch: None,
@@ -234,7 +264,7 @@ pub fn layout_parent(ctx: &Loaded, trees: &[Checkout]) -> Result<Option<Repo>> {
     Ok(trees.iter().find_map(|tree| {
         repos
             .iter()
-            .find(|r| r.path.canonicalize().is_ok_and(|p| p == tree.path))
+            .find(|r| platform::canonicalize(&r.path).is_ok_and(|p| p == tree.path))
             .cloned()
     }))
 }
@@ -252,7 +282,7 @@ fn select<'a>(
         .collect();
     let mut matched = choices;
     if let Some(q) = filter.filter(|q| !q.is_empty()) {
-        let path = Path::new(q).canonicalize().ok();
+        let path = platform::canonicalize(Path::new(q)).ok();
         if let Some(t) = matched.iter().find(|t| {
             t.branch.as_deref() == Some(q)
                 || t.path == Path::new(q)
@@ -284,7 +314,7 @@ fn select<'a>(
 
 pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
     if Path::new(query).is_absolute() {
-        let path = Path::new(query).canonicalize()?;
+        let path = platform::canonicalize(Path::new(query))?;
         let layout = layout::scan_quietly(ctx)?;
         for repo in &layout.repos {
             if let Ok(trees) = records(&repo.path)
@@ -395,9 +425,11 @@ fn exclude_dir(repo: &Path, directory: &Path) -> Result<()> {
         !relative.as_os_str().is_empty(),
         "Worktree directory must differ from the main checkout"
     );
-    let name = relative
-        .to_str()
-        .context("Unsupported worktree directory")?;
+    let name = platform::git_text(
+        relative
+            .to_str()
+            .context("Unsupported worktree directory")?,
+    );
     ensure!(!name.contains(['\n', '\r']), "Invalid worktree directory");
     let mut pattern = String::from("/");
     for c in name.chars() {
@@ -483,25 +515,25 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         .find(|p| p.exists())
         .context("Worktree directory has no existing parent")?;
     ensure!(
-        !ancestor.canonicalize()?.starts_with(&metadata),
+        !platform::canonicalize(ancestor)?.starts_with(&metadata),
         "Cannot create a worktree inside Git metadata"
     );
     std::fs::create_dir_all(&directory)?;
-    let directory = directory.canonicalize()?;
+    let directory = platform::canonicalize(&directory)?;
     ensure!(
         !directory.starts_with(&metadata),
         "Cannot create a worktree inside Git metadata"
     );
-    let dest = directory.join(branch);
+    let dest = platform::native(directory.join(branch));
     let parent = dest
         .ancestors()
         .find(|p| p.exists())
         .context("Missing checkout parent")?;
     ensure!(
-        parent.canonicalize()?.starts_with(&directory),
+        platform::canonicalize(parent)?.starts_with(&directory),
         "Branch path leaves the configured worktree directory"
     );
-    exclude_dir(&repo.path.canonicalize()?, &directory)?;
+    exclude_dir(&platform::canonicalize(&repo.path)?, &directory)?;
     let mut args = vec![OsStr::new("worktree"), OsStr::new("add")];
     if !existing {
         if !remote_refs.is_empty() {
@@ -564,7 +596,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     };
     let paths: HashMap<_, _> = repos
         .iter()
-        .filter_map(|r| r.path.canonicalize().ok().map(|p| (p, r)))
+        .filter_map(|r| platform::canonicalize(&r.path).ok().map(|p| (p, r)))
         .collect();
     let mut seen = HashSet::new();
     let mut rows = vec![];

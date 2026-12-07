@@ -245,12 +245,15 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .resolve(ctx)?
         .with_local_spelling(ctx)?;
     let forge = &ctx.cfg.forges[&repo.forge];
+    let clone = !flag(a, "no-clone");
+    if clone {
+        crate::platform::check_names(&repo.path)?;
+    }
     match fs::symlink_metadata(&repo.path) {
         Ok(_) => bail!("Local target already exists: {}", repo.path.display()),
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e).context("Cannot check local clone target"),
     }
-    let clone = !flag(a, "no-clone");
     if clone {
         layout::check_clone_destination(ctx, &repo)?;
     }

@@ -1,8 +1,11 @@
 use std::{fs, process::Command};
+
+use forgemap::platform::native;
+
 #[test]
 fn nested_gitlab_web_url_and_first_git_marker() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("lab/group/sub/tool");
+    let repo = native(dir.path().join("lab/group/sub/tool"));
     fs::create_dir_all(repo.join("nested/.git")).unwrap();
     fs::write(repo.join(".git"), "gitdir: fixture").unwrap();
     let cfg = dir.path().join("forgemap.config.json");
@@ -56,7 +59,9 @@ fn discovery_interleaves_wide_owners_and_visits_nested_branches() {
     for i in 0..31 {
         add("one", format!("First/sibling-{i:02}"));
     }
+    // Windows keeps only one of two names that differ in case.
     for name in [
+        #[cfg(unix)]
         "Case",
         "a-b",
         "a.b",
@@ -87,6 +92,8 @@ fn discovery_interleaves_wide_owners_and_visits_nested_branches() {
     );
 }
 
+// Windows keeps only one of two names that differ in case.
+#[cfg(unix)]
 #[test]
 fn exact_and_qualified_slugs_win_over_case_insensitive_matches() {
     let dir = tempfile::tempdir().unwrap();

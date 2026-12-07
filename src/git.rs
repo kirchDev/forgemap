@@ -2,6 +2,7 @@ use crate::{
     config::{Forge, Loaded, flag, strarg},
     hooks::Hooks,
     layout::{self, Repo},
+    platform,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -67,7 +68,7 @@ pub fn worker_limit(a: &ArgMatches) -> Result<usize> {
 }
 
 pub fn current_checkout() -> Result<PathBuf> {
-    let mut path = std::env::current_dir()?;
+    let mut path = platform::current_dir()?;
     let ascent = git(&path, &["rev-parse", "--show-cdup"])?;
     // Git may step over a broken .git directory on its way to a valid parent.
     // Bind to the first marker within its discovery range, including gitfiles.
@@ -91,13 +92,14 @@ pub fn search_path() -> OsString {
     std::env::join_paths(entries)
         .ok()
         .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| "/usr/bin:/bin".into())
+        .unwrap_or_else(platform::fallback_path)
 }
 
 /// Keep a program that runs in a checkout from finding programs or the user's
 /// settings in there.
 pub fn own_environment(command: &mut Command) {
     command.env("PATH", search_path());
+    platform::protect_lookup(command);
     for name in ["HOME", "XDG_CONFIG_HOME"] {
         if std::env::var_os(name).is_some_and(|dir| !Path::new(&dir).is_absolute()) {
             command.env_remove(name);
@@ -107,25 +109,20 @@ pub fn own_environment(command: &mut Command) {
 
 /// Git or a forge client. All of them start here.
 pub fn tool(name: &str) -> Command {
-    let mut command = Command::new(name);
+    let mut command = Command::new(platform::tool(name, &search_path()));
     own_environment(&mut command);
     command
 }
 
 /// Whether `tool` finds the program.
 pub fn installed(name: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(&search_path()).any(|dir| {
-        dir.join(name)
-            .metadata()
-            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-    })
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&search_path()).any(|dir| platform::is_executable(&dir.join(&name)))
 }
 
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
 pub fn checkout_command(path: &Path) -> Result<Command> {
-    let root = path
-        .canonicalize()
+    let root = platform::canonicalize(path)
         .with_context(|| format!("Cannot resolve checkout {}", path.display()))?;
     let command = || {
         let mut git = tool("git");
@@ -139,7 +136,7 @@ pub fn checkout_command(path: &Path) -> Result<Command> {
     let top = git_stdout(&mut command(), path, &["rev-parse", "--show-toplevel"])?;
     let top = path_line(&top);
     ensure!(
-        top.is_absolute() && top.canonicalize()? == root,
+        top.is_absolute() && platform::canonicalize(&top)? == root,
         "Expected the root of a checkout: {}",
         path.display()
     );
@@ -171,15 +168,12 @@ pub fn checkout_bytes(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 pub fn checkout_path(path: &Path, args: &[&str]) -> Result<PathBuf> {
-    Ok(path_line(&checkout_bytes(path, args)?).to_owned())
+    Ok(path_line(&checkout_bytes(path, args)?))
 }
 
-fn path_line(bytes: &[u8]) -> &Path {
-    use std::os::unix::ffi::OsStrExt;
+fn path_line(bytes: &[u8]) -> PathBuf {
     // Remove only Git's terminating LF. A Unix path can contain arbitrary other bytes.
-    Path::new(OsStr::from_bytes(
-        bytes.strip_suffix(b"\n").unwrap_or(bytes),
-    ))
+    platform::git_path(bytes.strip_suffix(b"\n").unwrap_or(bytes))
 }
 
 pub fn git(p: &Path, args: &[&str]) -> Result<String> {
@@ -238,33 +232,32 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
-/// Network commands must finish even when an SSH helper is hung. Temporary
-/// output files also avoid a full pipe blocking the child before it exits.
+/// Network commands must finish even when an SSH helper is hung.
 pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
+    output_within(command, std::time::Duration::from_secs(30))
+}
+
+/// Temporary output files avoid a full pipe blocking the child before it exits.
+fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::Result<Output> {
     use std::{
         io::{Read, Seek},
-        os::unix::process::CommandExt,
         time::{Duration, Instant},
     };
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
-    let mut child = command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut group = platform::Group::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?),
+    )?;
+    let deadline = Instant::now() + limit;
     let status = loop {
-        if let Some(s) = child.try_wait()? {
+        if let Some(s) = group.0.try_wait()? {
             break s;
         }
         if Instant::now() >= deadline {
-            // The unreaped child owns this group, including any ssh/credential helper.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            child.wait()?;
+            group.kill()?;
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -464,21 +457,10 @@ pub enum CloneIo<'a> {
 /// So the non-interactive default takes the last place, which holds a program
 /// without options. The name tells Git that it accepts OpenSSH options.
 fn batch_ssh() -> Option<(tempfile::TempDir, PathBuf)> {
-    use std::os::unix::fs::PermissionsExt;
     if std::env::var_os("GIT_SSH").is_some() {
         return None;
     }
-    // Created private: with a permissive umask, others could replace the program.
-    let dir = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .ok()?;
-    let program = dir.path().join("ssh");
-    let script = format!("#!/bin/sh\n[ $# -gt 0 ] || exit 0\nexec {BATCH_SSH} \"$@\"\n");
-    fs::write(&program, script).ok()?;
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).ok()?;
-    // Temporary directories may forbid execution. Plain ssh still works then.
-    success(Command::new(&program).output()).then_some((dir, program))
+    platform::ssh_program(BATCH_SSH)
 }
 
 /// Make every question fail. Parallel clones cannot share one terminal.
@@ -584,7 +566,7 @@ fn terminal_clone(cmd: &mut Command, repo: &Repo, branch: Option<&str>) -> Resul
 /// `git clone --branch` also accepts a tag and detaches HEAD. Remove that fresh clone.
 fn require_branch(repo: &Repo, branch: &str) -> Result<()> {
     if checkout_git(&repo.path, &["rev-parse", "--symbolic-full-name", "HEAD"])? == "HEAD" {
-        fs::remove_dir_all(&repo.path)
+        platform::remove_tree(&repo.path)
             .with_context(|| format!("Cannot remove {}", repo.path.display()))?;
         bail!("{branch} is not a branch of {}", repo.qualified());
     }
@@ -609,9 +591,9 @@ fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
     ensure!(
         fetched,
         "Cannot fetch the submodules of {label}. The checkout stays at {}. \
-         To retry, run: git -C '{}' {}",
+         To retry, run: git -C {} {}",
         repo.path.display(),
-        repo.path.display().to_string().replace('\'', r"'\''"),
+        platform::quoted(&repo.path),
         ARGS.join(" ")
     );
     Ok(())
@@ -1114,4 +1096,34 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
 }
 pub fn success(r: std::io::Result<Output>) -> bool {
     r.is_ok_and(|o| o.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_also_ends_the_programs_that_a_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = if cfg!(windows) {
+            "cmd /c \"echo.> started & ping -n 4 127.0.0.1 > nul & echo.> finished\""
+        } else {
+            "(touch started; sleep 3; touch finished) & wait"
+        };
+        let mut command = if cfg!(windows) {
+            let script_file = dir.path().join("run.cmd");
+            fs::write(&script_file, script).unwrap();
+            Command::new(script_file)
+        } else {
+            let mut shell = Command::new("sh");
+            shell.args(["-c", script]);
+            shell
+        };
+        let limit = std::time::Duration::from_millis(1500);
+        let error = output_within(command.current_dir(dir.path()), limit).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(dir.path().join("started").exists());
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!dir.path().join("finished").exists());
+    }
 }

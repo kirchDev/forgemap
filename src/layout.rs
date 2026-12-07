@@ -1,4 +1,7 @@
-use crate::config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg};
+use crate::{
+    config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg},
+    platform,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
@@ -149,7 +152,8 @@ impl Unreadable {
                     .any(|f| self.forge.eq_ignore_ascii_case(f) || holds(f)))
     }
 }
-fn slashed(path: &Path) -> String {
+/// A relative folder as a namespace writes it.
+pub fn slashed(path: &Path) -> String {
     path.to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
@@ -191,7 +195,11 @@ pub fn check_root(ctx: &Loaded, key: &str) -> Result<()> {
     let dir = ctx.forge_dir(forge)?;
     let result = match fs::read_dir(&dir) {
         Err(e) if e.kind() == ErrorKind::NotFound && !dangling(&dir) => {
-            fs::metadata(&root).map(drop)
+            match fs::metadata(&root) {
+                // Windows reports a folder below a file as missing.
+                Ok(meta) if !meta.is_dir() => Err(ErrorKind::NotADirectory.into()),
+                other => other.map(drop),
+            }
         }
         other => other.map(drop),
     };
@@ -328,6 +336,8 @@ fn walk(out: &mut Layout, alias: &str, base: &Path, target: Option<&Path>) {
 /// The scanner starts at the configured forge directory, skips symlink entries,
 /// and stops descending when it reaches a checkout.
 pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
+    // Windows would find another folder, or a device, under such a name.
+    platform::check_names(&repo.path)?;
     check_root(ctx, &repo.forge)?;
     let base = ctx.forge_dir(&ctx.cfg.forges[&repo.forge])?;
     for path in repo.path.ancestors().take_while(|p| p.starts_with(&base)) {
@@ -993,7 +1003,7 @@ impl Slug {
             forge: alias.to_owned(),
             owner: owner.into(),
             name: name.into(),
-            path: ctx.forge_dir(f)?.join(owner).join(name),
+            path: platform::native(ctx.forge_dir(f)?.join(owner).join(name)),
         })
     }
 }

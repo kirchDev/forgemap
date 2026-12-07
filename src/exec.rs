@@ -3,6 +3,7 @@ use crate::{
     git,
     layout::Repo,
     output::{report, structured},
+    platform,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -10,10 +11,9 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
-    io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    io::{self, Write},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::Mutex,
 };
 
@@ -31,10 +31,9 @@ impl Run {
     /// Why there is no exit code.
     pub fn error(&self) -> Option<String> {
         match &self.outcome {
-            Ok(out) => out
-                .status
-                .signal()
-                .map(|signal| format!("Terminated by signal {signal}")),
+            Ok(out) => {
+                platform::signal(&out.status).map(|signal| format!("Terminated by signal {signal}"))
+            }
             Err(e) => Some(format!("{e:#}")),
         }
     }
@@ -71,7 +70,9 @@ pub fn run(
 
 /// A program with its arguments, to run in a checkout without a shell.
 pub fn program(checkout: &Path, command: &[impl AsRef<OsStr>]) -> Command {
-    let mut program = Command::new(&command[0]);
+    let name = command[0].as_ref();
+    let mut program = Command::new(platform::program(name, checkout, &git::search_path()));
+    platform::protect_lookup(&mut program);
     program.args(&command[1..]).current_dir(checkout);
     // Set inside a Git hook, these would point every checkout at the hook's repository.
     for key in [
@@ -90,70 +91,11 @@ fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, OsString)]) -> Resul
     if git::is_linked(&repo.path)? {
         return Ok(None);
     }
-    collect(program(&repo.path, command).envs(env.iter().map(|(key, value)| (key, value))))
-        .with_context(|| format!("Cannot run {}", command[0].display()))
-        .map(Some)
-}
-
-/// Read what is in a pipe now, without waiting for more. Returns the number of bytes.
-fn read_available(pipe: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) -> io::Result<usize> {
-    let mut ready: libc::c_int = 0;
-    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut ready) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    pipe.take(ready as u64).read_to_end(into)
-}
-
-/// Collect everything a program writes until it exits. A background process can
-/// hold the pipes open and keep writing, so the end of the streams is not awaited.
-/// Files would not do: a program that opens /dev/stdout truncates them.
-pub fn collect(command: &mut Command) -> io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let mut polled = [out.as_raw_fd(), err.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    loop {
-        // Checked before reading: what the program wrote is in the pipes by then.
-        let status = if polled.iter().all(|p| p.fd < 0) {
-            Some(child.wait()?)
-        } else {
-            child.try_wait()?
-        };
-        let read = [
-            read_available(&mut out, &mut stdout)?,
-            read_available(&mut err, &mut stderr)?,
-        ];
-        if let Some(status) = status {
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        for (p, read) in polled.iter_mut().zip(read) {
-            // poll skips negative descriptors. A closed pipe would always be ready.
-            if read == 0 && p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                p.fd = -1;
-            }
-            p.revents = 0;
-        }
-        // The timeout notices an exit while a background process holds the pipes.
-        if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 10) } == -1 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
+    platform::collect(
+        program(&repo.path, command).envs(env.iter().map(|(key, value)| (key, value))),
+    )
+    .with_context(|| format!("Cannot run {}", command[0].display()))
+    .map(Some)
 }
 
 fn print_stdout(run: &Run) -> io::Result<()> {

@@ -2,7 +2,7 @@ use crate::{
     config::{Loaded, flag, strarg},
     git::{checkout_path, git, remote},
     layout::{self, Repo},
-    tags,
+    platform, tags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -36,7 +36,7 @@ struct Evaluation {
 }
 
 fn inspect(p: &Path) -> Result<Vec<Tree>> {
-    let root = p.canonicalize()?;
+    let root = platform::canonicalize(p)?;
     let mut records = crate::worktrees::records(p)?;
     if records.first().is_none_or(|t| t.path != root) {
         // A linked checkout owns only its own working directory.
@@ -238,7 +238,7 @@ impl Evaluation {
     fn nested_gate(&self) -> Option<String> {
         let inspected: Vec<_> = self.trees.iter().map(|t| t.path.clone()).collect();
         let check = || -> Result<()> {
-            let root = self.repo.path.canonicalize()?;
+            let root = platform::canonicalize(&self.repo.path)?;
             let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
             for dir in std::iter::once(&root).chain(external) {
                 crate::worktrees::ensure_removable(dir, &inspected)?;
@@ -297,25 +297,94 @@ impl Evaluation {
         if keep_frozen && tags::frozen(&self.repo.path)? {
             return Ok(false);
         }
-        for t in now.trees.iter().filter(|t| t.external) {
-            remove_worktree(
-                &self.repo.path,
-                &t.path,
-                t.dirty && flag(a, "include-dirty"),
-            )?;
+        let mut external: Vec<_> = now.trees.iter().filter(|t| t.external).collect();
+        // A worktree in another one goes first. Git may not find its registration after the
+        // folder around it is gone.
+        external.sort_by_key(|t| std::cmp::Reverse(t.path.components().count()));
+        let inspected: Vec<_> = now.trees.iter().map(|t| t.path.clone()).collect();
+        let force = |t: &Tree| t.dirty && flag(a, "include-dirty");
+        for t in &external {
+            check_worktree(&self.repo.path, &t.path, force(t))?;
         }
-        fs::remove_dir_all(&self.repo.path)?;
+        for path in external.iter().map(|t| &t.path).chain([&self.repo.path]) {
+            platform::ensure_unused(path)?;
+        }
+        for t in &external {
+            remove_worktree(&self.repo.path, &t.path, force(t), &inspected)?;
+        }
+        if !platform::GIT_DELETES_LINKS {
+            // The tests for use and the worktrees above can take a while.
+            let root = platform::canonicalize(&self.repo.path)?;
+            crate::worktrees::ensure_removable(&root, &inspected)?;
+        }
+        platform::remove_tree(&self.repo.path).with_context(|| {
+            format!(
+                "Cannot delete all of {}. Delete the rest of the folder yourself",
+                self.repo.path.display()
+            )
+        })?;
         layout::invalidate()?;
         Ok(true)
     }
 }
-fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+/// The refusals of `git worktree remove`, for systems where Git must not delete the files.
+/// It also refuses submodules, which the checks for nested checkouts and submodule data
+/// already do.
+fn check_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    if platform::GIT_DELETES_LINKS {
+        return Ok(());
+    }
+    let records = crate::worktrees::records(repo)?;
+    let record = records.iter().skip(1).find(|record| record.path == path);
+    let path = path.display();
+    let record = record.with_context(|| format!("{path} is not a linked worktree"))?;
+    ensure!(!record.locked, "Refusing to remove locked worktree {path}");
+    if force {
+        return Ok(());
+    }
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    ensure!(
+        git(&record.path, &status)?.is_empty(),
+        "Refusing to remove worktree {path}: it contains uncommitted changes"
+    );
+    Ok(())
+}
+
+fn gone(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn remove_worktree(repo: &Path, path: &Path, force: bool, inspected: &[PathBuf]) -> Result<()> {
+    if !platform::GIT_DELETES_LINKS {
+        check_worktree(repo, path, force)?;
+        crate::worktrees::ensure_removable(path, inspected)?;
+        // Git then finds no folder and only drops the registration. Git for Windows up to
+        // 2.45 needs the folder around it for that.
+        platform::remove_tree(path).with_context(|| {
+            format!(
+                "Cannot delete all of {}. Delete the rest of the folder yourself, then run \
+                 `git worktree prune` in {}",
+                path.display(),
+                repo.display()
+            )
+        })?;
+    }
     let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
     if force {
         args.push(OsStr::new("--force"));
     }
     args.extend([OsStr::new("--"), path.as_os_str()]);
     crate::git::checkout_git(repo, &args)?;
+    ensure!(
+        gone(path),
+        "Git no longer knows the worktree {}, but the folder still exists",
+        path.display()
+    );
     Ok(())
 }
 
@@ -399,7 +468,8 @@ pub fn remove_checkout(
         &format!("Type \"yes\" to remove {}", selected.path.display()),
     )? {
         let dirty = evaluate_target()?;
-        remove_worktree(&repo.path, &selected.path, dirty)?;
+        platform::ensure_unused(&selected.path)?;
+        remove_worktree(&repo.path, &selected.path, dirty, &[])?;
         layout::invalidate()?;
         removed = true;
     }
