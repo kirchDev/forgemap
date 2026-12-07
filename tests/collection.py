@@ -879,6 +879,8 @@ fm() { printf '%s\\n' "$@" >> completed; }
 
     def test_powershell_wrapper_completion_and_profile_install(self):
         wrapper = self.cli("shell-init", "powershell", "--name", "fm").stdout
+        # Windows PowerShell reads a script without a byte order mark in the local code page.
+        self.assertTrue(wrapper.isascii())
         pwsh = shutil.which("pwsh")
         if not pwsh:
             self.skipTest("pwsh unavailable for interactive shell assertions")
@@ -886,9 +888,26 @@ fm() { printf '%s\\n' "$@" >> completed; }
         (self.tools / "forgemap").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
         (self.root / "forgemap.config.json").write_text("{}")
         repo = self.repo("comGithub/team/tool")
+        quoted = [f"team/q{i}{c}a b{c}{c} $x" for i, c in enumerate("'\u2018\u2019\u201a\u201b\"\u201c\u201d\u201e`")]
+        quoted.append("team/q-all'\u2018\u2019\u201a\u201b")
+        for slug in quoted:
+            (self.root / "comGithub" / slug / ".git").mkdir(parents=True)
         script = self.root / "check.ps1"
         script.write_text(wrapper + """
 $ErrorActionPreference = 'Stop'
+$line = 'fm cd team/q'
+$parsed = @(foreach ($match in (TabExpansion2 $line $line.Length).CompletionMatches) {
+  $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput("fm cd $($match.CompletionText)", [ref]$null, [ref]$errors)
+  $statements = $ast.EndBlock.Statements
+  $elements = $statements[0].PipelineElements[0].CommandElements
+  if ($errors.Count -or $statements.Count -ne 1 -or $elements.Count -ne 3 -or
+      $elements[2] -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) {
+    throw "Not one string constant: $($match.CompletionText)"
+  }
+  $elements[2].Value
+})
+ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $parsed
 foreach ($line in 'fm config migrate --fo','fm list --format sl','fm cd team/t') {
   (TabExpansion2 $line $line.Length).CompletionMatches.CompletionText
 }
@@ -902,6 +921,7 @@ Get-Content -LiteralPath $PROFILE
         out = subprocess.run([pwsh, "-NoProfile", "-File", str(script)], cwd=self.root, env=self.env,
                              capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(sorted(json.loads(out.stdout.splitlines()[0])), sorted(quoted))
         for value in ["--format", "slug", "team/tool", str(repo), "shell-init powershell --name fm"]:
             self.assertIn(value, out.stdout)
 
