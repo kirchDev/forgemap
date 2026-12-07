@@ -707,6 +707,10 @@ fn a_silent_ssh_server_does_not_hang_parallel_clones() {
             r#"exec /usr/bin/ssh -F /dev/null -oHostName=127.0.0.1 -p {port} "$@" 2>> "$HOME/ssh-errors""#
         ),
     );
+    // The shell of Git starts the script itself, and only with this line.
+    let ssh = f.dir.path().join("tools/ssh");
+    let script = fs::read_to_string(&ssh).unwrap();
+    fs::write(&ssh, format!("#!/bin/sh\n{script}")).unwrap();
     // `cmd/git.exe` would put its own ssh in front.
     let core = text(f.command("git").arg("--exec-path"), 0).0;
     let system = Path::new(core.trim()).ancestors().nth(2).unwrap();
@@ -716,6 +720,7 @@ fn a_silent_ssh_server_does_not_hang_parallel_clones() {
     let mut clone = f.forgemap();
     clone
         .env("PATH", env::join_paths(path).unwrap())
+        .env("HOME", &f.home)
         .env("MSYSTEM", system.file_name().unwrap().to_ascii_uppercase())
         .args(["clone", "team/a", "team/b"]);
     let mut child = clone.spawn().unwrap();

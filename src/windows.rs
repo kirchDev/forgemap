@@ -866,16 +866,7 @@ pub fn quoted(path: &Path) -> String {
 pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
     let dir = tempfile::tempdir().ok()?;
     let path = private_dir(dir.path()).ok()?;
-    // Git starts a script with the shell that comes with it. Plain ssh still works
-    // without that shell.
-    let git = tool("git", &env::var_os("PATH")?);
-    let probe = Command::new(git)
-        .args(["-c", "alias.forgemap-probe=!exit 0", "forgemap-probe"])
-        .current_dir(&path)
-        .output();
-    if !probe.is_ok_and(|out| out.status.success()) {
-        return None;
-    }
+    // Git for Windows starts a script with the shell that comes with it.
     let program = path.join("ssh");
     fs::write(&program, format!("#!/bin/sh\nexec {command} \"$@\"\n")).ok()?;
     Some((dir, program))
