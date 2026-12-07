@@ -241,7 +241,7 @@ impl Evaluation {
             let root = platform::canonicalize(&self.repo.path)?;
             let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
             for dir in std::iter::once(&root).chain(external) {
-                crate::worktrees::ensure_no_nested_checkouts(dir, &inspected)?;
+                crate::worktrees::ensure_removable(dir, &inspected)?;
             }
             Ok(())
         };
@@ -406,7 +406,7 @@ pub fn remove_checkout(
                 nested.path.display()
             );
         }
-        crate::worktrees::ensure_no_nested_checkouts(&record.path, &[])?;
+        crate::worktrees::ensure_removable(&record.path, &[])?;
         let common = crate::worktrees::git_common(&repo.path)?;
         let tree = inspect_one(record, false, Some(&common));
         ensure!(
