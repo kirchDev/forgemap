@@ -486,6 +486,52 @@ exec git "$@""#,
 }
 
 #[test]
+fn an_incomplete_deletion_says_how_to_finish_it() {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    fs::write(repo.join(".git/info/exclude"), "vendor/\n").unwrap();
+    let tree = f.dir.path().join("external");
+    let path = tree.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+    for (command, args, folder) in [
+        ("worktree", &["remove", "topic", "--yes"][..], &tree),
+        ("delete", &["team/tool", "--yes"], &repo),
+    ] {
+        // Nobody may delete this file.
+        let vendor = folder.join("vendor");
+        fs::create_dir(&vendor).unwrap();
+        fs::write(vendor.join("file"), "").unwrap();
+        let locked = [(vendor.join("file"), "(DE)"), (vendor, "(DC)")];
+        for (path, right) in &locked {
+            let deny = format!("*S-1-1-0:{right}");
+            text(Command::new("icacls").arg(path).args(["/deny", &deny]), 0);
+        }
+        let mut run = f.forgemap();
+        run.current_dir(f.dir.path()).arg(command).args(args);
+        if command == "worktree" {
+            run.current_dir(&repo);
+        }
+        let (_, error) = text(&mut run, 1);
+        let message = format!(
+            "Cannot delete all of {}. Delete the rest of the folder yourself",
+            folder.display()
+        );
+        assert!(error.contains(&message), "{error}");
+        for (path, _) in &locked {
+            let allow = ["/remove:d", "*S-1-1-0"];
+            text(Command::new("icacls").arg(path).args(allow), 0);
+        }
+        fs::remove_dir_all(folder).unwrap();
+        if command == "worktree" {
+            let prune = format!("run `git worktree prune` in {}", repo.display());
+            assert!(error.contains(&prune), "{error}");
+            f.git(&repo, &["worktree", "prune"]);
+            assert!(!repo.join(".git/worktrees/external").exists());
+        }
+    }
+}
+
+#[test]
 fn a_checkout_in_use_is_not_deleted_in_part() {
     let f = Fixture::new();
     let repo = f.repo("team/tool");

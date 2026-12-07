@@ -297,16 +297,19 @@ impl Evaluation {
         if keep_frozen && tags::frozen(&self.repo.path)? {
             return Ok(false);
         }
-        let external = || now.trees.iter().filter(|t| t.external);
+        let mut external: Vec<_> = now.trees.iter().filter(|t| t.external).collect();
+        // A worktree in another one goes first. Git may not find its registration after the
+        // folder around it is gone.
+        external.sort_by_key(|t| std::cmp::Reverse(t.path.components().count()));
         let inspected: Vec<_> = now.trees.iter().map(|t| t.path.clone()).collect();
         let force = |t: &Tree| t.dirty && flag(a, "include-dirty");
-        for t in external() {
+        for t in &external {
             check_worktree(&self.repo.path, &t.path, force(t))?;
         }
-        for path in external().map(|t| &t.path).chain([&self.repo.path]) {
+        for path in external.iter().map(|t| &t.path).chain([&self.repo.path]) {
             platform::ensure_unused(path)?;
         }
-        for t in external() {
+        for t in &external {
             remove_worktree(&self.repo.path, &t.path, force(t), &inspected)?;
         }
         if !platform::GIT_DELETES_LINKS {
@@ -314,7 +317,12 @@ impl Evaluation {
             let root = platform::canonicalize(&self.repo.path)?;
             crate::worktrees::ensure_removable(&root, &inspected)?;
         }
-        platform::remove_tree(&self.repo.path)?;
+        platform::remove_tree(&self.repo.path).with_context(|| {
+            format!(
+                "Cannot delete all of {}. Delete the rest of the folder yourself",
+                self.repo.path.display()
+            )
+        })?;
         layout::invalidate()?;
         Ok(true)
     }
@@ -352,14 +360,19 @@ fn gone(path: &Path) -> bool {
 }
 
 fn remove_worktree(repo: &Path, path: &Path, force: bool, inspected: &[PathBuf]) -> Result<()> {
-    // The folder is already gone if it was in another worktree.
-    if !platform::GIT_DELETES_LINKS && !gone(path) {
+    if !platform::GIT_DELETES_LINKS {
         check_worktree(repo, path, force)?;
         crate::worktrees::ensure_removable(path, inspected)?;
-        // Git then finds no folder and only drops the registration. Every version that
-        // forgemap works with does so: `worktree list -z` needs 2.36.
-        platform::remove_tree(path)
-            .with_context(|| format!("Cannot delete all of {}", path.display()))?;
+        // Git then finds no folder and only drops the registration. Git for Windows up to
+        // 2.45 needs the folder around it for that.
+        platform::remove_tree(path).with_context(|| {
+            format!(
+                "Cannot delete all of {}. Delete the rest of the folder yourself, then run \
+                 `git worktree prune` in {}",
+                path.display(),
+                repo.display()
+            )
+        })?;
     }
     let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
     if force {

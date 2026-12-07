@@ -548,6 +548,37 @@ fn a_bare_repository_in_the_root_of_a_checkout_blocks_deletion() {
 }
 
 #[test]
+fn a_worktree_in_another_one_is_removed_first() {
+    for command in [&["delete", "github:tools/parent"][..], &["cleanup"]] {
+        let f = Fixture::new();
+        let repo = f.repo("parent");
+        fs::write(repo.join(".gitignore"), "/inner/\n").unwrap();
+        f.publish(&repo);
+        let outer = f.dir.path().join("outer");
+        for tree in [&outer, &outer.join("inner")] {
+            let path = tree.to_str().unwrap();
+            f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+        }
+        // Like Git for Windows 2.45, which needs the folder around a worktree.
+        f.tool(
+            "git",
+            r#"if [ "$1 $2" = "worktree remove" ]; then
+  for last; do :; done
+  echo removed >> "$HOME/removed"
+  [ -d "${last%[/\\]*}" ] || exit 1
+fi
+PATH=${PATH#*:} exec git "$@""#,
+        );
+        let out = f.cli(&[command, &["--include-worktrees", "--yes"]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{command:?}: {err}");
+        assert!(!repo.exists() && !outer.exists(), "{command:?}: {err}");
+        let removed = fs::read_to_string(f.dir.path().join("removed")).unwrap();
+        assert_eq!(removed.lines().count(), 2);
+    }
+}
+
+#[test]
 fn the_data_of_a_repository_never_blocks_its_own_deletion() {
     let f = Fixture::new();
     let repo = f.repo("parent");
