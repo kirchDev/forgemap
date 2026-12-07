@@ -444,22 +444,29 @@ fi""")
         main, trees, other, stray = self.worktree_layout()
         head = self.git(main, "rev-parse", "HEAD")
         self.git(main, "worktree", "lock", trees["fix"])
+        # The worktrees keep the order of Git, which sorts the separator differently on Windows.
+        listed = re.findall(r"(?m)^worktree (.*)", self.git(main, "worktree", "list", "--porcelain"))
+        linked = [Path(path) for path in listed[1:]]
+        self.assertCountEqual(linked, trees.values())
+        texts = {trees["docs"]: f"app-docs  {trees['docs']}  detached {head[:7]}",
+                 trees["fix"]: f"fix  {trees['fix']}  fix  locked",
+                 trees["inner"]: f"inner  {trees['inner']}  inner"}
         rows = self.lines("list", "--worktrees", "--format=pretty")
         level = {text.split("  ")[0]: indent for indent, text in rows}
         self.assertEqual([text for _, text in rows[:7]], [
-            "github", "team", f"app  {main}  main", f"app-docs  {trees['docs']}  detached {head[:7]}",
-            f"fix  {trees['fix']}  fix  locked", f"inner  {trees['inner']}  inner", f"other  {other}  main"])
+            "github", "team", f"app  {main}  main", *(texts[path] for path in linked), f"other  {other}  main"])
         for name in ("app-docs", "fix", "inner"):
             self.assertGreater(level[name], level["app"])
         self.assertEqual(level["app"], level["other"])
         self.assertEqual(len(self.lines("list", "--worktrees", "--format=pretty", "--limit=2")), 4)
 
-        paths = [str(p) for p in [main, *trees.values(), other, stray]]
+        paths = [str(p) for p in [main, *linked, other, stray]]
         self.assertEqual(self.cli("list", "--worktrees").stdout.splitlines(), paths)
         rows = json.loads(self.cli("list", "--worktrees", "--format=json").stdout)
         self.assertEqual([r["localPath"] for r in rows], paths)
-        self.assertEqual(rows[1], {"forge": "github", "owner": "team", "repo": "app",
-                                   "localPath": paths[1], "branch": None, "head": head,
+        docs = str(trees["docs"])
+        self.assertEqual(rows[paths.index(docs)], {"forge": "github", "owner": "team", "repo": "app",
+                                   "localPath": docs, "branch": None, "head": head,
                                    "locked": False, "prunable": False})
         # A selected worktree stands for its project.
         rows = json.loads(self.cli("list", "app-docs", "--worktrees", "--format=json").stdout)
@@ -471,7 +478,7 @@ fi""")
         level = {text.split("  ")[0]: indent for indent, text in rows}
         self.assertGreater(level["fix"], level["app"])
         line, = [text for _, text in rows if text.startswith("fix  ")]
-        self.assertRegex(line, rf"^fix  ↑\? ↓\?  ●  fix  .*  locked  {re.escape(paths[2])}$")
+        self.assertRegex(line, rf"^fix  ↑\? ↓\?  ●  fix  .*  locked  {re.escape(str(trees['fix']))}$")
 
     def test_a_query_still_finds_worktrees(self):
         main, trees, other, stray = self.worktree_layout()
