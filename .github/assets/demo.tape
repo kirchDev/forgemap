@@ -56,12 +56,12 @@ Enter
 Sleep 2.8s
 
 # 3. No argument → interactive picker over every cloned repo. Arrow down,
-#    hit enter, and you're there — from anywhere.
+#    hit enter, and you're in a repo on another forge — from anywhere.
 Type "forgemap cd"
 Sleep 400ms
 Enter
 Sleep 1.4s
-Down@450ms 4
+Down@300ms 7
 Sleep 900ms
 Enter
 Sleep 3s
