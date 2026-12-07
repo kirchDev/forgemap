@@ -1317,6 +1317,151 @@ exec /usr/bin/git "$@\"""")
         self.assertIn("dev.azure.com", self.cli("forge", "edit", "az", "--host", "azure.example", code=1).stderr)
         self.cli("validate")
 
+    def bitbucket_config(self, forges=None, **extra):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"root": "repos", "defaultForge": "bb", "forges": {
+            "bb": {"type": "git", "host": "bitbucket.org", "dir": "bb", **extra}, **(forges or {}),
+        }}))
+        return self.root / "repos/bb"
+
+    def bitbucket_server(self):
+        """Answer every SSH connection and log its host."""
+        served = self.repo("served")
+        self.tool("ssh", f"""for arg; do case "$arg" in *@*) echo "$arg" >> '{self.root}/cloned' ;; esac; done
+exec git-upload-pack '{served}'""")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+
+    def test_bitbucket_clones_from_the_ssh_host(self):
+        self.tool("git", f"""if [ "$1" = clone ]; then
+  /usr/bin/git init -q "$3" && exec /usr/bin/git -C "$3" remote add origin "$2"
+fi
+exec /usr/bin/git "$@\"""")
+        new = "git@ssh.bitbucket.org:team/app.git"
+        web = "https://bitbucket.org/team/app.git"
+        for aliases in ([], ["ssh.bitbucket.org", "bb-work"]):
+            base = self.bitbucket_config(aliases=aliases, host="Bitbucket.org" if aliases else "bitbucket.org")
+            cases = [
+                (("bb:team/app",), new),
+                (("https://bitbucket.org/team/app",), new),
+                (("git@bitbucket.org:team/app.git",), new),
+                (("ssh://git@bitbucket.org/team/app.git",), new),
+                ((new,), new),
+                (("--https", "git@bitbucket.org:team/app.git"), web),
+            ]
+            cases += [(("me@bb-work:team/app.git",), "me@bb-work:team/app.git")] if aliases else [(("--https", new), web)]
+            for args, url in cases:
+                with self.subTest(args=args, aliases=aliases):
+                    self.assertEqual(self.cli("path", args[-1]).stdout, f"{base}/team/app\n")
+                    self.assertEqual(self.cli("clone", *args).stdout, f"{base}/team/app\n")
+                    origin = self.git(base / "team/app", "remote", "get-url", "origin")
+                    self.assertEqual(origin.lower(), url)
+                    shutil.rmtree(base)
+        self.cli("path", "https://ssh.bitbucket.org/team/app", code=1)
+
+        # Bitbucket Data Center has one host.
+        base = self.bitbucket_config(host="bitbucket.example:7990")
+        self.cli("clone", "bb:team/app")
+        self.assertEqual(self.git(base / "team/app", "remote", "get-url", "origin"),
+                         "git@bitbucket.example:team/app.git")
+        self.cli("path", "git@ssh.bitbucket.example:team/app.git", code=1)
+        self.cli("path", new, code=1)
+
+    def test_bitbucket_forge_that_names_the_ssh_host_comes_first(self):
+        named = {"type": "git", "host": "bitbucket.org", "dir": "named", "aliases": ["ssh.bitbucket.org"]}
+        for forge in (named, {**named, "host": "ssh.bitbucket.org", "aliases": []}):
+            with self.subTest(forge=forge):
+                base = self.bitbucket_config({"named": forge})
+                origin = "git@ssh.bitbucket.org:team/app.git"
+                self.assertEqual(self.cli("path", origin).stdout, f"{self.root}/repos/named/team/app\n")
+                # A checkout stays in its own forge.
+                checkout = self.repo(base / "team/app", origin)
+                self.assertIn("already", self.cli("move", "--no-remote-check", cwd=checkout).stdout)
+                shutil.rmtree(base)
+
+    def test_bitbucket_checkouts_match_with_both_hosts(self):
+        base = self.bitbucket_config()
+        self.bitbucket_server()
+        for host in ("bitbucket.org", "ssh.bitbucket.org"):
+            for command in (("delete", "bb:team/app"), ("cleanup",)):
+                with self.subTest(host=host, command=command):
+                    origin = f"git@{host}:team/app.git"
+                    checkout = self.repo(base / "wrong/app", origin)
+                    checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+                    self.assertIn("folder disagrees with origin",
+                                  [c["message"] for c in checks if c["name"] == "origin layout"][0])
+                    self.cli("move", "--no-remote-check", cwd=checkout)
+                    checkout = base / "team/app"
+                    self.assertEqual(self.git(checkout, "config", "remote.origin.url"), origin)
+                    checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+                    self.assertNotIn("origin layout", [c["name"] for c in checks])
+                    self.cli(*command, "--yes")
+                    self.assertFalse(checkout.exists())
+                    # The check asks the host in origin.
+                    self.assertEqual(set(self.cloned()), {f"git@{host}"})
+                    (self.root / "cloned").unlink()
+
+    def test_bitbucket_import_counts_both_hosts_as_one(self):
+        self.repo("collection/bb/team/old", "git@bitbucket.org:team/old.git")
+        for name in ("new", "newer"):
+            self.repo(f"collection/bb/team/{name}", f"git@ssh.bitbucket.org:team/{name}.git")
+        report = json.loads(self.cli("import", "collection", "--format=json", "--no-remote-check").stdout)
+        self.assertEqual(report["derived"]["forges"], {"bb": {"type": "git", "host": "bitbucket.org", "dir": "bb"}})
+        for repo in report["repos"]:
+            self.assertEqual([f["kind"] for f in repo["findings"]], ["remote-check-skipped"])
+
+    def test_bitbucket_backup_and_restore_use_one_host(self):
+        base = self.bitbucket_config()
+        self.bitbucket_server()
+        self.repo(base / "team/old", "git@bitbucket.org:team/old.git")
+        self.repo(base / "team/new", "git@ssh.bitbucket.org:team/new.git")
+        self.cli("backup", "repos.json")
+        entries = json.loads((self.root / "repos.json").read_text())["repositories"]
+        self.assertEqual([(e["host"], e["name"]) for e in entries], [("bitbucket.org", "new"), ("bitbucket.org", "old")])
+        shutil.rmtree(base)
+        self.backup_file(("bitbucket.org", "team", "old"), ("ssh.bitbucket.org", "team", "new"))
+        self.cli("restore", "repos.json", "--yes")
+        for name in ("old", "new"):
+            self.assertEqual(self.git(base / "team" / name, "remote", "get-url", "origin"),
+                             f"git@ssh.bitbucket.org:team/{name}.git")
+
+    def test_bitbucket_profiles_apply_to_both_hosts(self):
+        config = self.root / "forgemap.config.json"
+        self.bitbucket_config(profile="team")
+        data = json.loads(config.read_text())
+        data["profiles"] = {"team": {"user.name": "Team"}}
+        config.write_text(json.dumps(data))
+        self.cli("profile", "apply", "--yes")
+        for i, origin in enumerate(("git@bitbucket.org:team/app.git", "git@ssh.bitbucket.org:team/app.git",
+                                    "ssh://git@ssh.bitbucket.org/team/app.git")):
+            with self.subTest(origin=origin):
+                outside = self.repo(f"outside/{i}", origin)
+                self.assertEqual(self.git(outside, "config", "user.name"), "Team")
+                report = json.loads(self.cli("profile", "show", "--format=json", cwd=outside).stdout)
+                self.assertEqual(report["identity"]["profiles"], ["team"])
+
+    def test_bitbucket_hooks_treat_both_hosts_as_one(self):
+        self.bitbucket_server()
+        ssh = "ssh.bitbucket.org"
+        for hook, host, alias, address, expected in (
+            ("bitbucket.org", "bitbucket.org", None, "bb:team/app", True),
+            ("bitbucket.org", "bitbucket.org", None, "git@bitbucket.org:team/app.git", True),
+            ("bitbucket.org", "bitbucket.org", ssh, f"git@{ssh}:team/app.git", True),
+            (ssh, "bitbucket.org", None, "bb:team/app", True),
+            ("bitbucket.org", "bitbucket.org", None, "bb:other/app", False),
+            # Another alias or host still needs the user-level config.
+            ("bitbucket.org", "bitbucket.org", "project-ssh", "git@project-ssh:team/app.git", False),
+            ("bitbucket.org", "evil.example", ssh, f"git@{ssh}:team/app.git", False),
+            ("bitbucket.org", "evil.example", None, "bb:team/app", False),
+            ("bitbucket.org", "ssh.bitbucket.org.evil.example", None, "bb:team/app", False),
+            ("bitbucket.example", "ssh.bitbucket.example", None, "bb:team/app", False),
+        ):
+            with self.subTest(hook=hook, host=host, alias=alias, address=address):
+                self.hooks({"host": hook, "namespace": "team", "run": ["note", "ran"]})
+                base = self.bitbucket_config(host=host, aliases=[alias] if alias else [])
+                self.cli("clone", address)
+                self.assertEqual(self.noted(), ["app ran"] if expected else [])
+                shutil.rmtree(base)
+
     def test_open_preserves_literal_dash_in_plain_git_namespace(self):
         config = self.root / "forgemap.config.json"
         config.write_text(json.dumps({"forges": {"plain": {
@@ -2129,7 +2274,7 @@ forges:
         preview = self.cli("move", "team/old", "--dry-run", "--no-remote-check", code=1)
         self.assertIn(str(child), preview.stderr)
         report = self.cli("validate", "--fix", "--yes", "--json")
-        self.assertIn("nested checkout", report.stdout)
+        self.assertIn("another repository or checkout", report.stdout)
         self.assertEqual(self.git(other, "worktree", "list", "--porcelain"), before)
         self.assertEqual((child / "notes").read_text(), "only copy")
         self.assertFalse(old.with_name("new").exists())
@@ -2792,7 +2937,7 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
         self.cli("clone", "hub:team/app", "--submodules")
         self.git(path, "remote", "set-url", "origin", "https://github.com/team/renamed.git")
         out = self.cli("move", "hub:team/app", "--no-remote-check", code=1)
-        self.assertIn(f"{path} contains nested checkout {path}/lib", out.stderr)
+        self.assertIn(f"{path} contains another repository or checkout at {path}/lib. Move or delete it first", out.stderr)
         self.assertTrue((path / "lib/inner/.git").is_file())
         self.assertFalse((repos / "hub/team/renamed").exists())
 
@@ -4558,6 +4703,7 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
 
         # A neighbour is no overlap, and a config repository stays usable.
         self.placement(self.home, ".")
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
         self.cli("clone", ".config/forgemap-notes")
         self.repo("home/.config/forgemap", "git@github.com:.config/forgemap.git")
         self.assertEqual(Path(self.cli("clone", ".config/forgemap").stdout.strip()), config)
@@ -4614,8 +4760,259 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.assertIn(message, self.cli("worktree", "add", branch, cwd=repo, code=1).stderr)
                 self.assertFalse(config.exists())
         self.placement(self.home, ".", worktrees={"dir": "~/.config/forgemap/trees"})
+        self.env["FORGEMAP_CONFIG"] = str(self.root / "forgemap.config.json")
         self.cli("worktree", "add", "topic", cwd=repo)
         self.assertTrue((config / "forgemap/trees/topic/.git").exists())
+
+    HIDDEN = "cannot use hidden folders of your home directory"
+
+    def project(self, path, root=".", dir="hub", **extra):
+        """Write a config that is found by walking up. Return its directory."""
+        project = self.home / path
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "forgemap.config.json").write_text(json.dumps({"root": str(root), "forges": {
+            "github": {"type": "github", "host": "github.com", "dir": dir},
+        }, **extra}))
+        return project
+
+    def test_project_configs_keep_new_checkouts_out_of_hidden_home_folders(self):
+        self.clone_doubles()
+        project = self.project("work")
+        (project / "link").symlink_to(self.home, target_is_directory=True)
+        (self.home / ".present").mkdir()
+        for root, dir, slug in (
+            ("~", ".", ".tool/settings"),
+            ("~/.tool", "hub", "team/api"),
+            ("~/.present", "hub", "team/api"),
+            ("../..", ".", "home/.tool"),
+            ("..", ".tool", "team/api"),
+            (".", "link", ".tool/settings"),
+            ("new/../link", ".", ".tool/settings"),
+            ("new/../link/../home", ".", ".tool/settings"),
+        ):
+            with self.subTest(root=root, dir=dir, slug=slug):
+                self.project("work", root, dir)
+                file = self.backup_file(("github.com", *slug.split("/")))
+                for args in (["clone", slug], ["create", slug], ["restore", str(file), "--yes"]):
+                    self.assertIn(self.HIDDEN, self.cli(*args, cwd=project, code=1).stderr)
+                self.assertFalse((project / "new").exists())
+        # The same rule holds for a config above the home directory.
+        self.placement("home/.tool", "hub")
+        file = self.root / "forgemap.config.json"
+        self.assertIn(f"the config {file} {self.HIDDEN}", self.cli("clone", "team/api", code=1).stderr)
+        # Without a config, a link in the current directory can lead there.
+        (self.root / "forgemap.config.json").unlink()
+        plain = self.home / "plain"
+        plain.mkdir()
+        (plain / "comGithub").symlink_to(self.home / ".present", target_is_directory=True)
+        out = self.cli("clone", "team/api", cwd=plain, code=1)
+        self.assertIn(f"the default config {self.HIDDEN}", out.stderr)
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
+        self.project("work", "~", ".")
+        self.assertIn(self.HIDDEN, self.cli("clone", "settings/tool", cwd=project, code=1).stderr)
+        self.assertFalse((self.home / ".tool").exists() or (self.home / "settings").exists())
+        self.assertEqual(list((self.home / ".present").iterdir()), [])
+        self.assertEqual(self.cloned(), [])
+
+    def test_project_configs_keep_forks_out_of_hidden_home_folders(self):
+        self.fork_github()
+        project = self.project("work", "~/.tool", ".")
+        self.assertIn(self.HIDDEN, self.cli("fork", "team/tool", cwd=project, code=1).stderr)
+        self.assertFalse((self.home / ".tool").exists() or (self.home / "fork.json").exists())
+
+    def test_project_configs_keep_moves_and_worktrees_out_of_hidden_home_folders(self):
+        self.tool("gh", "exit 0")
+        origin = "git@github.com:.tool/settings.git"
+        project = self.project("work", "~", ".")
+        path = self.repo("home/team/api", origin)
+        outside = self.repo("outside", origin)
+        for target in ("team/api", str(outside)):
+            out = self.cli("move", target, "--no-remote-check", cwd=project, code=1)
+            self.assertIn(self.HIDDEN, out.stderr)
+        for args in (["move", "--all", "--yes", "--no-remote-check"], ["validate", "--fix", "--yes"]):
+            out = self.cli(*args, cwd=project)
+            self.assertIn(self.HIDDEN, out.stdout + out.stderr)
+        self.assertTrue((path / ".git").exists() and (outside / ".git").exists())
+
+        repo = self.repo("home/work/hub/team/api", "git@github.com:team/api.git")
+        for dir in ("~/.tool", "../../../../.tool", "new/../../../../../.tool"):
+            with self.subTest(dir=dir):
+                self.project("work", worktrees={"dir": dir})
+                out = self.cli("worktree", "add", "settings", cwd=repo, code=1)
+                self.assertIn(self.HIDDEN, out.stderr)
+        self.assertFalse((self.home / ".tool").exists())
+        self.project("work")
+        self.cli("worktree", "add", "settings", cwd=repo)
+        self.assertTrue((repo / ".worktrees/settings/.git").exists())
+
+    def linked_homes(self):
+        """Give the home directory hidden links, and yield each with its target."""
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "settings")
+        (self.home / "settings").mkdir()
+        (self.home / ".chain").symlink_to(".inside")
+        for link, target in ((".inside", self.home / "dotfiles/a"), (".outside", self.root / "elsewhere"),
+                             (".config", self.home / "dotfiles/b"), ("settings/tool", self.home / "dotfiles/c")):
+            target.mkdir(parents=True)
+            (self.home / link).symlink_to(target, target_is_directory=True)
+            yield link, target
+        yield ".chain", self.home / "dotfiles/a"
+        # The home directory itself can be a link.
+        alias = self.root / "alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        self.env["HOME"] = str(alias)
+        yield ".inside", self.home / "dotfiles/a"
+
+    def test_hidden_links_in_the_home_directory_count_as_hidden_folders(self):
+        self.fork_github()
+        project = self.project("work")
+        (project / "step").symlink_to(self.home, target_is_directory=True)
+        file = self.backup_file(("github.com", "team", "api"))
+        mine = self.repo("home/work/hub/team/mine", "git@github.com:team/mine.git")
+        moved = self.repo("outside", "git@github.com:team/moved.git")
+        for link, target in self.linked_homes():
+            for root in (f"~/{link}", f"../{link}", f"step/{link}", f"new/../step/{link}", str(self.home / link)):
+                with self.subTest(link=link, root=root, home=self.env["HOME"]):
+                    self.project("work", root)
+                    for args in (["clone", "team/api"], ["create", "team/api"], ["fork", "team/tool"],
+                                 ["restore", str(file), "--yes"], ["move", str(moved), "--no-remote-check"]):
+                        self.assertIn(self.HIDDEN, self.cli(*args, cwd=project, code=1).stderr)
+            with self.subTest(link=link, home=self.env["HOME"]):
+                self.project("work", worktrees={"dir": f"~/{link}"})
+                self.assertIn(self.HIDDEN, self.cli("worktree", "add", "topic", cwd=mine, code=1).stderr)
+                self.assertEqual(list(target.iterdir()), [])
+                # A repository that is already there is not moved by a repair either.
+                self.project("work", f"~/{link}")
+                old = self.repo(target / "hub/team/old", "git@github.com:team/new.git")
+                for args in (["move", "--all", "--yes", "--no-remote-check"], ["validate", "--fix", "--yes"]):
+                    out = self.cli(*args, cwd=project)
+                    self.assertIn(self.HIDDEN, out.stdout + out.stderr)
+                self.assertTrue((old / ".git").exists())
+                shutil.rmtree(target / "hub")
+        self.assertFalse((self.home / "fork.json").exists())
+        self.assertTrue((moved / ".git").exists())
+
+    def test_import_does_not_follow_hidden_links_in_the_home_directory(self):
+        path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
+        work = self.home / "work"
+        args = ("import", "--fix", "--no-remote-check", "--no-write-config")
+        for link, target in self.linked_homes():
+            with self.subTest(link=link, home=self.env["HOME"]):
+                namespace = work / "hub/other"
+                namespace.symlink_to(self.home / link, target_is_directory=True)
+                out = self.cli(*args, str(work), code=1)
+                self.assertIn("import without --fix", out.stderr)
+                self.assertTrue((path / ".git").exists())
+                self.assertEqual(list(target.iterdir()), [])
+                namespace.unlink()
+        # A link that is named for the import stays usable.
+        for link, target in ((".inside", "dotfiles/a"), (".chain", "dotfiles/a"), (".outside", "../elsewhere")):
+            with self.subTest(link=link):
+                base = (self.home / target).resolve()
+                self.repo(base / "hub/team/api", "git@github.com:other/tool.git")
+                self.cli(*args, str(self.home / link))
+                self.assertTrue((base / "hub/other/tool/.git").exists())
+                shutil.rmtree(base / "hub")
+
+    def test_links_to_projects_and_link_targets_stay_usable(self):
+        self.clone_doubles()
+        for name, place in (("inside", self.home / ".store/inside"), ("outside", self.root / "outside")):
+            place.mkdir(parents=True)
+            link = self.home / f".{name}"
+            link.symlink_to(place, target_is_directory=True)
+            (self.home / name).symlink_to(link, target_is_directory=True)
+            for i, root in enumerate(("./repos", str(place), f"~/.{name}/more")):
+                with self.subTest(name=name, root=root):
+                    self.project(place, root)
+                    self.cli("clone", f"team/api{i}", cwd=self.home / name)
+            self.assertTrue((place / "repos/hub/team/api0/.git").exists())
+            self.assertTrue((place / "hub/team/api1/.git").exists())
+            self.assertTrue((place / "more/hub/team/api2/.git").exists())
+        (self.home / "dotfiles/vim").mkdir(parents=True)
+        (self.home / ".vim").symlink_to("dotfiles/vim")
+        alias = self.root / "alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        for i, home in enumerate((self.home, alias)):
+            self.env["HOME"] = str(home)
+            project = self.project("work", "~/dotfiles/vim")
+            self.cli("clone", f"team/api{i}", cwd=project)
+            self.assertTrue((self.home / "dotfiles/vim/hub/team" / f"api{i}/.git").exists())
+            self.project("work", "./repos")
+            self.cli("clone", f"team/api{i}", cwd=home / "work")
+            self.assertTrue((project / "repos/hub/team" / f"api{i}/.git").exists())
+            # The configs of the user may use a hidden link.
+            self.project("work", "~/.vim")
+            self.cli("clone", f"team/own{i}", "--config", str(project / "forgemap.config.json"))
+            # So may a config directly in the home directory.
+            self.project(".", "~/.vim")
+            self.cli("clone", f"team/home{i}", cwd=self.home)
+            (self.home / "forgemap.config.json").unlink()
+
+    def test_import_keeps_moves_out_of_hidden_home_folders(self):
+        present = self.home / ".present"
+        present.mkdir()
+        path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
+        link = self.home / "work/hub/other"
+        link.symlink_to(present, target_is_directory=True)
+        args = ("import", "--fix", "--no-remote-check", "--no-write-config")
+        self.hooks()
+        out = self.cli(*args, str(self.home / "work"), code=1)
+        self.assertIn("for a hidden folder of your home directory", out.stderr)
+        self.assertTrue((path / ".git").exists())
+        self.assertEqual(list(present.iterdir()), [])
+        link.unlink()
+        self.cli(*args, str(self.home / "work"))
+        self.assertTrue((link / "tool/.git").exists())
+        # A hidden folder that is named for the import stays usable.
+        self.repo("home/.present/hub/team/api", "git@github.com:other/tool.git")
+        self.cli(*args, str(present))
+        self.assertTrue((present / "hub/other/tool/.git").exists())
+
+    def test_project_configs_place_checkouts_below_themselves_and_in_ordinary_folders(self):
+        self.clone_doubles()
+        for path, root, expected in (
+            ("work", "./repos", "work/repos"),
+            ("work", "./.repos", "work/.repos"),
+            ("work", "~/code", "code"),
+            (".present/work", "./repos", ".present/work/repos"),
+            (".present/work", ".", ".present/work"),
+            (".present/work", "../../other", "other"),
+            (".config/work", "./repos", ".config/work/repos"),
+            # Only the user can put a config directly into the home directory.
+            (".", "~/.src", ".src"),
+        ):
+            with self.subTest(path=path, root=root):
+                project = self.project(path, root)
+                base = self.home / expected / "hub/team"
+                self.cli("clone", "team/api", cwd=project)
+                self.assertTrue((base / "api/.git").exists())
+                self.git(base / "api", "remote", "set-url", "origin", "git@github.com:team/new.git")
+                self.cli("move", "team/api", "--no-remote-check", cwd=project)
+                self.assertTrue((base / "new/.git").exists())
+        project = self.project(".present/other", "../beside")
+        self.assertIn(self.HIDDEN, self.cli("clone", "team/api", cwd=project, code=1).stderr)
+
+    def test_configs_of_the_user_place_checkouts_in_hidden_home_folders(self):
+        self.clone_doubles()
+        project = self.project("work", "~/.src", worktrees={"dir": "~/.trees"})
+        file = str(project / "forgemap.config.json")
+        base = self.home / ".src/hub/team"
+        self.cli("clone", "team/flag", "--config", file)
+        self.env["FORGEMAP_CONFIG"] = file
+        self.cli("clone", "team/env")
+        self.git(base / "env", "commit", "-qm", "seed", "--allow-empty")
+        self.cli("worktree", "add", "topic", cwd=base / "env")
+        self.assertTrue((self.home / ".trees/topic/.git").exists())
+        del self.env["FORGEMAP_CONFIG"]
+
+        user = self.project(".config/forgemap", "~/.src")
+        self.cli("clone", "team/global")
+        # Walking up from its own directory finds the same config.
+        self.cli("clone", "team/inside", cwd=user)
+        self.assertEqual(sorted(p.name for p in base.iterdir()), ["env", "flag", "global", "inside"])
+        (user / "forgemap.config.json").write_text("{}")
+        for cwd, name in ((self.root, "one"), (user, "two")):
+            self.cli("clone", f"team/{name}", cwd=cwd)
+            self.assertTrue((user / "comGithub/team" / name / ".git").exists())
 
     def test_commands_need_a_home_only_where_they_use_it(self):
         self.backup_config()

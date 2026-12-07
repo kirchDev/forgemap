@@ -51,6 +51,7 @@ pub fn plan(ctx: &Loaded, r: &Repo, check: bool) -> Result<Option<Plan>> {
     let base = ctx.forge_dir(&ctx.cfg.forges[&to.forge])?;
     if r.path != to.path {
         layout::check_root(ctx, &to.forge)?;
+        ctx.check_placement(&to.path)?;
         check_destination(&base, &r.path, &to.path)?;
         crate::worktrees::nested_to_repair(&r.path)?;
     }
