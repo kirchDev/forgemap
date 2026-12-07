@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.16.0](https://github.com/kirchDev/forgemap/compare/v0.15.0...v0.16.0) (2026-12-07)
+
+
+### Features
+
+* **clone:** choose the branch with --branch ([7263e42](https://github.com/kirchDev/forgemap/commit/7263e42df6a5b628f8cd0d4ed1fb99412b2d151f)), closes [#177](https://github.com/kirchDev/forgemap/issues/177)
+* **clone:** clone several repositories in parallel ([84d2416](https://github.com/kirchDev/forgemap/commit/84d2416199aec16faa4d7164917bfe8f6f2d2a9d)), closes [#176](https://github.com/kirchDev/forgemap/issues/176)
+* **self-update:** update Homebrew installs with brew ([6c62421](https://github.com/kirchDev/forgemap/commit/6c624219006190e7804c42594943ee4ef653bade)), closes [#175](https://github.com/kirchDev/forgemap/issues/175)
+
+
+### Bug Fixes
+
+* **clone:** keep the configured ssh command in parallel clones ([f988bf5](https://github.com/kirchDev/forgemap/commit/f988bf5141771a51c44c1ce334c2a32bdc1f18b0)), closes [#176](https://github.com/kirchDev/forgemap/issues/176)
+* **clone:** keep the temporary ssh program private ([602fa84](https://github.com/kirchDev/forgemap/commit/602fa84ca290e5a53f1a6dcd269684cbadf649fd)), closes [#176](https://github.com/kirchDev/forgemap/issues/176)
+* **clone:** let git and ssh prompt during a clone ([042f6c0](https://github.com/kirchDev/forgemap/commit/042f6c02dd4008896a310aa79fac5e3ff6eed814)), closes [#176](https://github.com/kirchDev/forgemap/issues/176)
+* **clone:** locate batch arguments that cannot be resolved ([d451f01](https://github.com/kirchDev/forgemap/commit/d451f01c1e826bd085b641869e9047a9a875b31d)), closes [#176](https://github.com/kirchDev/forgemap/issues/176)
+* **deps:** bump rusqlite from 0.39.0 to 0.43.0 ([8cb7865](https://github.com/kirchDev/forgemap/commit/8cb7865f4b6e1094f2d61220f8bd40c381806861))
+* **profile:** keep generated Git files private to the user ([d6cd8b0](https://github.com/kirchDev/forgemap/commit/d6cd8b0a2587a9c29a1ca1dff542fadf0a8cfa2f))
+* **self-update:** create a private standalone directory under any umask ([00ac6fe](https://github.com/kirchDev/forgemap/commit/00ac6fe112c0ae7d04bb290d6af8e7893adc6de6)), closes [#174](https://github.com/kirchDev/forgemap/issues/174)
+* **self-update:** refuse a Homebrew downgrade ([f27bb2a](https://github.com/kirchDev/forgemap/commit/f27bb2a819b061b1ec471f3c43f16bbfe99e14c2)), closes [#175](https://github.com/kirchDev/forgemap/issues/175)
+
 ## [0.15.0](https://github.com/kirchDev/forgemap/compare/v0.14.0...v0.15.0) (2026-12-07)
 
 
