@@ -26,6 +26,19 @@ After the first native release, choose one of these channels.
 
 GitHub Releases carries the four archives, the configuration schema, the installer, `SHA256SUMS`, and detached minisign signatures. Trusted comments bind each signature to its tag, filename and SHA-256. Before making a release public, the workflow also verifies each archive's GitHub build attestation against its name and digest, the tagged commit, `kirchDev/forgemap/.github/workflows/release.yml`, and a GitHub-hosted runner.
 
+### Moving from npm or pnpm
+
+You can leave the npm package behind and run forgemap without Node.js.
+
+1. Migrate a TypeScript or JavaScript config first, as described under [Installation](#installation).
+2. Install forgemap through Homebrew, Cargo or the standalone installer above.
+3. Remove the old package with the manager that installed it, for example `pnpm remove -g forgemap` or `npm uninstall -g forgemap`. Otherwise the old version keeps running if its directory comes first on PATH.
+4. Open a new shell and check the result with `forgemap --version`. If the command is not found, add the new install directory to PATH. The standalone installer uses `~/.local/bin`.
+
+Your repositories and YAML or JSON config stay where they are. From v0.15.0 on, `forgemap self-update` also offers the move to the standalone binary.
+
+A package manager can hold back a new release for a while, for example through pnpm's `minimumReleaseAge`, and install an older version instead. The `self-update` of v0.14.0 and earlier can then report the new version although the older one was installed. Check with `forgemap --version`. Standalone updates come straight from GitHub Releases and have no such delay.
+
 ### Updating a native installation
 
 Run `forgemap self-update --check` to look up the version for this installation. Global npm, pnpm, yarn, bun and Volta use the npm registry. Standalone and Cargo installs use GitHub Releases. Homebrew installs use the formula in the tap, so a release is offered once `brew` can install it. `--json` reports the owner, blocker, command and version. `--check` and `--json` exit 1 when an update is available.
