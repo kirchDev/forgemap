@@ -456,7 +456,7 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         None
     };
     let directory = worktree_dir(ctx, repo)?;
-    crate::config::check_placement(&directory.join(branch))?;
+    ctx.check_placement(&directory.join(branch))?;
     let metadata = git_common(&repo.path)?;
     let ancestor = directory
         .ancestors()

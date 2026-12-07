@@ -150,6 +150,8 @@ pub fn physical(path: &Path) -> PathBuf {
                     real.pop();
                 } else {
                     real.push(part);
+                    // After `missing/..` the path can exist again and be a link.
+                    real = real.canonicalize().unwrap_or(real);
                 }
             }
             return real;
@@ -295,20 +297,43 @@ fn config_home() -> Result<PathBuf> {
 pub fn global_dir() -> Result<PathBuf> {
     Ok(config_home()?.join("forgemap"))
 }
+/// Some filesystems ignore case, also in names that do not exist yet.
+fn folded(path: &Path) -> PathBuf {
+    PathBuf::from(physical(path).to_string_lossy().to_lowercase())
+}
+/// Whether `path` is in a hidden folder of the home directory or in the directory for
+/// user-level configs, but not below `from`.
+pub fn enters_settings(path: &Path, from: &Path) -> bool {
+    let inside =
+        |path: &Path, dir: &Option<PathBuf>| dir.as_ref().is_some_and(|dir| path.starts_with(dir));
+    let (new, source) = (folded(path), folded(from));
+    let home = home().ok().map(|home| folded(&home));
+    let configs = config_home()
+        .ok()
+        .map(|dir| folded(&dir))
+        // A home directory inside it holds more than settings.
+        .filter(|dir| home.as_ref().is_none_or(|home| !home.starts_with(dir)));
+    let hidden = home
+        .as_ref()
+        .and_then(|home| new.strip_prefix(home).ok()?.components().next())
+        .is_some_and(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."));
+    // This needs a `from` in one of the two, not above them.
+    let own_part = (inside(&source, &home) || inside(&source, &configs))
+        && physical(path).starts_with(physical(from));
+    (hidden || inside(&new, &configs)) && !own_part
+}
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
 pub fn check_placement(path: &Path) -> Result<()> {
     let Ok(base) = config_home() else {
         return Ok(());
     };
-    // Some filesystems ignore case, also in names that do not exist yet.
-    let real = |path: &Path| PathBuf::from(physical(path).to_string_lossy().to_lowercase());
-    let new = real(path);
+    let new = folded(path);
     let own = base.join("forgemap");
     for (dir, reserved) in [
-        (&own, real(&own).starts_with(&new)),
-        (&own.join("git"), overlap(&real(&own.join("git")), &new)),
-        (&base.join("git"), overlap(&real(&base.join("git")), &new)),
+        (&own, folded(&own).starts_with(&new)),
+        (&own.join("git"), overlap(&folded(&own.join("git")), &new)),
+        (&base.join("git"), overlap(&folded(&base.join("git")), &new)),
     ] {
         ensure!(
             !reserved,
@@ -426,6 +451,23 @@ impl Loaded {
             dir,
             source,
         })
+    }
+    /// Whether this is the user-level config or one that the user named. Walking up from
+    /// the user-level directory finds the user-level config too.
+    fn is_own(&self) -> bool {
+        matches!(self.source, "flag" | "env" | "global")
+            || global_dir().is_ok_and(|dir| physical(&dir) == physical(&self.dir))
+    }
+    /// Call this before this config gives a checkout a new place.
+    pub fn check_placement(&self, path: &Path) -> Result<()> {
+        check_placement(path)?;
+        ensure!(
+            self.is_own() || !enters_settings(path, &self.dir),
+            "Cannot put a checkout at {}: only your user-level config, --config or FORGEMAP_CONFIG \
+             can place checkouts in hidden folders of your home directory or in your config directory",
+            path.display()
+        );
+        Ok(())
     }
     /// The global root. A forge may override it, so use `forge_dir` to find repositories.
     pub fn root(&self) -> Result<PathBuf> {
