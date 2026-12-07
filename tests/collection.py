@@ -2531,6 +2531,20 @@ exec git-upload-pack '{self.root}/served'""")
                 for line in lines:
                     self.assertTrue(line.startswith(expected), line)
 
+    def test_batch_clone_locates_unresolved_arguments_without_printing_them(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", 'git init -q "$4"')
+        for mode in ([], ["--sequential"]):
+            with self.subTest(mode=mode):
+                out = self.cli(
+                    "clone", "team/ok", "https://me:secret@unknown.example/team/a", "broken",
+                    *mode, code=1,
+                )
+                self.assertRegex(out.stderr, r"(?m)^Repository argument 2: .+")
+                self.assertRegex(out.stderr, r"(?m)^Repository argument 3: .+")
+                self.assertNotIn("secret", out.stderr)
+                self.assertIn("2 clone(s) failed", out.stderr)
+
     def test_layout_validation_reports_unowned_and_overdeep_markers(self):
         self.tool("gh", "exit 0")
         (self.root / "comGithub/orphan/.git").mkdir(parents=True)

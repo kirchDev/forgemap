@@ -664,10 +664,9 @@ pub fn clone_repos(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
                     match &targets[i] {
-                        Some(repo) if mode != CloneMode::Single => {
-                            eprintln!("{}: {e}", repo.qualified())
-                        }
-                        _ => eprintln!("{e}"),
+                        _ if mode == CloneMode::Single => eprintln!("{e}"),
+                        Some(repo) => eprintln!("{}: {e}", repo.qualified()),
+                        None => eprintln!("Repository argument {}: {e}", i + 1),
                     }
                 }
                 (i, result)
