@@ -12,6 +12,7 @@ const RELEASE_KEY_FILE: &str = include_str!("../minisign.pub");
 
 const API: &str = "https://api.github.com/repos/kirchDev/forgemap";
 const DOWNLOADS: &str = "https://github.com/kirchDev/forgemap/releases/download";
+const TAP: &str = "https://raw.githubusercontent.com/kirchDev/homebrew-tap/main";
 /// How long asking for the latest version may take, redirects included.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long downloading an archive, its SHA256SUMS and its signature may
@@ -252,6 +253,23 @@ pub fn latest_version(source: &str) -> Result<String, Failure> {
             .and_then(crate::version::release_version)
             .map(str::to_owned)
             .ok_or_else(|| Failure::Network("the registry named no release version".into()));
+    }
+    if source == "homebrew" {
+        let url = format!("{}/Formula/forgemap.rb", base("FORGEMAP_TAP_URL", TAP));
+        let body = get(
+            &agent(),
+            &url,
+            "text/plain",
+            METADATA_LIMIT,
+            Instant::now() + LOOKUP_TIMEOUT,
+        )?;
+        // Homebrew reads the formula's version from its download URLs too.
+        return String::from_utf8_lossy(&body)
+            .split_once(&format!("{DOWNLOADS}/v"))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .and_then(|(version, _)| crate::version::release_version(version))
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::Network(format!("{url} named no release version")));
     }
     let url = format!("{}/releases/latest", base(API_VAR, API));
     let body = get(

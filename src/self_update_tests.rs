@@ -252,6 +252,21 @@ impl Fixture {
         fixture
     }
 
+    /// A Homebrew keg with the links `brew` makes for it, the way it lays out any prefix.
+    fn homebrew() -> Self {
+        let mut fixture = Self::new(&format!("brew/Cellar/forgemap/{VERSION}/bin/forgemap"));
+        fixture.link(
+            &format!("../Cellar/forgemap/{VERSION}"),
+            "brew/opt/forgemap",
+        );
+        fixture.link(
+            &format!("../Cellar/forgemap/{VERSION}/bin/forgemap"),
+            "brew/bin/forgemap",
+        );
+        fixture.path.push(fixture.root.join("brew/bin"));
+        fixture
+    }
+
     /// Directories are 0755 under any umask: the updater refuses shared ones.
     fn dir(&self, path: &str) {
         fs::DirBuilder::new()
@@ -314,6 +329,7 @@ impl Fixture {
             .env("FORGEMAP_API_URL", server)
             .env("FORGEMAP_REGISTRY", server)
             .env("FORGEMAP_DOWNLOAD_URL", server)
+            .env("FORGEMAP_TAP_URL", server)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&self.root)
             .stdin(Stdio::null());
@@ -740,6 +756,175 @@ fn a_manager_that_keeps_the_old_version_is_reported() {
         "{}",
         stderr(&output)
     );
+}
+
+const BREW_COMMAND: &str = "brew update && brew upgrade kirchdev/tap/forgemap";
+const BREW_QUERY: &str = "--prefix kirchdev/tap/forgemap";
+
+/// The tap's formula for `version`, with the lines the updater has to pick it out of.
+fn formula(version: &str) -> Reply {
+    let url = format!("https://github.com/kirchDev/forgemap/releases/download/v{version}");
+    Reply::Body(
+        format!(
+            "class Forgemap < Formula\n  homepage \"https://github.com/kirchDev/forgemap\"\n  on_macos do\n    url \"{url}/forgemap-aarch64-apple-darwin.tar.gz\"\n  end\n  on_linux do\n    url \"{url}/forgemap-x86_64-unknown-linux-musl.tar.gz\"\n  end\nend\n"
+        )
+        .into_bytes(),
+    )
+}
+
+const FORMULA_PATH: &str = "/Formula/forgemap.rb";
+
+/// `brew upgrade` as Homebrew does it: a new keg, the links moved to it, the old keg removed.
+fn brew_upgrades_to(fixture: &Fixture, version: &str) {
+    fixture.write("next", &program(version));
+    fixture.manager(
+        "brew",
+        BREW_QUERY,
+        "brew/opt/forgemap",
+        &format!(
+            "if [ \"$1\" = upgrade ]; then echo \"ask=$HOMEBREW_NO_ASK\" >> manager.log; /bin/mkdir -p brew/Cellar/forgemap/{version}/bin && /bin/mv next brew/Cellar/forgemap/{version}/bin/forgemap && /bin/rm -r brew/Cellar/forgemap/{VERSION} brew/opt/forgemap && /bin/ln -s ../Cellar/forgemap/{version} brew/opt/forgemap; fi"
+        ),
+    );
+}
+
+#[test]
+fn a_homebrew_install_is_updated_by_brew() {
+    let fixture = Fixture::homebrew();
+    brew_upgrades_to(&fixture, LATEST);
+    let release = Release::new();
+    let mut replies = release.publish();
+    replies.insert(FORMULA_PATH.into(), formula(LATEST));
+    let (server, requests) = serve(replies);
+
+    let offline = fixture.run("--print", "http://127.0.0.1:9", &release.key);
+    assert!(String::from_utf8_lossy(&offline.stdout).contains(BREW_COMMAND));
+    let found = report(&fixture.run("--json", &server, &release.key));
+    assert_eq!(found["install"]["kind"], "homebrew");
+    assert_eq!(found["command"], BREW_COMMAND);
+    assert_eq!(found["blocked"], Value::Null);
+    assert_eq!(found["latest"], LATEST);
+    assert!(fixture.manager_calls().is_empty());
+
+    let output = fixture.run("--yes", &server, &release.key);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fixture.manager_calls(),
+        [
+            "brew --prefix kirchdev/tap/forgemap",
+            "brew update",
+            "brew upgrade kirchdev/tap/forgemap",
+            "ask=1"
+        ]
+    );
+    assert_eq!(*requests.lock().unwrap(), [FORMULA_PATH, FORMULA_PATH]);
+}
+
+#[test]
+fn a_tap_updated_after_the_lookup_is_no_failure() {
+    let fixture = Fixture::homebrew();
+    brew_upgrades_to(&fixture, "1.2.0");
+    let release = Release::new();
+    let mut replies = release.publish();
+    replies.insert(FORMULA_PATH.into(), formula(LATEST));
+    let (server, _) = serve(replies);
+
+    let output = fixture.run("--yes", &server, &release.key);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Updated forgemap to v1.2.0."));
+}
+
+#[test]
+fn a_release_the_tap_does_not_carry_yet_is_no_homebrew_update() {
+    let fixture = Fixture::homebrew();
+    let release = Release::new();
+    let mut replies = release.publish();
+    replies.insert(FORMULA_PATH.into(), formula(VERSION));
+    let (server, _) = serve(replies);
+
+    let output = fixture.run("--yes", &server, &release.key);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("is up to date"));
+    fixture.assert_untouched("tap lag");
+}
+
+#[test]
+fn a_homebrew_update_needs_brew_on_the_path() {
+    let fixture = Fixture::homebrew();
+    let release = Release::new();
+    let mut replies = release.publish();
+    replies.insert(FORMULA_PATH.into(), formula(LATEST));
+    let (server, _) = serve(replies);
+
+    let output = fixture.run("--yes", &server, &release.key);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Could not run brew"));
+    fixture.assert_untouched("no brew");
+}
+
+#[test]
+fn a_failed_homebrew_update_leaves_the_keg_untouched() {
+    let no_version = Reply::Body(b"class Forgemap < Formula\nend\n".to_vec());
+    let cases = [
+        (
+            "no version",
+            no_version,
+            "brew/opt/forgemap",
+            "exit 0",
+            "named no release",
+            1,
+        ),
+        (
+            "other prefix",
+            formula(LATEST),
+            "other",
+            "exit 0",
+            "owns a different install",
+            1,
+        ),
+        (
+            "brew update",
+            formula(LATEST),
+            "brew/opt/forgemap",
+            "exit 3",
+            "",
+            3,
+        ),
+        (
+            "pinned",
+            formula(LATEST),
+            "brew/opt/forgemap",
+            "exit 0",
+            "may be pinned",
+            1,
+        ),
+    ];
+    for (case, reply, prefix, act, message, code) in cases {
+        let fixture = Fixture::homebrew();
+        // A receipt does not turn a keg into a standalone install.
+        fs::hard_link(&fixture.binary, fixture.binary.with_file_name(RECEIPT)).unwrap();
+        // Another Homebrew's forgemap, which the `brew` on PATH may answer for.
+        fixture.write("other/bin/forgemap", &program(LATEST));
+        fixture.manager("brew", BREW_QUERY, prefix, act);
+        let release = Release::new();
+        let mut replies = release.publish();
+        replies.insert(FORMULA_PATH.into(), reply);
+        let (server, requests) = serve(replies);
+
+        let output = fixture.run("--yes", &server, &release.key);
+
+        assert_eq!(output.status.code(), Some(code), "{case}");
+        assert!(
+            stderr(&output).contains(message),
+            "{case}: {}",
+            stderr(&output)
+        );
+        assert_eq!(*requests.lock().unwrap(), [FORMULA_PATH], "{case}");
+        fixture.assert_untouched(case);
+    }
 }
 
 #[test]
