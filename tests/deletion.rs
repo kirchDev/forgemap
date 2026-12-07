@@ -384,6 +384,132 @@ fn nested_checkouts_block_deletion_but_registered_worktrees_do_not() {
 }
 
 #[test]
+fn bare_repositories_block_deletion_and_cleanup() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
+    f.publish(&repo);
+    let topic = repo.join(".worktrees/topic");
+    let external = f.dir.path().join("external");
+    for tree in [&topic, &external] {
+        let path = tree.to_str().unwrap();
+        f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+    }
+    for (root, dir) in [
+        (&repo, repo.join("vendor/deep/tool.git")),
+        (&repo, repo.join("vendor")),
+        (&repo, topic.join("vendor/tool")),
+        (&external, external.join("vendor/tool")),
+        (&repo, repo.join(".git/backup/tool.git")),
+    ] {
+        f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
+        f.assert_kept(&nested(root, &dir), &INCLUDE_ALL);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    let hidden = repo.join(".git/backup/tool");
+    f.local_checkout(&hidden);
+    f.assert_kept(&nested(&repo, &hidden), &INCLUDE_ALL);
+    fs::remove_dir_all(hidden).unwrap();
+
+    // Git accepts symbolic links for the folders of a repository.
+    let linked = repo.join("vendor/linked");
+    let store = f.dir.path().join("store");
+    f.git(&repo, &["init", "-q", "--bare", linked.to_str().unwrap()]);
+    fs::rename(linked.join("objects"), &store).unwrap();
+    std::os::unix::fs::symlink(&store, linked.join("objects")).unwrap();
+    f.assert_kept(&nested(&repo, &linked), &INCLUDE_ALL);
+}
+
+#[test]
+fn removing_a_worktree_keeps_a_bare_repository_inside_it() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "vendor/\n").unwrap();
+    f.publish(&repo);
+    let external = f.dir.path().join("external");
+    let path = external.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+    let bare = external.join("vendor/tool");
+    f.git(&repo, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    fs::write(f.dir.path().join("forgemap.config.json"), "{}").unwrap();
+    let remove = || {
+        f.command(env!("CARGO_BIN_EXE_forgemap"))
+            .args(["worktree", "remove", path, "--yes"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let out = remove();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&nested(&external, &bare)), "{err}");
+    assert!(bare.is_dir());
+    fs::remove_dir_all(bare).unwrap();
+    let out = remove();
+    assert!(
+        out.status.success() && !external.exists(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn committed_bare_repositories_block_only_with_local_changes() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "*.local\n").unwrap();
+    let data = repo.join("tests/[data]/sample.git");
+    f.git(&repo, &["init", "-q", "--bare", data.to_str().unwrap()]);
+    for dir in ["objects", "refs"] {
+        fs::write(data.join(dir).join("keep"), "").unwrap();
+    }
+    f.publish(&repo);
+
+    let local = data.join("objects/pack.local");
+    fs::write(&local, "").unwrap();
+    f.assert_kept(&nested(&repo, &data), &INCLUDE_ALL);
+    fs::remove_file(local).unwrap();
+    let head = fs::read(data.join("HEAD")).unwrap();
+    fs::write(data.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+    f.assert_kept(&nested(&repo, &data), &INCLUDE_ALL);
+    fs::write(data.join("HEAD"), head).unwrap();
+
+    let delete = f.cli(&["delete", "github:tools/parent", "--yes"]);
+    let err = String::from_utf8_lossy(&delete.stderr);
+    assert!(delete.status.success() && !repo.exists(), "{err}");
+}
+
+#[test]
+fn the_data_of_a_repository_never_blocks_its_own_deletion() {
+    let f = Fixture::new();
+    let repo = f.repo("parent");
+    fs::write(repo.join(".gitignore"), "/cache/\n/.worktrees/\n").unwrap();
+    f.publish(&repo);
+    // Branches can be named like the parts of a repository.
+    for name in ["HEAD", "objects/a", "refs/a"] {
+        let name = format!("topic/{name}");
+        f.git(&repo, &["branch", &name]);
+        f.git(
+            &repo,
+            &["update-ref", &format!("refs/remotes/origin/{name}"), "main"],
+        );
+    }
+    let topic = repo.join(".worktrees/topic");
+    let path = topic.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+    f.git(&topic, &["update-ref", "refs/worktree/mark", "HEAD"]);
+    // These are parts of a repository, but none is complete.
+    fs::create_dir_all(repo.join("cache/a/objects")).unwrap();
+    fs::create_dir_all(repo.join("cache/a/refs")).unwrap();
+    fs::create_dir_all(repo.join("cache/b/objects")).unwrap();
+    fs::write(repo.join("cache/b/HEAD"), "").unwrap();
+    fs::write(repo.join("cache/b/refs"), "").unwrap();
+
+    let delete = f.cli(&["delete", "github:tools/parent", "--yes"]);
+    let err = String::from_utf8_lossy(&delete.stderr);
+    assert!(delete.status.success() && !repo.exists(), "{err}");
+}
+
+#[test]
 fn a_checkout_that_appears_before_removal_blocks_it() {
     let f = Fixture::new();
     let repo = f.repo("parent");
