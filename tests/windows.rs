@@ -638,6 +638,96 @@ fn profiles_are_not_written_where_others_can_change_them() {
 }
 
 #[test]
+fn profiles_that_would_share_a_file_are_refused() {
+    let f = Fixture::new();
+    for (profiles, message) in [
+        (
+            r#""Work":{"user.name":"a"},"work":{"user.name":"b"}"#,
+            "differ only in case",
+        ),
+        (r#""nul":{"user.name":"a"}"#, "Invalid profile name nul"),
+        (r#""Con.x":{"user.name":"a"}"#, "Invalid profile name Con.x"),
+    ] {
+        f.config(&format!(r#"{{"root":"~/code","profiles":{{{profiles}}}}}"#));
+        let error = f.fails(&["profile", "apply", "--yes"]);
+        assert!(error.contains(message), "{error}");
+        assert!(!f.config_file().with_file_name("git").exists());
+        assert!(!f.home.join(".gitconfig").exists());
+    }
+}
+
+/// Git compares the folder of a checkout without regard to case here.
+#[test]
+fn profile_show_agrees_with_git_about_the_case_of_a_namespace() {
+    let f = Fixture::new();
+    f.config(
+        r#"{"root":"~/code","profiles":{"One":{"user.name":"One"},"Two":{"user.name":"Two"}},"forges":{"github":{"type":"github","host":"github.com","dir":"ComGithub","profile":"One","namespaces":{"Team":{"profile":"Two"}}}}}"#,
+    );
+    let repo = f.repo("team/tool");
+    f.cli(&["profile", "apply", "--yes"]);
+    let mut name = f.command("git");
+    name.current_dir(&repo).args(["config", "user.name"]);
+    assert_eq!(text(&mut name, 0).0, "Two\n");
+    let show = text(f.forgemap().current_dir(&repo).args(["profile", "show"]), 0);
+    assert!(show.0.starts_with("Profile Two\n"), "{show:?}");
+    assert!(!show.0.contains("Profile One"), "{show:?}");
+
+    // An exception follows the active files too.
+    let mut set = f.forgemap();
+    text(
+        set.current_dir(&repo)
+            .args(["profile", "set", "One", "team/tool"]),
+        0,
+    );
+    assert_eq!(text(&mut name, 0).0, "One\n");
+    let config = fs::read_to_string(f.config_file()).unwrap();
+    f.config(&config.replace(r#""user.name":"One""#, r#""user.name":"Changed""#));
+    f.cli(&["profile", "apply", "--yes"]);
+    assert_eq!(text(&mut name, 0).0, "Changed\n");
+}
+
+/// The server accepts the connection and never says anything.
+#[test]
+fn a_silent_ssh_server_does_not_hang_parallel_clones() {
+    let f = Fixture::new();
+    f.config(
+        r#"{"root":"~/code","defaultForge":"plain","forges":{"plain":{"type":"git","host":"git.example","dir":"plain"}}}"#,
+    );
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    f.tool(
+        "ssh",
+        &format!(
+            r#"exec /usr/bin/ssh -F /dev/null -oHostName=127.0.0.1 -p {port} "$@" 2>> "$HOME/ssh-errors""#
+        ),
+    );
+    // `cmd/git.exe` would put its own ssh in front.
+    let core = text(f.command("git").arg("--exec-path"), 0).0;
+    let system = Path::new(core.trim()).ancestors().nth(2).unwrap();
+    let mut path = vec![f.dir.path().join("tools"), native(system.join("bin"))];
+    path.push(native(system.parent().unwrap().join("usr/bin")));
+    let start = std::time::Instant::now();
+    let mut clone = f.forgemap();
+    clone
+        .env("PATH", env::join_paths(path).unwrap())
+        .env("MSYSTEM", system.file_name().unwrap().to_ascii_uppercase())
+        .args(["clone", "team/a", "team/b"]);
+    let mut child = clone.spawn().unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed().as_secs() > 60 {
+            // Ends the ssh processes as well.
+            drop(server);
+            let _ = child.kill();
+            panic!("The clones still wait");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    let errors = fs::read_to_string(f.home.join("ssh-errors")).unwrap();
+    assert_eq!(errors.matches("timed out").count(), 2, "{errors}");
+}
+
+#[test]
 fn exec_does_not_wait_for_a_background_process() {
     let f = Fixture::new();
     f.repo("team/tool");

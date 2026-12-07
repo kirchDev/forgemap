@@ -3978,8 +3978,7 @@ exec git-upload-pack '{self.root}/served'""")
         lines = calls()
         self.assertEqual(len(lines), 3)
         for line in lines:
-            # Git for Windows needs no option for this: its ssh obeys SSH_ASKPASS_REQUIRE.
-            self.assertRegex(line, r"^ssh force " if WINDOWS else r"^ssh force .*BatchMode=yes")
+            self.assertRegex(line, r"^ssh force .*BatchMode=yes")
 
         self.cli("clone", "team/c", "team/d", "--sequential")
         for line in calls():
@@ -4016,7 +4015,7 @@ exec git-upload-pack '{self.root}/served'""")
             ("global", ssh, {}, "my-ssh force -i work "),
             ("program", "", {"GIT_SSH": "my-ssh"}, "my-ssh force "),
             ("include", include, {}, "my-ssh force -i work "),
-            ("elsewhere", include, {}, "ssh force " if WINDOWS else "ssh force -oBatchMode=yes -oConnectTimeout=5 "),
+            ("elsewhere", include, {}, "ssh force -oBatchMode=yes -oConnectTimeout=5 "),
             ("injected", "", injected, "my-ssh force -i work "),
             ("both", ssh, {"GIT_SSH": "other-ssh"}, "my-ssh force -i work "),
         ):
@@ -4030,7 +4029,7 @@ exec git-upload-pack '{self.root}/served'""")
                 for line in lines:
                     self.assertTrue(line.startswith(expected), line)
 
-    @unittest.skipIf(WINDOWS, "Windows needs no SSH program of its own")
+    @unittest.skipIf(WINDOWS, "Windows has no file modes")
     def test_parallel_clone_keeps_its_ssh_program_private_under_any_umask(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
             "defaultForge": "plain",

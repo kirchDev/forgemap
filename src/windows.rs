@@ -860,16 +860,23 @@ pub fn quoted(path: &Path) -> String {
     format!("\"{}\"", path.display())
 }
 
-/// A private SSH program for parallel clones. Git for Windows needs none: the settings
-/// of `refuse_prompts` already make its ssh fail instead of asking.
-pub fn ssh_program(_command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
-    None
-}
-
-/// The folder that the generated Git rules name for the profiles of `stage`. Symbolic
-/// links need a privilege on Windows, so the active files have a fixed place.
-pub fn profile_dir<'a>(_stage: &'a Path, current: &'a Path) -> &'a Path {
-    current
+/// A private SSH program for parallel clones, or none if it cannot be used.
+pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::tempdir().ok()?;
+    let path = private_dir(dir.path()).ok()?;
+    // Git starts a script with the shell that comes with it. Plain ssh still works
+    // without that shell.
+    let git = tool("git", &env::var_os("PATH")?);
+    let probe = Command::new(git)
+        .args(["-c", "alias.forgemap-probe=!exit 0", "forgemap-probe"])
+        .current_dir(&path)
+        .output();
+    if !probe.is_ok_and(|out| out.status.success()) {
+        return None;
+    }
+    let program = path.join("ssh");
+    fs::write(&program, format!("#!/bin/sh\nexec {command} \"$@\"\n")).ok()?;
+    Some((dir, program))
 }
 
 /// The folder that the active Git rules name.
