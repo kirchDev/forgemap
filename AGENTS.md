@@ -20,7 +20,7 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
 
 ## Platforms
 
-- **Platform differences live in `src/unix.rs` and `src/windows.rs`**, which offer the same functions as `platform`. Use `platform::canonicalize` and `platform::current_dir`, never the ones of `std`, or `\\?\` paths reach Git and the output.
+- **Platform differences live in `src/unix.rs` and `src/windows.rs`**, which offer the same functions as `platform`. Use `platform::canonicalize`, never the one of `std`, or `\\?\` paths reach Git and the output.
 - Where Unix checks owner and mode, Windows checks the access list. A check that cannot be made refuses.
 
 ## Config
