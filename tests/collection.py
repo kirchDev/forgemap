@@ -18,21 +18,28 @@ import unittest
 
 WINDOWS = os.name == "nt"
 BASH = "bash"
+GIT = "git"
 if WINDOWS:
     # System32 can hold a bash.exe that starts WSL.
     # <install>/<system>/libexec/git-core, where the system is mingw64 or a newer one.
     GIT_SYSTEM = Path(subprocess.check_output(["git", "--exec-path"], text=True).strip()).parents[1]
     GIT_HOME = GIT_SYSTEM.parent
+    # The git.exe on PATH would prefer its own ssh to the double.
+    GIT = str(GIT_SYSTEM / "bin/git.exe")
     BASH = str(GIT_HOME / "usr/bin/bash.exe")
     # Shell scripts must not get Windows line endings.
     Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
 
-    def make_writable(function, path, _error):
-        os.chmod(path, 0o600)
-        function(path)
+    def rmtree(path, ignore_errors=False, remove=shutil.rmtree):
+        """Git makes its objects read-only, and Windows does not delete such files."""
+        def make_writable(function, path, _error):
+            os.chmod(path, 0o600)
+            function(path)
 
-    # Git makes its objects read-only, and Windows does not delete such files.
-    shutil.rmtree = functools.partial(shutil.rmtree, onexc=make_writable)
+        if os.path.exists(path) or not ignore_errors:
+            remove(path, onexc=make_writable)
+
+    shutil.rmtree = rmtree
 
 # The shell of Git for Windows has paths of its own. Show those that forgemap sees.
 TOOL_PATHS = """[ -z "$HOME" ] || HOME=$(cygpath -m "$HOME")
@@ -126,7 +133,7 @@ class Collection(unittest.TestCase):
         (self.tools / f"forgemap{suffix}").symlink_to(os.environ["FORGEMAP_FIXTURE_BINARY"])
 
     def git(self, repo, *args):
-        return subprocess.check_output(["git", "-C", repo, *args], env=self.env, text=True).strip()
+        return subprocess.check_output([GIT, "-C", repo, *args], env=self.env, text=True).strip()
 
     def repo(self, path, origin=None):
         p = self.root / path
@@ -1470,14 +1477,14 @@ exec /usr/bin/git "$@\"""")
         self.env["VISUAL"] = r"""'my editor' --title "a \"b\"" c\ d '$HOME;' """
         if WINDOWS:
             # A backslash separates folders there, so it escapes nothing.
-            self.env["VISUAL"] = """'my editor' --title 'a "b"' "c d" '$HOME;' """
+            self.env["VISUAL"] = """'my editor' --title "a 'b'" "c d" '$HOME;' """
         self.env["EDITOR"] = "other"
         for args, cwd, target in [(("team/project",), None, repo), (("proj",), None, repo), ((), linked, linked)]:
             with self.subTest(args=args):
                 edited.unlink(missing_ok=True)
                 self.assertEqual(self.cli("open", "--editor", *args, cwd=cwd).stdout, "from-editor\n")
                 self.assertEqual(edited.read_text().splitlines(),
-                                 ["--title", 'a "b"', "c d", "$HOME;", str(target)])
+                                 ["--title", "a 'b'" if WINDOWS else 'a "b"', "c d", "$HOME;", str(target)])
         report = self.cli("open", "--editor", "team/project", "--format=json")
         self.assertEqual(json.loads(report.stdout), {"opened": str(repo)})
         self.assertIn("from-editor", report.stderr)
@@ -1613,7 +1620,7 @@ exec /usr/bin/git "$@\"""")
                 # An exact lookup does not depend on the other forge.
                 for query in ("team/tool", "hub:team/tool", str(kept)):
                     self.assertEqual(self.cli("path", "--cloned", query).stderr, "")
-                self.assertIn(problem, self.cli("validate", "--json", code=1).stdout)
+                self.assertIn(json.dumps(problem)[1:-1], self.cli("validate", "--json", code=1).stdout)
                 self.assertIn(problem, self.cli("clone", "work:team/new", code=1).stderr)
                 self.assertFalse((self.root / "disk").is_dir())
             (self.root / "disk").write_text("")
@@ -2225,7 +2232,11 @@ forges:
         json.loads(self.cli("validate", "--fix", "--agents", "--yes", "--json").stdout)
         self.assertEqual(json.loads(session.read_text())["projects"], {str(new): {"value": 1}})
         self.assertEqual(self.git(new / ".worktrees/work", "branch", "--show-current"), "work")
-        self.assertIn((new / ".worktrees/work").as_posix(), self.git(new, "worktree", "list"))
+        listed, expected = self.git(new, "worktree", "list"), (new / ".worktrees/work").as_posix()
+        if WINDOWS:
+            # Git keeps a recorded path that differs only in case.
+            listed, expected = listed.casefold(), expected.casefold()
+        self.assertIn(expected, listed)
 
     def test_validate_preserves_occupied_destinations_and_skips_linked_worktrees(self):
         old = self.repo("comGithub/team/original", "git@github.com:team/target.git")
@@ -2743,7 +2754,8 @@ git -C "$dir" remote set-url origin "https://{host}/$slug.git"
                     self.assertIn(f"{forge}:new/app", out.stderr)
                     self.assertFalse(repos.exists())
         # A client that cannot start says nothing about the branch.
-        (self.tools / "glab").rename(self.tools / "off")
+        glab = "glab.exe" if WINDOWS else "glab"
+        (self.tools / glab).rename(self.tools / "off")
         out = self.cli("clone", "lab:new/app", "--branch", "main", code=1)
         self.assertNotIn("branch", out.stderr)
         self.assertFalse(repos.exists())
@@ -2874,7 +2886,7 @@ exec git-upload-pack "{served}/${{name%%.git*}}" """)
         self.cli("clone", "hub:team/app", "--submodules")
         self.git(path, "remote", "set-url", "origin", "https://github.com/team/renamed.git")
         out = self.cli("move", "hub:team/app", "--no-remote-check", code=1)
-        self.assertIn(f"{path} contains nested checkout {path}/lib", out.stderr)
+        self.assertIn(f"{path} contains nested checkout {path / 'lib'}", out.stderr)
         self.assertTrue((path / "lib/inner/.git").is_file())
         self.assertFalse((repos / "hub/team/renamed").exists())
 
@@ -3803,11 +3815,11 @@ fi""",
         self.assertIn("Use type: git", result.stderr)
         self.assertEqual(
             (self.home / "gh-args").read_text().splitlines(),
-            [f"repo clone team/missing {self.root}/github/team/missing"],
+            [f"repo clone team/missing {self.root / 'github/team/missing'}"],
         )
         self.assertEqual(
             (self.home / "git-args").read_text().strip(),
-            f"clone git@code.example:team/tool.git {self.root}/git/team/tool",
+            f"clone git@code.example:team/tool.git {self.root / 'git/team/tool'}",
         )
         self.cli("clone", "--https", "plain:team/https")
         self.cli("clone", "--ssh", "hub:team/ssh", code=1)
@@ -3965,7 +3977,8 @@ exec git-upload-pack '{self.root}/served'""")
         lines = calls()
         self.assertEqual(len(lines), 3)
         for line in lines:
-            self.assertRegex(line, r"^ssh force .*BatchMode=yes")
+            # Git for Windows needs no option for this: its ssh obeys SSH_ASKPASS_REQUIRE.
+            self.assertRegex(line, r"^ssh force " if WINDOWS else r"^ssh force .*BatchMode=yes")
 
         self.cli("clone", "team/c", "team/d", "--sequential")
         for line in calls():
@@ -4002,7 +4015,7 @@ exec git-upload-pack '{self.root}/served'""")
             ("global", ssh, {}, "my-ssh force -i work "),
             ("program", "", {"GIT_SSH": "my-ssh"}, "my-ssh force "),
             ("include", include, {}, "my-ssh force -i work "),
-            ("elsewhere", include, {}, "ssh force -oBatchMode=yes -oConnectTimeout=5 "),
+            ("elsewhere", include, {}, "ssh force " if WINDOWS else "ssh force -oBatchMode=yes -oConnectTimeout=5 "),
             ("injected", "", injected, "my-ssh force -i work "),
             ("both", ssh, {"GIT_SSH": "other-ssh"}, "my-ssh force -i work "),
         ):
@@ -4526,7 +4539,8 @@ exec git-upload-pack "{served}" """)
             "lab": {"type": "gitlab", "host": "lab.example", "dir": "lab", "aliases": ["lab-ssh"]},
         }}))
         for name in ("gh", "glab"):
-            self.tool(name, 'git init -q "$4" && git -C "$4" remote add origin "$(cat "$HOME/stored")"')
+            # `git remote add` can change a backslash on Windows.
+            self.tool(name, 'git init -q "$4" && git -C "$4" config remote.origin.url "$(cat "$HOME/stored")"')
         for address, path, stored, accepted in (
             ("git@hub-ssh:team/api.git", "hub/team/api", "https://github.com/Team/API.git", True),
             ("git@hub-ssh:team/api.git", "hub/team/api", "git@github.com:team/api.git", True),
