@@ -3406,6 +3406,81 @@ exec /usr/bin/git "$@"
         self.git(local, "remote", "set-url", "origin", self.root / "missing-upstream")
         self.assertIn("Failed to sync", self.cli("sync", code=1).stderr)
 
+    def test_exec_runs_in_every_selected_main_checkout(self):
+        a = self.repo("comGithub/team/a")
+        b = self.repo("comGithub/team/b")
+        self.repo("comGithub/other/c")
+        self.git(a, "worktree", "add", "-qb", "topic", self.root / "comGithub/team/linked")
+        self.tool("show", """printf '%s|' "$PWD" "$@"; cat; echo note >&2""")
+        # A caller such as a Git hook must not redirect Git in the selected checkouts.
+        self.env["GIT_DIR"] = str(self.root / "elsewhere")
+        out = self.cli("exec", "--filter", "team", "--", "show", "$HOME *", "--format", "json")
+        self.assertEqual(out.stdout, (
+            f"==> github:team/a <==\n{a}|$HOME *|--format|json|\n"
+            f"==> github:team/b <==\n{b}|$HOME *|--format|json|\n"
+        ))
+        self.assertEqual(out.stderr, "github:team/a: note\ngithub:team/b: note\n")
+        rows = json.loads(self.cli("exec", "--query", "team/b", "--format", "json", "--",
+                                   "git", "rev-parse", "--show-toplevel").stdout)
+        self.assertEqual(rows, [{"slug": "github:team/b", "path": str(b), "stdout": f"{b}\n",
+                                 "stderr": "", "exitCode": 0, "error": None}])
+        self.assertIn("exitCode: 0", self.cli("exec", "--format", "yaml", "--", "true").stdout)
+
+    def test_exec_continues_after_failures_and_reports_them(self):
+        for name in "abcd":
+            self.repo(f"comGithub/team/{name}")
+        self.tool("change", """touch changed
+case "$PWD" in
+    */a) echo broken >&2; rm -rf ../c; exit 3 ;;
+    */b) kill -9 $$ ;;
+esac
+printf done""")
+        out = self.cli("exec", "--format", "json", "--", "change", code=1)
+        rows = json.loads(out.stdout)
+        self.assertEqual([(r["slug"][-1], r["exitCode"], r["stdout"], r["stderr"]) for r in rows], [
+            ("a", 3, "", "broken\n"), ("b", None, "", ""), ("c", None, "", ""), ("d", 0, "done", ""),
+        ])
+        self.assertIsNone(rows[0]["error"])
+        self.assertIn("signal", rows[1]["error"])
+        self.assertIn("Cannot resolve checkout", rows[2]["error"])
+        self.assertIsNone(rows[3]["error"])
+        self.assertIn("3 of 4", out.stderr)
+        self.assertTrue((self.root / "comGithub/team/a/changed").exists())
+
+        # The cached selection still holds the checkout that was removed.
+        out = self.cli("exec", "--", "change", code=1)
+        self.assertIn("github:team/a: broken\ngithub:team/a: Exited with code 3\n", out.stderr)
+        self.assertIn("github:team/c: Cannot resolve checkout", out.stderr)
+        self.assertTrue(out.stdout.endswith("==> github:team/d <==\ndone\n"))
+        missing = self.cli("exec", "--query", "team/d", "--", "no-such-program", code=1)
+        self.assertIn("Cannot run no-such-program", missing.stderr)
+
+    def test_exec_is_sequential_unless_concurrency_is_given(self):
+        for name in "abc":
+            self.repo(f"comGithub/team/{name}")
+        self.tool("alone", """mkdir "$HOME/running" || exit 1
+sleep 0.1
+rmdir "$HOME/running"
+""")
+        self.cli("exec", "--", "alone")
+        # The first checkout can only finish once the last one has run.
+        self.tool("meet", """case "$PWD" in
+    */a) n=0; until [ -e "$HOME/met" ]; do n=$((n+1)); [ $n -lt 200 ] || exit 1; sleep 0.05; done ;;
+    */c) touch "$HOME/met" ;;
+esac
+basename "$PWD"
+""")
+        out = self.cli("exec", "--concurrency", "2", "--", "meet")
+        self.assertEqual(out.stdout.splitlines()[1::2], ["a", "b", "c"])
+
+    def test_exec_accepts_an_empty_selection_and_requires_a_program(self):
+        self.repo("comGithub/team/a")
+        none = ("exec", "--query", "absent")
+        self.assertEqual(self.cli(*none, "--", "false").stdout, "")
+        self.assertEqual(json.loads(self.cli(*none, "--format", "json", "--", "false").stdout), [])
+        self.cli("exec", code=2)
+        self.cli("exec", "false", code=2)
+
 
 if __name__ == "__main__":
     unittest.main()

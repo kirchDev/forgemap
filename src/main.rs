@@ -5,6 +5,7 @@ mod create;
 use forgemap::config;
 mod delete;
 mod discovery;
+mod exec;
 mod fork;
 mod git;
 mod import;
@@ -50,6 +51,7 @@ fn run() -> Result<()> {
         "status" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "status"),
         "status" => git::statuses(&profile::load(a)?, a),
         "stats" => stats::run(&profile::load(a)?, a),
+        "exec" => exec::exec(&profile::load(a)?, a),
         "sync" => git::sync(&profile::load(a)?, a),
         "validate" => inspect::validate(&Loaded::load(a)?, a),
         "info" => inspect::info(a),

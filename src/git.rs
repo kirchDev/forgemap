@@ -10,7 +10,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
 };
 
 /// Read independent repository state concurrently while retaining scan order in reports.
@@ -54,8 +54,8 @@ pub fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U +
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-/// The worker limit shared by `sync` and batch clones.
-fn worker_limit(a: &ArgMatches) -> Result<usize> {
+/// The worker limit shared by `sync`, `exec` and batch clones.
+pub fn worker_limit(a: &ArgMatches) -> Result<usize> {
     if flag(a, "sequential") {
         return Ok(1);
     }
@@ -104,6 +104,22 @@ pub fn checkout_command(path: &Path) -> Result<Command> {
         path.display()
     );
     Ok(command())
+}
+
+/// Whether a checkout is a linked worktree. Fails if it is no checkout at all.
+pub fn is_linked(path: &Path) -> Result<bool> {
+    let dirs = checkout_bytes(
+        path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    // Only a main checkout prints the same line twice. A path can contain newlines.
+    let (dir, common) = dirs.split_at(dirs.len() / 2);
+    Ok(dir != common)
 }
 
 pub fn checkout_git(path: &Path, args: &[impl AsRef<OsStr>]) -> Result<String> {
@@ -177,37 +193,21 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
-/// Network commands must finish even when an SSH helper is hung. Temporary
-/// output files also avoid a full pipe blocking the child before it exits.
-pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
-    use std::{
-        io::{Read, Seek},
-        os::unix::process::CommandExt,
-        time::{Duration, Instant},
-    };
+/// Collect the output of a command without stdin. Files instead of pipes: a full
+/// pipe blocks the child, and a background process can hold one open after it exits.
+pub fn collect(
+    command: &mut Command,
+    wait: impl FnOnce(&mut Child) -> std::io::Result<ExitStatus>,
+) -> std::io::Result<Output> {
+    use std::io::{Read, Seek};
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break s;
-        }
-        if Instant::now() >= deadline {
-            // The unreaped child owns this group, including any ssh/credential helper.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            child.wait()?;
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let status = wait(&mut child)?;
     stdout.rewind()?;
     stderr.rewind()?;
     let mut out = Vec::new();
@@ -218,6 +218,31 @@ pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
         status,
         stdout: out,
         stderr: err,
+    })
+}
+
+/// Network commands must finish even when an SSH helper is hung.
+pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
+    use std::{
+        os::unix::process::CommandExt,
+        time::{Duration, Instant},
+    };
+    collect(command.process_group(0), |child| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                // The unreaped child owns this group, including any ssh/credential helper.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                child.wait()?;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     })
 }
 pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {

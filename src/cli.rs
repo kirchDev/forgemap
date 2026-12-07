@@ -1,5 +1,5 @@
 use clap::{Arg, ArgAction, Command, value_parser};
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 fn option(name: &'static str, help: &'static str) -> Arg {
     Arg::new(name).long(name).help(help)
 }
@@ -24,6 +24,7 @@ pub fn command() -> Command {
         .subcommand(create())
         .subcommand(completion())
         .subcommand(delete())
+        .subcommand(exec())
         .subcommand(fork())
         .subcommand(import())
         .subcommand(info())
@@ -273,6 +274,35 @@ fn stats() -> Command {
             .action(ArgAction::Append),
         )
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
+
+fn exec() -> Command {
+    Command::new("exec")
+        .about("Run a program in every cloned repo, without a shell")
+        .arg(
+            Arg::new("program")
+                .help("Program to run in each main checkout, with its arguments")
+                .last(true)
+                .required(true)
+                .num_args(1..)
+                .value_parser(value_parser!(OsString)),
+        )
+        .arg(option("concurrency", "Number of repos to run in at once").default_value("1"))
+        .arg(option("forge", "Restrict to a single forge alias"))
+        .arg(
+            option("filter", "Restrict to an owner or forge (repeatable)")
+                .action(ArgAction::Append),
+        )
+        .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
+        .arg(flag("cache", "Use the scanned-repos cache"))
+        .arg(flag("no-cache", "Disable cache").conflicts_with("cache"))
         .arg(
             option(
                 "config",
