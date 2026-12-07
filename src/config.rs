@@ -59,9 +59,26 @@ pub fn parse_web_base(value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+pub const AZURE_HOST: &str = "dev.azure.com";
+pub const AZURE_SSH_HOST: &str = "ssh.dev.azure.com";
+
 impl Forge {
     pub fn case_insensitive_slugs(&self) -> bool {
-        matches!(self.kind.as_str(), "github" | "gitlab")
+        matches!(self.kind.as_str(), "github" | "gitlab" | "azure-devops")
+    }
+    pub fn is_azure(&self) -> bool {
+        self.kind == "azure-devops"
+    }
+    /// Whether plain Git clones from this forge, without a forge CLI.
+    pub fn uses_git(&self) -> bool {
+        self.kind == "git" || self.is_azure()
+    }
+    pub fn ssh_host(&self) -> &str {
+        if self.is_azure() {
+            AZURE_SSH_HOST
+        } else {
+            self.host.split(':').next().unwrap()
+        }
     }
     pub fn profile_names(&self) -> impl Iterator<Item = &String> {
         self.profile.iter().chain(
@@ -111,6 +128,10 @@ impl Config {
     fn validate_forges(&self) -> Result<()> {
         let mut aliases = BTreeMap::new();
         for (key, forge) in &self.forges {
+            ensure!(
+                !forge.is_azure() || forge.host.eq_ignore_ascii_case(AZURE_HOST),
+                "Forge {key} has the type azure-devops, which needs the host {AZURE_HOST}"
+            );
             if let Some(base) = &forge.web_base {
                 parse_web_base(base).with_context(|| format!("Invalid webBase on forge {key}"))?;
             }
@@ -416,7 +437,11 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
             for field in ["type", "host", "dir", "protocol"] {
                 if let Some(v) = strarg(a, field) {
                     forge[field] = json!(v);
-                } else if tty && (field != "protocol" || forge["type"] == "git") {
+                } else if tty
+                    && (field != "protocol"
+                        || forge["type"] == "git"
+                        || forge["type"] == "azure-devops")
+                {
                     let current = forge[field].as_str().unwrap_or_default();
                     let v: String = dialoguer::Input::new()
                         .with_prompt(field)
@@ -440,6 +465,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                     Some("github") => "github.com",
                     Some("gitlab") => "gitlab.com",
                     Some("codeberg") => "codeberg.org",
+                    Some("azure-devops") => AZURE_HOST,
                     _ => bail!("Missing host. Pass --host."),
                 });
             }
@@ -451,7 +477,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
             ensure!(
                 matches!(
                     f.kind.as_str(),
-                    "github" | "gitlab" | "git" | "codeberg" | "gitea"
+                    "github" | "gitlab" | "git" | "azure-devops" | "codeberg" | "gitea"
                 ),
                 "Unknown forge type"
             );

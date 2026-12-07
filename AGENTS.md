@@ -15,6 +15,7 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
 - Forges dispatch by type in `src/git.rs`.
   - `github` → `gh`; `gitlab` → `glab`, **required, never a silent git fallback**, every call sets `GITLAB_HOST=<forge.host>`.
   - `git` → plain `git clone`, ssh unless `protocol: 'https'`; the fallback for GitLab-shaped remotes without `glab`.
+  - `azure-devops` → plain `git clone`; its address rules live in `azure_parts` in `src/layout.rs`. No listing, no `create`.
   - `gitea` / `codeberg` are typed but unimplemented — the adapter returns an error and points at `type: 'git'`.
 
 ## Config

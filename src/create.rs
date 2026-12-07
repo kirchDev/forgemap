@@ -14,13 +14,14 @@ use std::{
 
 fn template_path(input: &str, forge: &Forge) -> Result<()> {
     let source = layout::parse(input).context("Expected a template project path")?;
+    let (owner, name) = source
+        .address_for(forge)
+        .context("Expected a template project path")?;
     ensure!(
-        source.alias.is_none()
-            && source.host.is_none()
-            && format!("{}/{}", source.owner, source.name) == input,
+        source.alias.is_none() && source.host.is_none() && format!("{owner}/{name}") == input,
         "Expected a template project path"
     );
-    layout::check_depth(forge, &source.owner)
+    layout::check_depth(forge, owner)
 }
 
 fn github(forge: &Forge, slug: &str, a: &ArgMatches) -> Result<()> {

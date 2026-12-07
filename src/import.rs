@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, Config, Forge, flag, strarg},
+    config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
 };
@@ -161,7 +161,13 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         let (count, hosts) = tallies.entry(r.forge.clone()).or_default();
         *count += 1;
         if let Some(h) = parsed.as_ref().and_then(|s| s.host.as_ref()) {
-            *hosts.entry(h.clone()).or_default() += 1;
+            // Both Azure DevOps hosts serve the same repositories.
+            let h = if h.eq_ignore_ascii_case(AZURE_SSH_HOST) {
+                AZURE_HOST
+            } else {
+                h
+            };
+            *hosts.entry(h.to_owned()).or_default() += 1;
         }
     }
     let mut cfg = Config {
@@ -182,17 +188,21 @@ pub fn run(a: &ArgMatches) -> Result<()> {
             .cfg
             .forges
             .iter()
-            .find(|(_, f)| f.dir == name && !f.aliases.is_empty());
+            // A plain Git forge on an Azure DevOps host keeps its own layout.
+            .find(|(_, f)| {
+                f.dir == name
+                    && (!f.aliases.is_empty() || [AZURE_HOST, AZURE_SSH_HOST].contains(&&*f.host))
+            });
         let (key, forge) = if let Some((key, f)) = known {
             (key.clone(), f.clone())
         } else {
             (
                 name.clone(),
                 Forge {
-                    kind: if host == "github.com" {
-                        "github"
-                    } else {
-                        "git"
+                    kind: match host.as_str() {
+                        "github.com" => "github",
+                        AZURE_HOST => "azure-devops",
+                        _ => "git",
                     }
                     .into(),
                     host,
@@ -233,15 +243,23 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         let origin = report["originUrl"].as_str().unwrap_or("").to_string();
         let findings = report["findings"].as_array_mut().unwrap();
         if let Some(s) = parsed {
-            if s.owner != r.owner || s.name != r.name {
-                let fix = Fix::Move(&r.path, root.join(&r.forge).join(&s.owner).join(&s.name));
-                let mut msg = finding(
-                    "origin-mismatch",
-                    format!("folder {} != origin {}/{}", r.slug(), s.owner, s.name),
-                );
-                msg["fix"] = fix.report();
-                findings.push(msg);
-                fixes.push(fix);
+            let slug = s
+                .address_for(f)
+                .ok()
+                .map(|(owner, name)| format!("{owner}/{name}"));
+            match &slug {
+                Some(slug) if *slug != r.slug() => {
+                    let fix = Fix::Move(&r.path, root.join(&r.forge).join(slug));
+                    let mut msg = finding(
+                        "origin-mismatch",
+                        format!("folder {} != origin {slug}", r.slug()),
+                    );
+                    msg["fix"] = fix.report();
+                    findings.push(msg);
+                    fixes.push(fix);
+                }
+                Some(_) => {}
+                None => findings.push(finding("origin-mismatch", "could not parse origin URL")),
             }
             if let Some(h) = &s.host
                 && !s.matches_host(f)
@@ -256,8 +274,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
                     "remote-check-skipped",
                     "remote check skipped (--no-remote-check)",
                 ));
-            } else {
-                let slug = format!("{}/{}", s.owner, s.name);
+            } else if let Some(slug) = slug {
                 match remote(f, &slug, &origin) {
                     Ok(Some(other)) if other != slug => {
                         let mut msg = finding("remote-moved", format!("remote moved to {other}"));

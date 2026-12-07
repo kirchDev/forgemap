@@ -166,7 +166,7 @@ fn forge_command(f: &Forge) -> Result<Command> {
             cmd.env("GITLAB_HOST", &f.host);
             cmd
         }
-        "git" => Command::new("git"),
+        "git" | "azure-devops" => Command::new("git"),
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
     })
 }
@@ -282,8 +282,9 @@ fn alias_clone_target(
     cmd: &mut Command,
     forge: &Forge,
     prefix: &str,
-    slug: &str,
+    repo: &Repo,
 ) -> Result<String> {
+    let path = repo.remote_path(forge, true);
     let (endpoint, sources) = match forge.kind.as_str() {
         "github" => {
             let web = url::Url::parse(&format!("https://{}", forge.host))?;
@@ -301,7 +302,7 @@ fn alias_clone_target(
             let endpoint = format!("ssh://{host}/");
             (endpoint.clone(), vec![endpoint])
         }
-        _ => return Ok(format!("{prefix}{slug}.git")),
+        _ => return Ok(format!("{prefix}{path}")),
     };
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
@@ -317,7 +318,7 @@ fn alias_clone_target(
         )
         .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
     }
-    Ok(format!("{endpoint}{slug}.git"))
+    Ok(format!("{endpoint}{path}"))
 }
 
 fn alias_prefix(input: &str) -> Result<String> {
@@ -560,32 +561,30 @@ pub fn clone_one(
     let protocol = protocol
         .or(f.protocol.as_deref())
         .or(ctx.cfg.protocol.as_deref());
-    let slug = r.slug();
     let prefix = ssh_alias.map(|_| alias_prefix(s)).transpose()?;
-    let alias_url = prefix.as_ref().map(|p| format!("{p}{slug}.git"));
+    let alias_url = prefix
+        .as_ref()
+        .map(|p| format!("{p}{}", r.remote_path(f, true)));
     let mut c = forge_command(f)?;
     let target = if let Some(prefix) = &prefix {
-        alias_clone_target(&mut c, f, prefix, &slug)?
+        alias_clone_target(&mut c, f, prefix, &r)?
     } else {
         match protocol {
-            Some("https") => format!("https://{}/{slug}.git", f.host),
-            Some("ssh") => format!("git@{}:{slug}.git", f.host.split(':').next().unwrap()),
-            None if f.kind == "git" => {
-                format!("git@{}:{slug}.git", f.host.split(':').next().unwrap())
-            }
-            None => slug,
+            Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
+            None if !f.uses_git() => r.slug(),
+            Some("ssh") | None => format!("git@{}:{}", f.ssh_host(), r.remote_path(f, true)),
             _ => bail!("Invalid clone protocol"),
         }
     };
     let created = create_parents(&r.path)?;
-    if f.kind != "git" {
+    if !f.uses_git() {
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
     if let Some(branch) = branch {
         // gh and glab hand everything after -- to git clone. One argument keeps
         // a name with a leading dash from being read as an option.
-        if f.kind != "git" {
+        if !f.uses_git() {
             c.arg("--");
         }
         c.arg(format!("--branch={branch}"));

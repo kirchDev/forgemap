@@ -75,7 +75,14 @@ fn decorate(cmd: Command, parent: &str) -> Command {
         let fixed: &[&'static str] = match (parent, name.as_str(), id) {
             (_, _, "shell") => &SHELLS,
             ("forge", _, "protocol") => &["ssh", "https"],
-            ("forge", _, "type") => &["github", "gitlab", "git", "gitea", "codeberg"],
+            ("forge", _, "type") => &[
+                "github",
+                "gitlab",
+                "git",
+                "azure-devops",
+                "gitea",
+                "codeberg",
+            ],
             (_, "import", "type") => &["forgemap"],
             (_, "list", "format") => &["auto", "pretty", "path", "slug", "json", "yaml"],
             ("config", "migrate", "format") => &["yaml", "json"],

@@ -17,10 +17,10 @@ use std::{
 
 pub const MAX_DEPTH: usize = 10;
 pub fn check_depth(forge: &Forge, owner: &str) -> Result<()> {
-    let limit = if matches!(forge.kind.as_str(), "gitlab" | "git") {
-        MAX_DEPTH - 1
-    } else {
-        1
+    let limit = match forge.kind.as_str() {
+        "gitlab" | "git" => MAX_DEPTH - 1,
+        "azure-devops" => 2,
+        _ => 1,
     };
     ensure!(
         owner.split('/').count() <= limit,
@@ -39,6 +39,20 @@ pub struct Repo {
 impl Repo {
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
+    }
+    /// The path of this repository in a clone URL.
+    pub fn remote_path(&self, forge: &Forge, ssh: bool) -> String {
+        if !forge.is_azure() {
+            return format!("{}.git", self.slug());
+        }
+        let mut url = url::Url::parse("https://localhost").unwrap();
+        url.path_segments_mut()
+            .unwrap()
+            .extend(ssh.then_some("v3"))
+            .extend(self.owner.split('/'))
+            .extend((!ssh).then_some("_git"))
+            .push(&self.name);
+        url.path().trim_start_matches('/').to_owned()
     }
     pub fn report(&self, path: &Path) -> serde_json::Value {
         serde_json::json!({
@@ -564,8 +578,8 @@ pub struct Slug {
     pub host: Option<String>,
     scheme: Option<String>,
     literal_web_path: Option<String>,
-    pub owner: String,
-    pub name: String,
+    plain: Option<(String, String)>,
+    azure: Option<(String, String)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddressKind {
@@ -639,18 +653,73 @@ fn parse_address(input: &str, kind: AddressKind) -> Result<Slug> {
         } else {
             None
         };
-    let (owner, name) = match web_project {
-        Some(parts) => parts,
-        None => repository_parts(path)?,
+    let plain = match web_project {
+        Some(parts) => Ok(parts),
+        None => repository_parts(path),
+    };
+    // The host decides later which reading applies, so keep every valid one.
+    let azure = azure_parts(s, path, scheme.as_deref());
+    let plain = match plain {
+        Err(error) if azure.is_none() => return Err(error),
+        plain => plain.ok(),
     };
     Ok(Slug {
         alias,
         host,
         scheme,
         literal_web_path: web_project.map(|_| path.to_owned()),
-        owner: owner.into(),
-        name: name.into(),
+        plain: plain.map(|(owner, name)| (owner.into(), name.into())),
+        azure,
     })
+}
+
+fn percent_decode(part: &str) -> Option<String> {
+    let mut chunks = part.split('%');
+    let mut bytes = chunks.next()?.as_bytes().to_vec();
+    for chunk in chunks {
+        let hex = chunk.get(..2)?;
+        if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        bytes.extend(&chunk.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Read an Azure DevOps address as organization/project and repository.
+fn azure_parts(input: &str, path: &str, scheme: Option<&str>) -> Option<(String, String)> {
+    // The URL parser drops control characters, turns backslashes into slashes and
+    // resolves dot segments, encoded ones too. Look for them in the original input.
+    let raw = input.split(['?', '#']).next()?;
+    if raw.contains(|c: char| c == '\\' || c.is_control())
+        || raw
+            .split('/')
+            .filter_map(percent_decode)
+            .any(|part| part == "." || part == "..")
+    {
+        return None;
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    let names = match (scheme, parts.as_slice()) {
+        (Some("http" | "https"), [org, project, "_git", repo]) => [org, project, repo],
+        // Azure DevOps shortens the address of a repository named like its project.
+        (Some("http" | "https"), [org, "_git", repo]) => [org, repo, repo],
+        (Some("ssh") | None, ["v3", org, project, repo]) => [org, project, repo],
+        (None, [org, project, repo]) => [org, project, repo],
+        _ => return None,
+    };
+    // Without % a decoded name cannot hide a second encoding.
+    let valid = |name: &String| {
+        !name.is_empty()
+            && !name.starts_with('.')
+            && name.trim() == name
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " -._&()".contains(c))
+    };
+    let [org, project, repo] = names.map(|part| percent_decode(part).filter(valid));
+    Some((format!("{}/{}", org?, project?), repo?))
 }
 
 fn repository_parts(path: &str) -> Result<(&str, &str)> {
@@ -679,7 +748,12 @@ impl Slug {
         }
         let Some(h) = &self.host else { return false };
         let scheme = self.scheme.as_deref().unwrap_or("https");
-        url::Url::parse(&format!("{scheme}://{}", forge.host))
+        let host = if scheme == "ssh" && forge.is_azure() {
+            forge.ssh_host()
+        } else {
+            &forge.host
+        };
+        url::Url::parse(&format!("{scheme}://{host}"))
             .ok()
             .is_some_and(|u| {
                 let name = u.host_str().unwrap_or("");
@@ -738,11 +812,24 @@ impl Slug {
         }
     }
 
-    fn parts_for(&self, forge: &Forge) -> Result<(&str, &str)> {
-        let parts = match &self.literal_web_path {
-            Some(path) if forge.kind != "gitlab" => repository_parts(path)?,
-            _ => (self.owner.as_str(), self.name.as_str()),
+    /// The namespace and repository as this forge type reads the address.
+    pub fn address_for(&self, forge: &Forge) -> Result<(&str, &str)> {
+        let parts = if forge.is_azure() {
+            self.azure.as_ref().context(
+                "Invalid Azure DevOps address. Expected an organization, a project and a repository",
+            )?
+        } else if let Some(path) = &self.literal_web_path
+            && forge.kind != "gitlab"
+        {
+            return repository_parts(path);
+        } else {
+            self.plain.as_ref().context("Invalid repository path")?
         };
+        Ok((&parts.0, &parts.1))
+    }
+
+    fn parts_for(&self, forge: &Forge) -> Result<(&str, &str)> {
+        let parts = self.address_for(forge)?;
         check_depth(forge, parts.0)?;
         Ok(parts)
     }
@@ -788,20 +875,26 @@ pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
         {
             return Ok(repo);
         }
-        let (alias, owner, name) = if slug.alias.is_some() || slug.host.is_some() {
-            let repo = result?;
-            (Some(repo.forge), repo.owner, repo.name)
+        let expected = if slug.alias.is_some() || slug.host.is_some() {
+            Some(result?)
         } else {
-            (None, slug.owner, slug.name)
+            None
         };
-        let requested = format!("{owner}/{name}");
+        let requested = |r: &Repo| match &expected {
+            Some(repo) => (repo.forge == r.forge).then(|| repo.slug()),
+            None => slug
+                .address_for(&ctx.cfg.forges[&r.forge])
+                .ok()
+                .map(|(owner, name)| format!("{owner}/{name}")),
+        };
         return pick(
             ctx,
             &repos
                 .into_iter()
                 .filter(|r| {
-                    alias.as_ref().is_none_or(|a| *a == r.forge)
-                        && r.identity_slug(ctx, r.slug()) == r.identity_slug(ctx, requested.clone())
+                    requested(r).is_some_and(|slug| {
+                        r.identity_slug(ctx, r.slug()) == r.identity_slug(ctx, slug)
+                    })
                 })
                 .collect::<Vec<_>>(),
         );

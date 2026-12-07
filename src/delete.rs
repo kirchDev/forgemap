@@ -266,10 +266,14 @@ impl Evaluation {
             .host
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
+            && !(f.is_azure() && slug.matches_host(f))
         {
             return Some("remote unreachable".into());
         }
-        match remote(f, &format!("{}/{}", slug.owner, slug.name), &self.origin) {
+        let Ok((owner, name)) = slug.address_for(f) else {
+            return Some("remote unreachable".into());
+        };
+        match remote(f, &format!("{owner}/{name}"), &self.origin) {
             Ok(Some(_)) => None,
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),

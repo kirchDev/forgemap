@@ -920,6 +920,135 @@ Get-Content -LiteralPath $PROFILE
         self.cli("open", "--web", "plain:g/sub/r")
         self.assertEqual((self.home / "opened").read_text(), "https://web.example:9443/projects/g/sub/r\n")
 
+    def azure_config(self, **extra):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"root": "repos", "defaultForge": "az", "forges": {
+            "az": {"type": "azure-devops", "host": "dev.azure.com", "dir": "az", **extra},
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+        }}))
+        self.env["FORGEMAP_CONFIG"] = str(config)
+        return self.root / "repos/az"
+
+    def test_azure_addresses_share_one_folder_and_web_page(self):
+        base = self.azure_config(aliases=["azure-work"])
+        for address in [
+            "https://dev.azure.com/org/My%20Project/_git/App%20(old)",
+            "https://org:fixture-password@dev.azure.com/org/My%20Project/_git/App%20%28old%29/?path=/../a",
+            "https://dev.azure.com/org/My Project/_git/App (old)",
+            "git@ssh.dev.azure.com:v3/org/My%20Project/App%20(old)",
+            "ssh://git@SSH.dev.azure.com:22/v3/org/My%20Project/App%20(old)",
+            "azure-work:v3/org/My%20Project/App%20(old)",
+            "git@azure-work:v3/org/My%20Project/App%20(old)",
+            "az:org/My Project/App (old)",
+            "org/My%20Project/App%20(old)",
+        ]:
+            with self.subTest(address=address):
+                self.assertEqual(self.cli("path", address).stdout, f"{base}/org/My Project/App (old)\n")
+                self.assertEqual(self.cli("open", "--print", address).stdout,
+                                 "https://dev.azure.com/org/My%20Project/_git/App%20(old)\n")
+        for address in ["https://dev.azure.com/org/_git/tool", "git@ssh.dev.azure.com:v3/org/tool/tool"]:
+            self.assertEqual(self.cli("path", address).stdout, f"{base}/org/tool/tool\n")
+
+        checkout = self.repo(base / "org/Größe/tool", "git@ssh.dev.azure.com:v3/org/Gr%C3%B6%C3%9Fe/tool")
+        self.assertEqual(self.cli("open", "--print", cwd=checkout).stdout,
+                         "https://dev.azure.com/org/Gr%C3%B6%C3%9Fe/_git/tool\n")
+        for query in ["ORG/Größe/Tool", "https://dev.azure.com/Org/Größe/_git/tool"]:
+            self.assertEqual(self.cli("path", "--cloned", query).stdout, f"{checkout}\n")
+
+    def test_azure_addresses_reject_hidden_paths(self):
+        self.azure_config()
+        names = ["..", ".", "%2e%2e", "%2E.", ".%2e", "%2e", "a%2Fb", "a%2f..%2fb", "a%5Cb", "a\\b",
+                 "..\\b", "a%00b", "a%0Ab", "a\tb", ".\t.", "a%7Fb", "a%C2%85b", "a%E2%80%AEb", "%252e%252e",
+                 "a%252Fb", "a%25b", "a%2", "a%zz", "a%+1", "a%FF", "", "%20", "%20a", "a%20", ".git", "%2egit",
+                 "a:b", "a%3Ab", "a%2Ab"]
+        for name in names:
+            for address in [f"https://dev.azure.com/org/{name}/_git/app", f"https://dev.azure.com/org/app/_git/{name}/x",
+                            f"https://dev.azure.com/org/x/{name}/app/_git/app",
+                            f"git@ssh.dev.azure.com:v3/org/{name}/app", f"git@ssh.dev.azure.com:v3/org/app/{name}/x",
+                            f"ssh://git@ssh.dev.azure.com/v3/org/{name}/app", f"az:org/{name}/app"]:
+                with self.subTest(address=address):
+                    self.assertEqual(self.cli("path", address, code=1).stdout, "")
+            if name.strip():
+                with self.subTest(repository=name):
+                    self.cli("path", f"git@ssh.dev.azure.com:v3/org/app/{name}", code=1)
+                    self.cli("path", f"https://dev.azure.com/org/app/_git/{name}", code=1)
+                    self.cli("path", f"https://dev.azure.com/{name}/app/_git/app", code=1)
+        for address in ["az:org/app", "az:org/a/b/c", "https://dev.azure.com/org/project/app",
+                        "https://ssh.dev.azure.com/org/project/_git/app", "git@dev.azure.com:v3/org/project/app",
+                        "https://org.visualstudio.com/project/_git/app", "hub:org/my app", "https://github.com/org/my%20app"]:
+            with self.subTest(address=address):
+                self.assertEqual(self.cli("path", address, code=1).stdout, "")
+
+    def test_azure_clone_uses_plain_git(self):
+        base = self.azure_config(aliases=["azure-work"])
+        self.tool("git", f"""if [ "$1" = clone ]; then
+  printf '%s\\n' "$2" >> '{self.root}/cloned'
+  /usr/bin/git init -q "$3" && exec /usr/bin/git -C "$3" remote add origin "$2"
+fi
+exec /usr/bin/git "$@\"""")
+        web = "https://dev.azure.com/org/My%20Project/_git/"
+        ssh = "v3/org/My%20Project/"
+        for args, url in [
+            ((web + "one",), f"git@ssh.dev.azure.com:{ssh}one"),
+            (("--https", "az:org/My Project/two"), web + "two"),
+            (("--ssh", "git@ssh.dev.azure.com:" + ssh + "three"), f"git@ssh.dev.azure.com:{ssh}three"),
+            (("me@azure-work:" + ssh + "four",), f"me@azure-work:{ssh}four"),
+        ]:
+            with self.subTest(args=args):
+                path = base / "org/My Project" / url.rsplit("/", 1)[1]
+                self.assertEqual(self.cli("clone", *args).stdout, f"{path}\n")
+                self.assertEqual((self.root / "cloned").read_text().splitlines()[-1], url)
+                self.assertEqual(self.git(path, "remote", "get-url", "origin"), url)
+        again = self.cli("clone", "https://dev.azure.com/ORG/my%20project/_git/One")
+        self.assertEqual(again.stdout, f"{base}/org/My Project/one\n")
+        self.assertIn("unsupported", self.cli("create", "az:org/My Project/new", code=1).stderr)
+        self.cli("clone", "--list", "--forge", "az", code=1)
+
+    def test_azure_remote_checks_accept_the_ssh_host(self):
+        base = self.azure_config()
+        served = self.repo("served")
+        self.tool("ssh", f"exec git-upload-pack '{served}'")
+        self.env["PATH"] += os.pathsep + self.git(self.root, "--exec-path")
+        path = base / "org/My Project/app"
+        self.assertEqual(self.cli("clone", "az:org/My Project/app").stdout, f"{path}\n")
+        self.assertIn("already", self.cli("move", cwd=path).stdout)
+        self.cli("delete", "az:org/My Project/app", "--yes")
+        self.assertFalse(path.exists())
+
+    def test_azure_import_and_move_follow_both_origin_forms(self):
+        tree = self.root / "collection"
+        self.repo("collection/azure/org/My Project/one", "git@ssh.dev.azure.com:v3/org/My%20Project/one")
+        self.repo("collection/azure/old/two", "https://org@dev.azure.com/org/My%20Project/_git/two")
+        self.repo("collection/azure/old/stray", "git@github.com:team/stray.git")
+        report = json.loads(self.cli("import", tree, "--fix", "--format", "json", "--no-remote-check").stdout)
+        forge = {"type": "azure-devops", "host": "dev.azure.com", "dir": "azure"}
+        self.assertEqual(report["derived"]["forges"], {"azure": forge})
+        findings = {r["repo"]: {f["kind"] for f in r["findings"]} for r in report["repos"]}
+        self.assertEqual(findings["one"], {"remote-check-skipped"})
+        self.assertIn("host-unmatched", findings["stray"])
+        self.assertTrue((tree / "azure/org/My Project/two/.git").is_dir())
+        self.assertTrue((tree / "azure/old/stray/.git").is_dir())
+
+        misplaced = self.repo("collection/azure/wrong/three", "git@ssh.dev.azure.com:v3/org/My%20Project/three")
+        self.cli("move", "--no-remote-check", cwd=misplaced)
+        self.assertTrue((tree / "azure/org/My Project/three/.git").is_dir())
+
+    def test_import_keeps_a_plain_git_forge_on_an_azure_host(self):
+        tree = self.root / "collection"
+        repo = self.repo("collection/azure/org/project/_git/app", "https://dev.azure.com/org/project/_git/app")
+        (tree / "forgemap.config.json").write_text(json.dumps({"defaultForge": "azure", "forges": {
+            "azure": {"type": "git", "host": "dev.azure.com", "dir": "azure"}}}))
+        report = json.loads(self.cli("import", tree, "--fix", "--format", "json", "--no-remote-check").stdout)
+        self.assertEqual(report["derived"]["forges"]["azure"]["type"], "git")
+        self.assertTrue(repo.is_dir())
+
+    def test_azure_forge_is_added_with_its_only_host(self):
+        self.cli("forge", "add", "az", "--type", "azure-devops", "--dir", "az")
+        forges = json.loads(self.cli("config", "show").stdout)["config"]["forges"]
+        self.assertEqual(forges["az"], {"type": "azure-devops", "host": "dev.azure.com", "dir": "az"})
+        self.assertIn("dev.azure.com", self.cli("forge", "edit", "az", "--host", "azure.example", code=1).stderr)
+        self.cli("validate")
+
     def test_open_preserves_literal_dash_in_plain_git_namespace(self):
         config = self.root / "forgemap.config.json"
         config.write_text(json.dumps({"forges": {"plain": {

@@ -32,6 +32,7 @@ fn web_url(forge: &Forge, repo: &Repo) -> Result<Url> {
         .expect("HTTPS URL supports path segments")
         .pop_if_empty()
         .extend(repo.owner.split('/'))
+        .extend(forge.is_azure().then_some("_git"))
         .push(&repo.name);
     Ok(url)
 }

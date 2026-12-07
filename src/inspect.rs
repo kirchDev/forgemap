@@ -45,7 +45,15 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         checks.push(json!({"name":name,"severity":severity,"message":message}))
     };
     for (name, f) in &ctx.cfg.forges {
-        let (s, m) = if !["git", "gitlab", "github", "codeberg", "gitea"].contains(&f.kind.as_str())
+        let (s, m) = if ![
+            "git",
+            "gitlab",
+            "github",
+            "azure-devops",
+            "codeberg",
+            "gitea",
+        ]
+        .contains(&f.kind.as_str())
         {
             ("fail", format!("unknown type \"{}\"", f.kind))
         } else if f.host.trim().is_empty() {

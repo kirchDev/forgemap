@@ -54,7 +54,16 @@
       "required": ["type", "host", "dir"],
       "additionalProperties": false,
       "properties": {
-        "type": { "enum": ["github", "gitlab", "git", "gitea", "codeberg"] },
+        "type": {
+          "enum": [
+            "github",
+            "gitlab",
+            "git",
+            "azure-devops",
+            "gitea",
+            "codeberg"
+          ]
+        },
         "host": { "type": "string" },
         "webBase": {
           "type": "string",
