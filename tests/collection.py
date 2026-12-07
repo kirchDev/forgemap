@@ -4525,6 +4525,48 @@ done""")
         self.cli("grep", "nothing", code=1)
         self.assertEqual(self.noted(), [])
 
+    def test_unusable_user_level_hooks_are_skipped_with_a_message(self):
+        self.backup_config()
+        self.tool("gh", """[ "$2" = clone ] || exit 0
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
+        hook = {"host": "github.com", "run": ["note", "ran"]}
+        user = self.hooks(hook)
+
+        def skipped(message):
+            for args in (["clone", "team/api"], ["create", "team/api"]):
+                self.assertIn(message, self.cli(*args).stderr)
+                self.assertEqual(self.noted(), [])
+                shutil.rmtree(self.root / "hub")
+
+        for path, mode in ((user, 0o620), (user, 0o602), (user.parent, 0o770), (user.parent, 0o707)):
+            with self.subTest(path=path, mode=oct(mode)):
+                path.chmod(mode)
+                skipped(f"Ignored the hooks in {user}. Other users can write")
+                self.hooks(hook)
+        real = self.root / "dotfile.json"
+        user.rename(real)
+        user.symlink_to(real)
+        skipped("must be a regular file, not a symbolic link")
+        real.write_text("{}")
+        self.assertNotIn("hooks", self.cli("clone", "team/api").stderr)
+        shutil.rmtree(self.root / "hub")
+        user.unlink()
+
+        legacy = user.with_suffix(".ts")
+        legacy.write_text("export default {}")
+        skipped(f"{legacy} is not a YAML or JSON config")
+        self.hooks(hook)
+        skipped("Multiple config files")
+
+        # The active config can be the user-level config itself.
+        legacy.unlink()
+        self.hooks(hook, root=str(self.root))
+        user.chmod(0o666)
+        (self.root / "forgemap.config.json").unlink()
+        out = self.cli("clone", "team/last")
+        self.assertEqual(out.stderr.count("Ignored the hooks"), 1)
+        self.assertEqual(self.noted(), [])
+
     def test_hooks_run_after_submodules_are_fetched(self):
         self.submodule_forges()
         self.hooks({"host": "github.com", "run": ["sh", "-c", "note $(ls lib)"]})

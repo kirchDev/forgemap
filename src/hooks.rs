@@ -1,12 +1,18 @@
 use crate::{
-    config::{AZURE_HOST, Config, Forge, Hook, Loaded, flag},
+    config::{self, AZURE_HOST, Config, Forge, Hook, Loaded, flag},
     exec, git,
     layout::{self, Slug},
     profile,
+    update_files::open_plain,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
-use std::io::{self, Write};
+use serde_json::Value;
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+};
 
 /// The user-level config. Its hooks run programs, so the active config has no say:
 /// a checkout or a parent folder may have supplied that one.
@@ -21,12 +27,15 @@ impl Hooks {
         let user = read().context(
             "Cannot read the hooks in your user-level config. Fix it or pass --no-hooks",
         )?;
-        if !ctx.cfg.hooks.is_empty() && ctx.cfg.hooks != user.hooks {
+        // For the user-level config itself, `read` has given the reason.
+        if ctx.source != "global" && !ctx.cfg.hooks.is_empty() && ctx.cfg.hooks != user.hooks {
             let file = ctx.file.as_deref().unwrap_or(&ctx.dir);
-            eprintln!(
-                "Ignored the hooks in {}. Only a regular config file in {} can define hooks",
-                file.display(),
-                profile::user_dir()?.display()
+            ignored(
+                file,
+                &format!(
+                    "Only a config in {} can define hooks",
+                    profile::user_dir()?.display()
+                ),
             );
         }
         Ok(Self(user))
@@ -102,10 +111,58 @@ impl Hooks {
     }
 }
 
+fn ignored(file: &Path, reason: &str) {
+    eprintln!("Ignored the hooks in {}. {reason}", file.display());
+}
+
 fn read() -> Result<Config> {
-    let Some(value) = profile::user_config()?.filter(|value| value.get("hooks").is_some()) else {
+    let dir = profile::user_dir()?;
+    // A project config works without a usable user-level config, so this is no error.
+    let path = match config::discover(&dir) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Ok(Config::default()),
+        Err(e) => {
+            eprintln!("No hooks are used. {e}");
+            return Ok(Config::default());
+        }
+    };
+    if !matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("json" | "yaml" | "yml")
+    ) {
+        eprintln!(
+            "No hooks are used. {} is not a YAML or JSON config",
+            path.display()
+        );
+        return Ok(Config::default());
+    }
+    let has_hooks = |value: &Value| value.get("hooks").is_some();
+    let Some(file) = open_plain(&path, false) else {
+        // Read only to tell the user what is missing.
+        let value = fs::read_to_string(&path)
+            .map_err(Into::into)
+            .and_then(|text| config::read(&path, &text));
+        if value.is_ok_and(|value| has_hooks(&value)) {
+            ignored(
+                &path,
+                "The config must be a regular file, not a symbolic link",
+            );
+        }
         return Ok(Config::default());
     };
+    let exposed =
+        profile::others_can_write(&file.metadata()?) || profile::others_can_write(&dir.metadata()?);
+    let value = config::read(&path, &io::read_to_string(file)?)?;
+    if !has_hooks(&value) {
+        return Ok(Config::default());
+    }
+    if exposed {
+        ignored(
+            &path,
+            "Other users can write to the file or its directory. Review both, then run `chmod go-w` on them",
+        );
+        return Ok(Config::default());
+    }
     let cfg: Config = serde_json::from_value(value)?;
     for hook in &cfg.hooks {
         // A URL or a trailing slash would never match and skip the hook unnoticed.
