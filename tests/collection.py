@@ -1072,7 +1072,8 @@ if test "$1 $2" = "repo clone"; then
 else
     printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{found}'
 fi""")
-        for color, active, checked in (("always", "❯", "✔"), ("never", ">", "[x]")):
+        checked = "[x]"
+        for color, active in (("always", "❯"), ("never", ">")):
             with self.subTest(color=color):
                 remove_tree(self.root / "comGithub", ignore_errors=True)
                 master, slave = pty.openpty()

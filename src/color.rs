@@ -160,8 +160,10 @@ impl Mark {
     }
 }
 
-/// `ColorfulTheme` shows the active row of a `MultiSelect` only by its color, so put the
-/// marker of a `Select` in front. This has just the parts that a `MultiSelect` uses.
+/// `ColorfulTheme` shows the active row of a `MultiSelect` only by its color, and what is
+/// selected only by a small symbol. This puts the marker of a `Select` in front, uses a
+/// checkbox that every font has and colors the whole selected row. It has just the parts
+/// that a `MultiSelect` uses.
 struct MarkedRows(ColorfulTheme);
 
 impl Theme for MarkedRows {
@@ -190,9 +192,22 @@ impl Theme for MarkedRows {
             true => &self.0.active_item_prefix,
             false => &self.0.inactive_item_prefix,
         };
-        write!(f, "{marker} ")?;
-        self.0
-            .format_multi_select_prompt_item(f, text, checked, active)
+        let plain = dialoguer::console::Style::new().for_stderr();
+        let (checkbox, row) = match checked {
+            true => ("[x]", plain.clone().green().bold()),
+            false => ("[ ]", plain.clone().dim()),
+        };
+        let name = match (checked, active) {
+            (true, _) => &row,
+            (false, true) => &self.0.active_item_style,
+            (false, false) => &plain,
+        };
+        write!(
+            f,
+            "{marker} {} {}",
+            row.apply_to(checkbox),
+            name.apply_to(text)
+        )
     }
 }
 
