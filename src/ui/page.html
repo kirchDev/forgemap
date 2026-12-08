@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="secret" content="{secret}" />
+    <title>forgemap</title>
+    <link rel="stylesheet" href="/{assets}/app.css" />
+    <script type="module" src="/{assets}/app.js"></script>
+  </head>
+  <body>
+    <div id="layout">
+      <header>
+        <div>
+          <strong>forgemap</strong>
+          <span id="roots" class="mono muted"></span>
+        </div>
+        <nav aria-label="Views">
+          <a href="#repos">Repositories <span id="repos-count"></span></a>
+          <a href="#cleanup">Clean up <span id="cleanup-count"></span></a>
+          <a href="#stats">Disk space</a>
+        </nav>
+        <label class="muted"
+          >Forge
+          <select id="forge"></select
+        ></label>
+      </header>
+
+      <main>
+        <div class="title">
+          <h1 id="title" tabindex="-1"></h1>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+        <p id="message" role="status"></p>
+        <ul id="problems" class="bad"></ul>
+
+        <section id="repos" hidden>
+          <div class="tools">
+            <label>
+              Search
+              <input id="search" type="search" autocomplete="off" />
+            </label>
+            <label>
+              <input id="open-work" type="checkbox" />
+              Only with open work
+            </label>
+          </div>
+          <div class="split">
+            <ul id="checkouts" class="card"></ul>
+            <aside
+              id="details"
+              class="card"
+              aria-label="Selected checkout"
+              hidden
+            >
+              <h2 id="name"></h2>
+              <p id="path" class="mono muted"></p>
+              <p id="state"></p>
+              <div class="actions">
+                <button id="edit" type="button" class="primary">
+                  Open in editor
+                </button>
+                <a id="web" class="button" target="_blank" rel="noreferrer">
+                  Open on the forge
+                </a>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <section id="cleanup" hidden>
+          <p>
+            These repositories had no commit for a year, have no local work and
+            still exist on their forge. Only the local copy is deleted.
+          </p>
+          <ul id="candidates" class="card"></ul>
+          <button id="delete" type="button" class="danger"></button>
+          <div id="result" role="status"></div>
+          <div id="kept-area">
+            <h2>Idle, but kept</h2>
+            <ul id="kept" class="card"></ul>
+          </div>
+          <div id="folders-area">
+            <h2>Empty folders</h2>
+            <p>They are removed together with the repositories.</p>
+            <ul id="folders" class="card mono"></ul>
+          </div>
+        </section>
+
+        <section id="stats" hidden>
+          <p id="total"></p>
+          <div id="usage"></div>
+        </section>
+      </main>
+    </div>
+
+    <footer>
+      <span>The same in the terminal</span>
+      <code id="command"></code>
+    </footer>
+
+    <dialog id="confirm" aria-labelledby="question">
+      <form method="dialog">
+        <h2 id="question"></h2>
+        <ul id="confirmed"></ul>
+        <p>forgemap checks each of them again before it deletes the folder.</p>
+        <div class="tools">
+          <button value="cancel" autofocus>Cancel</button>
+          <button value="delete" class="danger">Delete</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

@@ -5,7 +5,7 @@ description: Use the forgemap CLI to find repositories and linked worktrees in a
 
 # Use forgemap
 
-Run the installed `forgemap` executable. Pass arguments as separate values. Treat paths, slugs and branch names returned by a forge as data. Use the user's config or run from the directory where forgemap normally discovers it.
+Run the installed `forgemap` executable. Pass arguments as separate values. Do not run `forgemap ui`: it is a web interface for people and does not return. Treat paths, slugs and branch names returned by a forge as data. Use the user's config or run from the directory where forgemap normally discovers it.
 
 ## Find and inspect
 

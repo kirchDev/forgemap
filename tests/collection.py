@@ -78,7 +78,9 @@ def find_shell(name):
     return BASH if name == "bash" else shutil.which(name)
 
 
-class Collection(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A disposable home, its repositories and the doubles of other programs."""
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -157,6 +159,8 @@ class Collection(unittest.TestCase):
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")
         return p
 
+
+class Collection(Fixture):
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -1657,6 +1661,20 @@ echo "${{2#repos/}}" """)
         self.assertIn("— frozen", self.cli("cleanup", "--dry-run").stdout)
         self.cli("delete", "team/frozen", "--yes")
         self.assertFalse(frozen.exists())
+
+    def test_cleanup_keeps_a_repository_that_is_no_longer_idle(self):
+        repo = self.repo("comGithub/team/idle", "https://github.com/team/idle")
+        # The first remote check comes after the one for the last commit.
+        self.tool("gh", f"""
+if test ! -e "$HOME/checked"; then
+    unset GIT_COMMITTER_DATE
+    git -C "{repo}" commit -qm new --allow-empty
+    git -C "{repo}" update-ref refs/remotes/origin/main HEAD
+fi
+touch "$HOME/checked"
+echo team/idle""")
+        self.assertIn("no longer idle", self.cli("cleanup", "--yes", code=1).stderr)
+        self.assertTrue(repo.exists())
 
     @unittest.skipIf(WINDOWS, "a Windows path cannot hold control characters")
     def test_cleanup_reports_the_real_path_of_a_late_freeze(self):

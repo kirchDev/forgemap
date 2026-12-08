@@ -14,7 +14,7 @@ use std::{
 };
 use url::Url;
 
-fn web_url(forge: &Forge, repo: &Repo) -> Result<Url> {
+pub fn web_url(forge: &Forge, repo: &Repo) -> Result<Url> {
     let mut url = if forge.kind == "git" {
         let base = forge
             .web_base
@@ -36,7 +36,8 @@ fn web_url(forge: &Forge, repo: &Repo) -> Result<Url> {
     Ok(url)
 }
 
-fn edit(a: &ArgMatches, path: &Path) -> Result<()> {
+/// Open a folder in the user's editor and wait for it.
+pub fn edit(path: &Path, quiet: bool) -> Result<()> {
     let (name, value) = ["VISUAL", "EDITOR"]
         .into_iter()
         .filter_map(|name| Some((name, env::var_os(name)?)))
@@ -57,7 +58,7 @@ fn edit(a: &ArgMatches, path: &Path) -> Result<()> {
     ));
     platform::protect_lookup(&mut editor);
     editor.args(args).arg(path);
-    if crate::output::structured(a) {
+    if quiet {
         editor.stdout(Stdio::from(std::io::stderr()));
     }
     let status = platform::wait_for_editor(&mut editor)
@@ -66,7 +67,7 @@ fn edit(a: &ArgMatches, path: &Path) -> Result<()> {
         status.success(),
         "The editor {program} from ${name} failed ({status})"
     );
-    crate::output::result(a, serde_json::json!({"opened":path.to_str()}))
+    Ok(())
 }
 
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -84,7 +85,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         Repo { path, ..remote }
     };
     if flag(a, "editor") {
-        return edit(a, &repo.path);
+        edit(&repo.path, crate::output::structured(a))?;
+        return crate::output::result(a, serde_json::json!({"opened":repo.path.to_str()}));
     }
     let target = if web {
         let url = web_url(&ctx.cfg.forges[&repo.forge], &repo)?;

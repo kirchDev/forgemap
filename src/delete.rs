@@ -28,13 +28,15 @@ struct Tree {
     detached: bool,
     submodules: bool,
 }
-struct Evaluation {
-    repo: Repo,
+pub struct Evaluation {
+    pub repo: Repo,
     trees: Vec<Tree>,
     unpushed: bool,
     stashes: usize,
     age: i64,
     origin: String,
+    /// The newest last commit that still counts as idle.
+    cutoff: Option<i64>,
 }
 
 fn inspect(p: &Path) -> Result<Vec<Tree>> {
@@ -153,6 +155,7 @@ fn evaluate(repo: Repo, cutoff: Option<i64>) -> Result<Option<Evaluation>> {
         stashes,
         age: last.unwrap_or(0),
         origin,
+        cutoff,
     }))
 }
 impl Evaluation {
@@ -274,6 +277,26 @@ impl Evaluation {
             Err(_) => Some("remote unreachable".into()),
         }
     }
+    /// Why a repository that was idle no longer is.
+    fn revived(&self, now: &Self) -> Option<String> {
+        let idle = self.cutoff.is_none_or(|c| now.age > 0 && now.age <= c);
+        (!idle).then(|| "no longer idle".into())
+    }
+    pub fn idle_days(&self) -> i64 {
+        (unix_now() - self.age) / 86400
+    }
+    /// Delete one candidate of a cleanup. If it no longer qualifies, the reason comes back.
+    pub fn clean_up(&self, ctx: &Loaded, a: &ArgMatches) -> Result<(), String> {
+        match self.remove(ctx, a, true) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("frozen".into()),
+            Err(error) => {
+                let error = format!("{error:#}");
+                let kept = format!("Kept {}: ", self.repo.path.display());
+                Err(error.strip_prefix(&kept).unwrap_or(&error).into())
+            }
+        }
+    }
     /// Returns false if the repository stays because it is frozen. A `delete` names
     /// one repository and ignores that state.
     fn remove(&self, ctx: &Loaded, a: &ArgMatches, keep_frozen: bool) -> Result<bool> {
@@ -293,6 +316,7 @@ impl Evaluation {
             .local_gate(a)
             .or_else(|| now.check_remote(ctx))
             .or_else(|| now.nested_gate())
+            .or_else(|| self.revived(&now))
         {
             bail!("Kept {}: {reason}", self.repo.path.display())
         }
@@ -450,6 +474,7 @@ pub fn remove_checkout(
                 .lines()
                 .count(),
             age: 0,
+            cutoff: None,
             origin: git(&repo.path, &["remote", "get-url", "origin"])
                 .context("Refusing to remove a worktree without an origin")?,
         };
@@ -610,16 +635,27 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         serde_json::json!({"path":e.repo.path.to_str(),"details":details,"deleted":deleted}),
     )
 }
-pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let days = strarg(a, "days").unwrap_or("365").parse::<u32>()?;
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs() as i64;
-    let mut candidates = vec![];
-    let mut kept = vec![];
-    let repos = tags::select(layout::cached(ctx, a)?, a, None)?;
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs() as i64)
+}
+fn idle_limit(a: &ArgMatches) -> Result<u32> {
+    Ok(strarg(a, "days").unwrap_or("365").parse()?)
+}
+/// What a cleanup would delete, and which idle repositories it keeps for which reason.
+#[derive(Default)]
+pub struct Plan {
+    pub candidates: Vec<Evaluation>,
+    pub kept: Vec<(Evaluation, String)>,
+    pub failures: Vec<(Repo, anyhow::Error)>,
+}
+pub fn plan(ctx: &Loaded, a: &ArgMatches, repos: Vec<Repo>) -> Result<Plan> {
+    let cutoff = unix_now() - i64::from(idle_limit(a)?) * 86400;
+    let mut plan = Plan::default();
+    let repos = tags::select(repos, a, None)?;
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
-        let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
+        let Some(e) = evaluate(r.clone(), Some(cutoff))? else {
             return Ok(None);
         };
         let reason = if tags::frozen(&r.path)? {
@@ -631,17 +667,25 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         };
         Ok(Some((e, reason)))
     });
-    let mut failures = vec![];
-    for (repo, result) in repos.iter().zip(results) {
+    for (repo, result) in repos.into_iter().zip(results) {
         match result {
-            Ok(Some((e, Some(reason)))) => kept.push((e, reason)),
-            Ok(Some((e, None))) => candidates.push(e),
+            Ok(Some((e, Some(reason)))) => plan.kept.push((e, reason)),
+            Ok(Some((e, None))) => plan.candidates.push(e),
             Ok(None) => {}
-            Err(error) => failures.push((repo, error)),
+            Err(error) => plan.failures.push((repo, error)),
         }
     }
-    candidates.sort_by_key(|e| e.age);
-    kept.sort_by_key(|(e, _)| e.age);
+    plan.candidates.sort_by_key(|e| e.age);
+    plan.kept.sort_by_key(|(e, _)| e.age);
+    Ok(plan)
+}
+pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let days = idle_limit(a)?;
+    let Plan {
+        candidates,
+        kept,
+        failures,
+    } = plan(ctx, a, layout::cached(ctx, a)?)?;
     let mut out = crate::output::progress(a);
     let mut report = serde_json::json!({
         "candidates": candidates.iter().map(|e| e.repo.path.to_str()).collect::<Vec<_>>(),
@@ -672,7 +716,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 out,
                 "  {}  {}d idle{flags}  {}",
                 color::progress(a, color::NAME, e.repo.qualified()),
-                (now - e.age) / 86400,
+                e.idle_days(),
                 color::progress(a, color::DIM, e.repo.path.display())
             )?;
         }
@@ -697,7 +741,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 out,
                 "  {}  {}d idle — {}",
                 color::progress(a, color::NAME, e.repo.qualified()),
-                (now - e.age) / 86400,
+                e.idle_days(),
                 printable(&reason)
             )?;
         }

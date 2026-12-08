@@ -69,6 +69,7 @@ pub fn command() -> Command {
         .subcommand(status())
         .subcommand(sync())
         .subcommand(tag())
+        .subcommand(ui())
         .subcommand(unfreeze())
         .subcommand(validate())
         .subcommand(config())
@@ -404,6 +405,18 @@ fn stats() -> Command {
         )
         .arg(option("query", "Fuzzy filter against <owner>/<repo>"))
         .arg(tag_filter())
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
+
+fn ui() -> Command {
+    Command::new("ui")
+        .about("Show the collection in your browser, only on this computer and until Ctrl-C")
         .arg(
             option(
                 "config",
