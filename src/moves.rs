@@ -2,7 +2,7 @@ use crate::{
     agents,
     color::{self, Mark},
     config::{Loaded, check_placement, flag, strarg},
-    git::{checkout_command, checkout_git, create_parents, remote},
+    git::{checkout_command, checkout_git, create_parents, remote, remove_created},
     layout::{self, Repo},
     output::printable,
     platform, tags,
@@ -406,10 +406,7 @@ fn relocate(from: &Path, to: &Path) -> Result<()> {
     let created = create_parents(to)?;
     let moved = rename_checkout(from, to);
     if moved.is_err() {
-        for dir in created {
-            // Fails on a folder with content, which stays.
-            let _ = fs::remove_dir(dir);
-        }
+        remove_created(created);
     }
     moved
 }
