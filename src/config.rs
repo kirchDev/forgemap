@@ -94,7 +94,10 @@ pub fn bitbucket_host(host: &str) -> &str {
 
 impl Forge {
     pub fn case_insensitive_slugs(&self) -> bool {
-        matches!(self.kind.as_str(), "github" | "gitlab" | "azure-devops")
+        matches!(
+            self.kind.as_str(),
+            "github" | "gitlab" | "gitea" | "azure-devops"
+        )
     }
     pub fn is_azure(&self) -> bool {
         self.kind == "azure-devops"
@@ -253,6 +256,14 @@ impl Config {
             ensure!(
                 !forge.is_azure() || forge.host.eq_ignore_ascii_case(AZURE_HOST),
                 "Forge {key} has the type azure-devops, which needs the host {AZURE_HOST}"
+            );
+            ensure!(
+                forge.kind != "gitea"
+                    || forge.host.trim().is_empty()
+                    || crate::address::is_host(&forge.host),
+                "Forge {key} has the type gitea, which needs a host with an optional port. \
+                 A scheme or a path is not supported: {:?}",
+                forge.host
             );
             if let Some(base) = &forge.web_base {
                 parse_web_base(base).with_context(|| format!("Invalid webBase on forge {key}"))?;
@@ -816,7 +827,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                     .is_none_or(|v| matches!(v, "ssh" | "https")),
                 "Unknown protocol"
             );
-            if matches!(f.kind.as_str(), "codeberg" | "gitea") {
+            if f.kind == "codeberg" {
                 forge.as_object_mut().unwrap().remove("protocol");
             }
             if creating || flag(a, "default") {

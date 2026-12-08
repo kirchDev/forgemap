@@ -1,6 +1,8 @@
 use crate::{
+    address::Address,
     color::{self, Mark, out},
     config::{Forge, Loaded, flag, strarg},
+    gitea,
     hooks::Hooks,
     layout::{self, Repo},
     output::printable,
@@ -9,7 +11,7 @@ use crate::{
     tree,
 };
 use anstyle::Style;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::{
@@ -228,7 +230,11 @@ fn forge_command(f: &Forge) -> Result<Command> {
             cmd.env("GITLAB_HOST", &f.host);
             cmd
         }
+        "gitea" => gitea::command(f)?,
         "git" | "azure-devops" => tool("git"),
+        "codeberg" => {
+            bail!("Codeberg runs Forgejo, which Gitea's CLI does not support. Use type: git.")
+        }
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
     })
 }
@@ -281,7 +287,85 @@ fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::
         stderr: err,
     })
 }
+/// What a forge says about a repository.
+pub struct Remote {
+    pub path: String,
+    /// The addresses it announces for Git, if its CLI returns them.
+    pub addresses: Option<Vec<String>>,
+    pub empty: bool,
+}
+
+/// The string values of these fields, without those the forge left out.
+fn announced(repo: &Value, fields: [&str; 2]) -> Vec<String> {
+    let url = |field| repo[field].as_str().map(str::to_owned);
+    fields.into_iter().filter_map(url).collect()
+}
+
+impl Remote {
+    /// Why Git does not reach this repository through the origin, whose path is `slug`.
+    /// `expanded` says that an insteadOf rule already changed it. Git applies only one.
+    pub fn objection(
+        &self,
+        f: &Forge,
+        slug: &str,
+        origin: &str,
+        expanded: impl Fn() -> bool,
+    ) -> Option<String> {
+        // A path that is not the name of the repository belongs to a server below a subpath.
+        let announced: Vec<_> = self
+            .addresses
+            .as_ref()?
+            .iter()
+            .filter_map(|address| Address::parse(address))
+            .filter(|address| address.path.eq_ignore_ascii_case(&self.path))
+            .collect();
+        let origin = Address::parse(origin).filter(|origin| origin.path == slug);
+        if let Some(origin) = &origin
+            && announced.iter().any(|address| address.same_server(origin))
+        {
+            return None;
+        }
+        let setting = origin.and_then(|origin| {
+            announced
+                .iter()
+                .find_map(|address| address.port_setting(&origin))
+        });
+        let hint = setting
+            .filter(|_| !expanded())
+            .map_or_else(String::new, |setting| {
+                format!(" (if ~/.ssh/config sets its SSH port, run {setting})")
+            });
+        Some(format!(
+            "origin is not an address that {} announces for the repository{hint}",
+            f.host
+        ))
+    }
+}
+
+/// Whether this is an address of the repository on a host of its forge.
+pub fn belongs_to(ctx: &Loaded, repo: &Repo, address: &Address) -> bool {
+    layout::resolve_remote(ctx, &address.to_string(), Some(&repo.forge))
+        .is_ok_and(|remote| remote.identity(ctx) == repo.identity(ctx))
+}
+
+/// The path of the repository on the forge, which differs from the slug after a rename.
 pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
+    Ok(look_up(f, slug, origin)?.map(|remote| remote.path))
+}
+
+pub fn look_up(f: &Forge, slug: &str, origin: &str) -> Result<Option<Remote>> {
+    if f.kind == "gitea" {
+        let Some(repo) = gitea::view(f, slug)? else {
+            return Ok(None);
+        };
+        let path = repo["full_name"].as_str().context("missing Gitea path")?;
+        gitea::check_slug(path)?;
+        return Ok(Some(Remote {
+            path: path.to_owned(),
+            addresses: Some(announced(&repo, ["clone_url", "ssh_url"])),
+            empty: repo["empty"].as_bool().context("missing Gitea state")?,
+        }));
+    }
     let mut cmd = adapter(f)?;
     match f.kind.as_str() {
         "github" => cmd.args(["api", &format!("repos/{slug}"), "--jq", ".full_name"]),
@@ -302,38 +386,43 @@ pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
         }
         bail!("remote unreachable")
     }
-    let canonical = match f.kind.as_str() {
+    let mut addresses = None;
+    let path = match f.kind.as_str() {
         "github" => String::from_utf8(out.stdout)?.trim().to_owned(),
-        "gitlab" => serde_json::from_slice::<Value>(&out.stdout)?["path_with_namespace"]
-            .as_str()
-            .context("missing GitLab project path")?
-            .to_owned(),
+        "gitlab" => {
+            let project = serde_json::from_slice::<Value>(&out.stdout)?;
+            let fields = ["http_url_to_repo", "ssh_url_to_repo"];
+            addresses = Some(announced(&project, fields));
+            project["path_with_namespace"]
+                .as_str()
+                .context("missing GitLab project path")?
+                .to_owned()
+        }
         _ => slug.to_owned(),
     };
-    layout::parse(&canonical)?;
-    Ok(Some(canonical))
+    layout::parse(&path)?;
+    Ok(Some(Remote {
+        path,
+        addresses,
+        empty: false,
+    }))
 }
-/// Verify a single clone before offering its path for navigation.
-pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
-    let path = &repo.path;
+fn is_checkout(path: &Path) -> bool {
     // From the checkout root, --show-prefix adds an empty line after "true".
     let location = checkout_git(
         path,
         &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
     );
-    ensure!(
-        path.join(".git").exists() && location.is_ok_and(|value| value == "true"),
-        "{} is not a checkout",
-        path.display()
-    );
+    path.join(".git").exists() && location.is_ok_and(|value| value == "true")
+}
+
+/// Verify a single clone before offering its path for navigation.
+pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
+    let path = &repo.path;
+    ensure!(is_checkout(path), "{} is not a checkout", path.display());
     let origin = checkout_git(path, &["remote", "get-url", "origin"])?;
     let remote = layout::resolve_remote(ctx, &origin, Some(&repo.forge))?;
-    ensure!(
-        remote.identity(ctx) == repo.identity(ctx),
-        "Origin at {} does not match {}",
-        path.display(),
-        repo.qualified()
-    );
+    ensure!(remote.identity(ctx) == repo.identity(ctx), mismatch(repo));
     Ok(())
 }
 
@@ -347,7 +436,7 @@ fn alias_clone_target(
 ) -> Result<(String, Vec<String>)> {
     let path = repo.remote_path(forge, true);
     let (endpoint, sources) = match forge.kind.as_str() {
-        "github" => {
+        "github" | "gitea" => {
             let web = url::Url::parse(&format!("https://{}", forge.host))?;
             let hostname = web.host_str().context("Missing forge hostname")?;
             (
@@ -365,6 +454,12 @@ fn alias_clone_target(
         }
         _ => return Ok((format!("{prefix}{path}"), Vec::new())),
     };
+    replace_urls(cmd, prefix, &sources)?;
+    Ok((format!("{endpoint}{path}"), sources))
+}
+
+/// Let Git use `base` wherever an address starts with one of the sources.
+fn replace_urls(cmd: &mut Command, base: &str, sources: &[String]) -> Result<()> {
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
         .parse::<usize>()?;
@@ -375,22 +470,18 @@ fn alias_clone_target(
     for (i, source) in sources.iter().enumerate() {
         cmd.env(
             format!("GIT_CONFIG_KEY_{}", count + i),
-            format!("url.{prefix}.insteadOf"),
+            format!("url.{base}.insteadOf"),
         )
         .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
     }
-    Ok((format!("{endpoint}{path}"), sources))
+    Ok(())
 }
 
 /// Before origin gets the SSH alias: the client must have cloned the requested
 /// repository, from an address that Git replaced with the alias. Git sends the
 /// path as it is written, so this compares the text and parses nothing.
 fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<()> {
-    // The stored value, since get-url expands insteadOf rules.
-    let origin = checkout_bytes(
-        &repo.path,
-        &["config", "--local", "--get-all", "remote.origin.url"],
-    )?;
+    let origin = stored_origin(repo)?;
     let forge = &ctx.cfg.forges[&repo.forge];
     let expected = repo.remote_path(forge, true);
     let bare = expected.strip_suffix(".git").unwrap_or(&expected);
@@ -406,14 +497,44 @@ fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<(
                 })
             })
     });
-    ensure!(
-        requested,
-        "Origin at {} does not match {}. The forge may have renamed the repository. \
-         The checkout stays there with the origin it was cloned from",
-        repo.path.display(),
-        repo.qualified()
-    );
+    ensure!(requested, mismatch(repo));
     Ok(())
+}
+
+fn mismatch(repo: &Repo) -> String {
+    let path = repo.path.display();
+    format!("Origin at {path} does not match {}", repo.qualified())
+}
+
+/// The error for a finished clone whose origin was refused.
+fn refused_clone(ctx: &Loaded, repo: &Repo, reason: anyhow::Error) -> anyhow::Error {
+    if !is_checkout(&repo.path) {
+        return reason;
+    }
+    let name = stored_origin(repo)
+        .ok()
+        .and_then(|origin| Address::parse(std::str::from_utf8(&origin).ok()?.trim_end()))
+        .and_then(|address| {
+            layout::resolve_remote(ctx, &address.to_string(), Some(&repo.forge)).ok()
+        })
+        .filter(|other| other.identity(ctx) != repo.identity(ctx))
+        .map(|other| {
+            let name = other.qualified();
+            format!(" The forge may have renamed the repository to {name}.")
+        });
+    anyhow!(
+        "{reason:#}.{} The checkout stays at {}",
+        name.unwrap_or_default(),
+        repo.path.display()
+    )
+}
+
+/// The value in the config, since get-url expands insteadOf rules.
+fn stored_origin(repo: &Repo) -> Result<Vec<u8>> {
+    checkout_bytes(
+        &repo.path,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+    )
 }
 
 pub fn alias_prefix(input: &str) -> Result<String> {
@@ -522,11 +643,15 @@ fn uses_ssh(f: &Forge, target: &str) -> bool {
     let mut url = target.to_owned();
     if !target.contains(':') {
         let host = if f.kind == "gitlab" { "--host" } else { "-h" };
-        let protocol = forge_command(f).and_then(|mut cmd| {
-            cmd.args(["config", "get", "git_protocol", host, &f.host]);
-            Ok(cmd.output()?)
-        });
-        url = if protocol.is_ok_and(|out| out.stdout.trim_ascii() == b"ssh") {
+        let asks_for_ssh = || {
+            let protocol = forge_command(f).and_then(|mut cmd| {
+                cmd.args(["config", "get", "git_protocol", host, &f.host]);
+                Ok(cmd.output()?)
+            });
+            protocol.is_ok_and(|out| out.stdout.trim_ascii() == b"ssh")
+        };
+        // A Gitea clone already asked gt, and gets a slug only for HTTPS.
+        url = if f.kind != "gitea" && asks_for_ssh() {
             format!("git@{}:{target}.git", f.host)
         } else {
             format!("https://{}/{target}.git", f.host)
@@ -781,14 +906,27 @@ pub fn clone_one(
         .map(|p| format!("{p}{}", r.remote_path(f, true)));
     let mut c = forge_command(f)?;
     let mut sources = Vec::new();
+    let mut announced = None;
+    let gitea = f.kind == "gitea";
     let target = if let Some(prefix) = &prefix {
         let target;
         (target, sources) = alias_clone_target(&mut c, f, prefix, &r)?;
         target
     } else {
+        let protocol = match protocol {
+            None if gitea && gitea::prefers_ssh(f)? => Some("ssh"),
+            protocol => protocol,
+        };
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
             None if !f.uses_git() => r.slug(),
+            Some("ssh") if gitea => {
+                // Given an SSH address, gt asks the server for it again and uses the second
+                // answer. So gt gets the web address, and Git the SSH address checked here.
+                let addresses = gitea::addresses(ctx, &r)?;
+                replace_urls(&mut c, &addresses.ssh, std::slice::from_ref(&addresses.web))?;
+                announced.insert(addresses).web.clone()
+            }
             Some("ssh") | None => format!("git@{}:{}", f.ssh_host(), r.remote_path(f, true)),
             _ => bail!("Invalid clone protocol"),
         }
@@ -798,7 +936,14 @@ pub fn clone_one(
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
-    // gh and glab hand everything after -- to git clone.
+    if gitea {
+        // With a parent, gt would make the default branch of a fork track the parent.
+        c.arg("--no-upstream");
+        if matches!(io, CloneIo::Captured(_)) {
+            c.arg("--no-input");
+        }
+    }
+    // The forge CLIs hand everything after -- to git clone.
     if !f.uses_git() && (branch.is_some() || size.is_some()) {
         c.arg("--");
     }
@@ -812,7 +957,7 @@ pub fn clone_one(
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
         CloneIo::Captured(ssh) => {
-            ssh.warn(|| ssh_alias.is_some() || uses_ssh(f, &target));
+            ssh.warn(|| ssh_alias.is_some() || announced.is_some() || uses_ssh(f, &target));
             captured_clone(&mut c, &r.qualified(), ssh.program())
         }
     };
@@ -825,16 +970,36 @@ pub fn clone_one(
     }
     cloned?;
     layout::invalidate()?;
-    if let Some(url) = alias_url
-        && url != target
-    {
-        verify_alias_clone(ctx, &r, &sources)?;
-        checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
-    }
+    let verify = || -> Result<()> {
+        if let Some(url) = alias_url
+            && url != target
+        {
+            verify_alias_clone(ctx, &r, &sources)?;
+            checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
+        } else if let Some(addresses) = announced {
+            ensure!(
+                stored_origin(&r)?.strip_suffix(b"\n") == Some(addresses.web.as_bytes()),
+                "{} changed the address of {} during the clone",
+                f.host,
+                r.qualified()
+            );
+            checkout_git(&r.path, &["remote", "set-url", "origin", &addresses.ssh])?;
+        } else if gitea {
+            // The server chose the address that gt cloned from.
+            let origin = String::from_utf8(stored_origin(&r)?)?;
+            let address = Address::parse(origin.trim_end_matches('\n'));
+            ensure!(
+                address.is_some_and(|address| belongs_to(ctx, &r, &address)),
+                mismatch(&r)
+            );
+        }
+        if verify_path || submodules || gitea {
+            verify_clone_path(ctx, &r)?;
+        }
+        Ok(())
+    };
+    verify().map_err(|reason| refused_clone(ctx, &r, reason))?;
     Mark::Success.say(format!("Cloned {}", printable(&r.qualified())));
-    if verify_path || submodules {
-        verify_clone_path(ctx, &r)?;
-    }
     if submodules {
         fetch_submodules(&r, io)?;
     }

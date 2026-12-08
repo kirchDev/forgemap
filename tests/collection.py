@@ -3333,6 +3333,494 @@ esac
             f"github.com|repo clone team/demo {target}",
         ])
 
+    def gitea(self, **forge):
+        """One Gitea forge and a double of gt 2 that knows the repositories in $HOME/repos."""
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "tea", "forges": {
+            "tea": {"type": "gitea", "host": "git.example:3000", "dir": "tea", **forge},
+        }}))
+        (self.home / "repos").mkdir()
+        self.gitea_repo("me/app")
+        self.tool("gt", """[ -z "$CLICOLOR_FORCE" ] || exit 96
+if [ "$*" = --version ]; then echo asked >> "$HOME/versions"; cat "$HOME/version"; exit; fi
+echo "$*" >> "$HOME/calls"
+fail() { echo "{\\"error\\":{\\"code\\":1,\\"message\\":\\"$1\\"$2}}" >&2; exit 1; }
+answer() { echo "$HOME/repos/$(echo "$1" | tr / +)"; }
+[ "$1 $2" = "--host git.example:3000" ] && [ -z "$GITEA_CLI_REPO" ] && [ -n "$GITEA_CLI_NO_UPDATE_NOTIFIER" ] || exit 98
+shift 2
+[ "$1" != --no-input ] || shift
+[ ! -e "$HOME/broken" ] || { cat "$HOME/broken" >&2; exit 1; }
+case "$1 $2" in
+    "repo view")
+        cat "$(answer "$3")" 2>/dev/null || fail "repository $3 not found" ',"status":404'
+        # The server can answer the next request differently.
+        [ ! -e "$(answer "$3").next" ] || mv "$(answer "$3").next" "$(answer "$3")";;
+    "config get") cat "$HOME/protocol";;
+    "repo list") cat "$HOME/page$8" 2>/dev/null || echo '[]';;
+    "repo create") echo "https://git.example:3000/$3";;
+    "repo fork") [ "$GITEA_CLI_HTTP_TIMEOUT" = 0 ] || exit 97; cat "$HOME/fork";;
+    "auth status") cat "$HOME/accounts";;
+    "repo clone")
+        # gt takes the protocol from the argument or its settings, and the address from the server.
+        case "$3" in
+            http://*|https://*) field=clone_url slug=${3#*://*/};;
+            ssh://*) field=ssh_url slug=${3#*://*/};;
+            *:*) field=ssh_url slug=${3#*:};;
+            *) field=clone_url slug=$3; ! grep -q '"ssh"' "$HOME/protocol" || field=ssh_url;;
+        esac
+        repo=$(answer "${slug%.git}")
+        [ -e "$repo" ] || fail "repository ${slug%.git} not found" ',"status":404'
+        url=$(tr , '\\n' < "$repo" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
+        git ls-remote --get-url "$url" > "$HOME/transport"
+        git init -q "$4" && git -C "$4" remote add origin "$url";;
+    *) exit 99;;
+esac""")
+        self.gitea_version("gt version 2.1.0 (2026-11-30)\nbuilt with go1.27.4")
+        self.gitea_protocol("https")
+        self.gitea_accounts({"user": "me", "active": True, "verified": True, "error": None})
+        return self.root / "tea"
+
+    def gitea_version(self, text):
+        (self.home / "version").write_text(f"{text}\n")
+
+    def gitea_protocol(self, name):
+        (self.home / "protocol").write_text(json.dumps({"git_protocol": name}))
+
+    def gitea_accounts(self, *accounts):
+        (self.home / "accounts").write_text(json.dumps(accounts))
+
+    def gitea_repo(self, slug, suffix="", **fields):
+        repo = {"id": 1, "full_name": slug, "clone_url": f"https://git.example:3000/{slug}.git",
+                "ssh_url": f"ssh://git@git.example:2222/{slug}.git", "empty": False}
+        (self.home / "repos" / (slug.replace("/", "+") + suffix)).write_text(json.dumps({**repo, **fields}))
+
+    def gitea_calls(self):
+        """The arguments of the calls since the last look."""
+        log = self.home / "calls"
+        lines = log.read_text().splitlines() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return [line.removeprefix("--host git.example:3000 ") for line in lines]
+
+    GITEA_VIEW = "--no-input repo view {} --json id,full_name,clone_url,ssh_url,empty"
+    GITEA_PROTOCOL = "--no-input config get git_protocol --json git_protocol"
+
+    def test_gitea_refuses_another_gt_and_other_versions_before_any_call(self):
+        self.gitea()
+        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        commands = [["clone", "me/new"], ["clone", "--list", "--forge", "tea"], ["create", "me/new"],
+                    ["fork", "team/app"], ["delete", "me/app", "--yes"]]
+        for version, message in (
+            ("1.7.4", "not Gitea's CLI"),
+            ("gt version 1.2.0 (2026-11-01)\nbuilt with go1.27.2", "gt 1.2.0 is not supported"),
+            ("gt version 3.0.0 (2027-11-01)\nbuilt with go1.28.0", "gt 3.0.0 is not supported. Install version 2"),
+            (None, "install"),
+        ):
+            if version:
+                self.gitea_version(version)
+            else:
+                (self.tools / ("gt.exe" if WINDOWS else "gt")).rename(self.tools / "off")
+            for args in commands:
+                with self.subTest(version=version, args=args):
+                    err = self.cli(*args, code=1).stderr
+                    self.assertIn("remote unreachable" if args[0] == "delete" else message, err)
+            checks = json.loads(self.cli("validate", "--json", code=1).stdout)["checks"]
+            [check] = [c for c in checks if c["name"].startswith("gt")]
+            self.assertEqual(check["severity"], "fail")
+            self.assertIn(message, check["message"])
+        self.assertEqual(self.gitea_calls(), [])
+        self.assertTrue(repo.exists())
+        self.assertFalse((self.root / "tea/me/new").exists())
+
+    def test_gitea_clones_with_every_option_and_never_prompts_in_parallel(self):
+        tea = self.gitea()
+        self.env["GITEA_CLI_REPO"] = "https://else.example/a/b"
+        app = tea / "me/app"
+        web, ssh = "https://git.example:3000/me/app.git", "ssh://git@git.example:2222/me/app.git"
+        view, protocol = self.GITEA_VIEW.format("me/app"), self.GITEA_PROTOCOL
+        for setting, args, calls, origin in (
+            ("https", [], [protocol, f"repo clone me/app {app} --no-upstream"], web),
+            ("https", ["--ssh"], [view, f"repo clone {web} {app} --no-upstream"], ssh),
+            ("ssh", [], [protocol, view, f"repo clone {web} {app} --no-upstream"], ssh),
+            ("ssh", ["--https"], [f"repo clone {web} {app} --no-upstream"], web),
+            ("https", ["--shallow"], [protocol, f"repo clone me/app {app} --no-upstream -- --depth=1"], web),
+            ("https", ["--partial"], [protocol, f"repo clone me/app {app} --no-upstream -- --filter=blob:none"], web),
+        ):
+            with self.subTest(setting=setting, args=args):
+                self.gitea_protocol(setting)
+                self.assertEqual(self.cli("clone", "me/app", *args).stdout, f"{app}\n")
+                self.assertEqual(self.gitea_calls(), calls)
+                self.assertEqual((self.home / "transport").read_text().strip(), origin)
+                self.assertEqual(self.git(app, "config", "remote.origin.url"), origin)
+                remove_tree(app)
+        self.gitea_protocol("https")
+        self.gitea_repo("me/two")
+        self.gitea_repo("Me/three")
+        (self.home / "versions").unlink()
+        self.cli("clone", "me/app", "me/two", "Me/three")
+        self.assertCountEqual(self.gitea_calls(), [self.GITEA_PROTOCOL] * 3 + [
+            f"repo clone {slug} {tea / slug} --no-upstream --no-input" for slug in ("me/app", "me/two", "Me/three")
+        ])
+        self.assertEqual((self.home / "versions").read_text().count("asked"), 1)
+        # Gitea ignores case, and namespaces have one level.
+        self.assertIn("Already cloned", self.cli("clone", "ME/App").stderr)
+        self.assertIn("limit of 1", self.cli("clone", "tea:a/b/c", code=1).stderr)
+        self.assertEqual(self.gitea_calls(), [])
+
+    def test_gitea_ssh_clones_stay_on_hosts_of_the_forge(self):
+        tea = self.gitea(aliases=["tea-work"])
+        app, transport = tea / "me/app", self.home / "transport"
+        self.gitea_repo("me/two")
+        for setting, args in (("ssh", []), ("https", ["--ssh"])):
+            self.gitea_protocol(setting)
+            for fields in ({"ssh_url": "git@else.example:me/app.git"}, {"ssh_url": "git@git.example:me/other.git"},
+                           {"ssh_url": ""}, {"ssh_url": "https://git.example:3000/me/app.git"},
+                           {"ssh_url": "ssh://g%69t@git.example:2222/me/app.git"},
+                           {"ssh_url": "ssh://git@git.example:2222/me/a%70p.git"},
+                           {"ssh_url": "ssh://git@git.example:2222/me/app.git?x"},
+                           {"ssh_url": "ssh://git@git.example:2222/me/app.git\n"},
+                           {"ssh_url": "ssh://git@git.example:2222/sub/me/app.git"},
+                           {"clone_url": "https://else.example/me/app.git"},
+                           {"clone_url": "https://m%65@git.example:3000/me/app.git"},
+                           {"clone_url": "https://me@git.example:3000/me/app.git"},
+                           {"clone_url": "https://git.example:3000/me/app.git#x"}):
+                with self.subTest(setting=setting, fields=fields):
+                    self.gitea_repo("me/app", **fields)
+                    err = self.cli("clone", "me/app", *args, code=1).stderr
+                    self.assertIn("announces the address", err)
+                    err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
+                    self.assertNotIn("Cloned tea:me/app", err)
+                    self.assertIn("Cloned tea:me/two", err)
+                    self.assertFalse(app.exists())
+                    remove_tree(tea / "me/two")
+            self.assertIn("does not exist", self.cli("clone", "me/gone", *args, code=1).stderr)
+            # A second answer of the server does not replace the checked address.
+            self.gitea_repo("me/app")
+            self.gitea_repo("me/app", ".next", ssh_url="git@else.example:me/app.git")
+            self.cli("clone", "me/app", *args)
+            for address in (transport.read_text().strip(), self.git(app, "config", "remote.origin.url")):
+                self.assertEqual(address, "ssh://git@git.example:2222/me/app.git")
+            remove_tree(app)
+            self.gitea_repo("me/app")
+            self.gitea_repo("me/app", ".next", clone_url="https://git.example:3000/me/other.git")
+            err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
+            self.assertIn("changed the address", err)
+            self.assertIn(f"renamed the repository to tea:me/other. The checkout stays at {app}", err)
+            self.assertNotIn("Cloned tea:me/app", err)
+            self.assertTrue(app.exists())
+            remove_tree(tea)
+            self.gitea_repo("me/app", full_name="team/tool")
+            self.assertIn("tea:me/app is now team/tool", self.cli("clone", "me/app", *args, code=1).stderr)
+            self.assertFalse(app.exists())
+            self.gitea_repo("me/app")
+            self.gitea_protocol("https")
+        # The origin is checked over HTTPS and in batches as well.
+        for path, named in (("me/other.git", True), ("me/a%70p.git", False), ("me/app.git?x", False)):
+            self.gitea_repo("me/app", clone_url=f"https://git.example:3000/{path}")
+            for slugs in (["me/app"], ["me/app", "me/two"], ["git@tea-work:me/app.git"]):
+                with self.subTest(path=path, slugs=slugs):
+                    err = self.cli("clone", *slugs, code=1).stderr
+                    self.assertIn(f"Origin at {app} does not match tea:me/app.", err)
+                    self.assertEqual("renamed the repository to tea:me/other." in err, named)
+                    self.assertIn(f"The checkout stays at {app}", err)
+                    self.assertNotIn("Cloned tea:me/app", err)
+                    self.assertTrue(app.exists())
+                    remove_tree(tea)
+        self.gitea_repo("me/app")
+        self.cli("clone", "git@tea-work:me/app.git")
+        self.assertEqual((self.home / "transport").read_text().strip(), "git@tea-work:me/app.git")
+        self.assertEqual(self.git(tea / "me/app", "config", "remote.origin.url"), "git@tea-work:me/app.git")
+
+    def test_gitea_creates_repositories(self):
+        tea = self.gitea()
+        self.gitea_repo("me/new")
+        self.assertEqual(self.cli("create", "me/new", "--readme").stdout, f"{tea / 'me/new'}\n")
+        self.cli("create", "team/tool", "--public", "--no-clone", "--template", "team/base", "--description", "A tool")
+        self.assertEqual(self.gitea_calls(), [
+            "repo create me/new --private --auto-init",
+            self.GITEA_PROTOCOL,
+            f"repo clone me/new {tea / 'me/new'} --no-upstream",
+            "repo create team/tool --public --description A tool --template team/base",
+        ])
+        self.assertIn("only available on GitLab", self.cli("create", "me/x", "--internal", code=1).stderr)
+        self.assertEqual(self.gitea_calls(), [])
+        (self.home / "broken").write_text("Error: denied\n")
+        err = self.cli("create", "team/denied", code=1).stderr
+        self.assertIn("denied", err)
+        self.assertNotIn("Created", err)
+        self.assertEqual(len(self.gitea_calls()), 1)
+
+    def test_gitea_forks_into_the_account_and_checks_the_answer(self):
+        tea = self.gitea()
+        self.gitea_repo("team/app", id=7)
+        fork = self.home / "fork"
+        self.assertIn("already in your namespace", self.cli("fork", "me/app", code=1).stderr)
+        self.repo("tea/me/app", "https://git.example:3000/else/app.git")
+        self.assertIn("does not match", self.cli("fork", "team/app", code=1).stderr)
+        self.assertFalse(any("repo fork" in call for call in self.gitea_calls()))
+        remove_tree(tea)
+        for answer in ({"full_name": "me/app", "parent": None}, {"full_name": "me/app", "parent": {"id": 8}},
+                       {"full_name": "else/app", "parent": {"id": 7}}):
+            fork.write_text(json.dumps(answer))
+            self.assertIn("not a fork", self.cli("fork", "team/app", code=1).stderr)
+        self.assertFalse(tea.exists())
+        self.gitea_calls()
+        # An existing fork can have another name.
+        self.gitea_repo("me/renamed")
+        fork.write_text(json.dumps({"full_name": "me/renamed", "parent": {"id": 7}}))
+        target = tea / "me/renamed"
+        for _ in range(2):
+            self.assertEqual(self.cli("fork", "team/app").stdout, f"{target}\n")
+        calls = self.gitea_calls()
+        self.assertEqual(calls.count("--no-input repo fork team/app --json id,full_name,parent"), 2)
+        self.assertEqual(sum("repo clone" in call for call in calls), 1)
+        self.assertEqual(self.git(target, "remote", "get-url", "upstream"), "https://git.example:3000/team/app.git")
+        self.assertIn("does not exist", self.cli("fork", "team/gone", code=1).stderr)
+
+    def test_gitea_discovery_reads_every_page(self):
+        self.gitea()
+        row = {"archived": False, "fork": False}
+        (self.home / "page1").write_text(json.dumps([
+            {"full_name": "me/app", **row}, {"full_name": "team/old", "archived": True, "fork": False},
+        ]))
+        (self.home / "page2").write_text(json.dumps([{"full_name": "team/app", "archived": False, "fork": True}]))
+        self.repo("tea/Me/App")
+        self.env["CLICOLOR_FORCE"] = "1"
+        self.assertEqual(self.cli("clone", "--list").stdout, "tea:team/app\n")
+        del self.env["CLICOLOR_FORCE"]
+        self.assertEqual(self.gitea_calls(), [
+            f"--no-input repo list --json full_name,archived,fork --limit 200 --page {n}" for n in (1, 2, 3)
+        ])
+        self.assertEqual(self.cli("clone", "--list", "--no-forks").stdout, "")
+        self.assertEqual(self.cli("clone", "--list", "--owned", "--archived").stdout, "")
+        (self.home / "broken").write_text(json.dumps({"error": {"code": 4, "message": "no account\n\x1b[2J"}}))
+        err = self.cli("clone", "--list", "--forge", "tea", code=1).stderr
+        self.assertIn("no account\\n\\u{1b}[2J", err)
+        self.assertIn("gt auth login --host git.example:3000", err)
+
+    def test_gitea_deletes_only_after_a_clear_answer(self):
+        self.gitea()
+        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        answer = self.home / "repos/me+app"
+        good = answer.read_text()
+        broken = self.home / "broken"
+
+        def kept(reason):
+            for args in (["delete", "me/app", "--yes"], ["cleanup", "--days", "0", "--yes"]):
+                out = self.cli(*args, code=1 if args[0] == "delete" else 0)
+                self.assertIn(reason, out.stdout + out.stderr)
+                self.assertTrue(repo.exists())
+
+        for text in ("", "[]", "{}", '{"full_name":null}', "me/app", '{"full_name":"../x"}',
+                     good.replace("me/app\"", "else.example/me/app\""), good.replace("false", "null")):
+            with self.subTest(stdout=text):
+                answer.write_text(text)
+                kept("remote unreachable")
+        for text in (
+            "", "repository me/app not found (404)", '{"error":{"status":404}}',
+            '{"error":{"message":"repository me/app not found"}}',
+            '{"error":{"message":"user not found","status":404}}',
+            '{"error":{"message":"cannot reach https://git.example:3000"}}',
+        ):
+            with self.subTest(stderr=text):
+                broken.write_text(text)
+                kept("remote unreachable")
+        broken.unlink()
+        answer.unlink()
+        kept("remote no longer exists")
+        self.git(repo, "remote", "set-url", "origin", "https://else.example/me/app.git")
+        answer.write_text(good)
+        self.gitea_calls()
+        kept("remote unreachable")
+        self.assertEqual(self.gitea_calls(), [])
+        self.git(repo, "remote", "set-url", "origin", "https://git.example:3000/me/app.git")
+        self.cli("delete", "me/app", "--yes")
+        self.assertFalse(repo.exists())
+
+    def kept_by_origin(self, repo, slug, origins):
+        """Try to delete a checkout with each origin, and expect that only the marked ones allow it."""
+        for origin, allowed in origins.items():
+            with self.subTest(origin=origin):
+                self.git(repo, "remote", "set-url", "origin", origin)
+                out = self.cli("delete", slug, "--dry-run", code=0 if allowed else 1)
+                report = json.loads(self.cli("cleanup", "--days", "0", "--dry-run", "--format=json").stdout)
+                self.assertEqual(report["candidates"], [str(repo)] if allowed else [])
+                if not allowed:
+                    self.assertRegex(out.stderr, "not an address|unreachable")
+
+    def accepts_a_port_from_git(self, repo, slug, host):
+        """An origin without the announced SSH port works with the Git setting that the refusal names."""
+        origin = f"git@{host}:{slug}.git"
+        setting = [f"url.ssh://git@{host}:2222/.insteadOf", f"git@{host}:"]
+        self.git(repo, "remote", "set-url", "origin", origin)
+        hint = f'git config --global --add url."ssh://git@{host}:2222/".insteadOf "git@{host}:"'
+        self.assertIn(hint, self.cli("delete", slug, "--yes", code=1).stderr)
+        self.assertIn(hint, self.cli("cleanup", "--days", "0", "--yes").stdout)
+        # A rule that the user already has for this address stays. Git applies only one rule.
+        self.git(repo, "config", "--global", setting[0], "short:")
+        self.git(repo, "config", "--global", "--add", *setting)
+        self.assertEqual(self.git(repo, "config", "--global", "--get-all", setting[0]), f"short:\n{setting[1]}")
+        self.kept_by_origin(repo, slug, {origin: True, f"short:{slug}.git": True})
+        self.git(repo, "config", "--global", "--unset-all", setting[0])
+        self.git(repo, "config", "--global", f"url.git@{host}:.insteadOf", "short:")
+        self.git(repo, "remote", "set-url", "origin", f"short:{slug}.git")
+        err = self.cli("delete", slug, "--yes", code=1).stderr
+        self.assertIn("not an address", err)
+        self.assertNotIn("git config", err)
+        self.git(repo, "config", "--global", "--unset-all", f"url.git@{host}:.insteadOf")
+
+    def test_a_clone_without_a_checkout_is_not_said_to_stay(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", "exit 0")
+        err = self.cli("clone", "team/app", code=1).stderr
+        self.assertIn("is not a checkout", err)
+        self.assertNotIn("stays", err)
+
+    def test_gitea_needs_a_host_without_a_path(self):
+        for host in ("git.example/gitea", "https://git.example", "git.example:3000/"):
+            (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "tea", "forges": {
+                "tea": {"type": "gitea", "host": host, "dir": "tea"}}}))
+            self.assertIn("A scheme or a path is not supported", self.cli("clone", "me/app", code=1).stderr)
+
+    def test_deletion_needs_an_origin_that_the_forge_announces(self):
+        self.gitea(aliases=["ssh.example", "tea-work"])
+        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        self.kept_by_origin(repo, "me/app", {
+            "https://git.example:3000/me/app.git": True,
+            "https://me@GIT.example:3000/me/app": True,
+            "https://me:token@git.example:3000/me/app.git": True,
+            "https://m%65@git.example:3000/me/app.git": False,
+            "https://git.example:3000/me/a%70p.git": False,
+            "https://git.example:3000/me/app.git?x": False,
+            "ssh://g%69t@git.example:2222/me/app.git": False,
+            "ssh://git@git.example:2222/me/app.git#x": False,
+            "ssh://git:x@git.example:2222/me/app.git": False,
+            "http://git.example:3000/me/app.git": False,
+            "https://git.example/me/app.git": False,
+            "https://git.example:3001/me/app.git": False,
+            "ssh://git@git.example:2222/me/app.git": True,
+            "ssh://git@git.example:2223/me/app.git": False,
+            "ssh://me@git.example:2222/me/app.git": False,
+            "ssh://git.example:2222/me/app.git": False,
+            "git@git.example:me/app.git": False,
+            "ssh://git@ssh.example:2222/me/app.git": False,
+            "git@tea-work:me/app.git": False,
+        })
+        self.accepts_a_port_from_git(repo, "me/app", "git.example")
+        for url in ("ssh://g%69t@git.example:2222/me/app.git", "ssh://git@git.example:2222/sub/me/app.git"):
+            self.gitea_repo("me/app", ssh_url=url)
+            self.kept_by_origin(repo, "me/app", {"ssh://git@git.example:2222/me/app.git": False, url: False})
+        # An old name still leads to the repository.
+        self.gitea_repo("me/app", full_name="me/new", clone_url="https://git.example:3000/me/new.git")
+        self.kept_by_origin(repo, "me/app", {"https://git.example:3000/me/app.git": True})
+        self.gitea_repo("me/app")
+        worktree = self.root / "linked"
+        self.git(repo, "worktree", "add", "-qb", "topic", worktree)
+        self.git(repo, "update-ref", "refs/remotes/origin/topic", "topic")
+        self.git(repo, "remote", "set-url", "origin", "ssh://git@git.example:2223/me/app.git")
+        self.assertIn("not an address", self.cli("wt", "remove", "topic", "--yes", cwd=repo, code=1).stderr)
+        self.assertTrue(worktree.exists())
+        self.git(repo, "remote", "set-url", "origin", "ssh://git@git.example:2222/me/app.git")
+        self.cli("wt", "remove", "topic", "--yes", cwd=repo)
+        self.assertFalse(worktree.exists())
+        self.gitea_repo("me/app", ssh_url="git@ssh.example:me/app.git")
+        self.kept_by_origin(repo, "me/app", {
+            "git@ssh.example:me/app.git": True,
+            "ssh://git@ssh.example/me/app.git": True,
+            "ssh://git@ssh.example:2222/me/app.git": False,
+            "git@git.example:me/app.git": False,
+        })
+        self.gitea_repo("me/app", ssh_url="git@else.example:me/app.git", clone_url=None)
+        self.kept_by_origin(repo, "me/app", {
+            "git@else.example:me/app.git": False, "https://git.example:3000/me/app.git": False,
+        })
+        self.gitea_calls()
+        # gt would read the first part as a host.
+        self.kept_by_origin(repo, "me/app", {"https://git.example:3000/else.example/me/app.git": False})
+        self.assertEqual(self.gitea_calls(), [])
+
+    def test_gitlab_deletion_needs_an_announced_origin(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "lab", "forges": {
+            "lab": {"type": "gitlab", "host": "lab.example:8443", "dir": "lab", "aliases": ["ssh.example"]},
+        }}))
+        project = {"path_with_namespace": "a/b/app", "http_url_to_repo": "https://lab.example:8443/a/b/app.git",
+                   "ssh_url_to_repo": "ssh://git@lab.example:2222/a/b/app.git"}
+        answer = self.home / "project"
+        self.tool("glab", '[ "$GITLAB_HOST" = lab.example:8443 ] && cat "$HOME/project"')
+        repo = self.repo("lab/a/b/app", "https://lab.example:8443/a/b/app.git")
+        answer.write_text(json.dumps(project))
+        self.kept_by_origin(repo, "a/b/app", {
+            "https://lab.example:8443/a/b/app.git": True,
+            "https://lab.example:8444/a/b/app.git": False,
+            "ssh://git@lab.example:2222/a/b/app.git": True,
+            "ssh://git@lab.example:2223/a/b/app.git": False,
+            "git@lab.example:a/b/app.git": False,
+            "git@ssh.example:a/b/app.git": False,
+            "ssh://g%69t@lab.example:2222/a/b/app.git": False,
+            "https://lab.example:8443/a/b/a%70p.git": False,
+        })
+        self.accepts_a_port_from_git(repo, "a/b/app", "lab.example")
+        for url in ("https://lab.example:8443/lab/a/b/app.git", "https://l%61b@lab.example:8443/a/b/app.git"):
+            answer.write_text(json.dumps({**project, "http_url_to_repo": url}))
+            self.kept_by_origin(repo, "a/b/app", {"https://lab.example:8443/a/b/app.git": False})
+        answer.write_text(json.dumps({**project, "ssh_url_to_repo": "git@ssh.example:a/b/app.git"}))
+        self.kept_by_origin(repo, "a/b/app", {"git@ssh.example:a/b/app.git": True})
+        answer.write_text(json.dumps({"path_with_namespace": "a/b/app"}))
+        self.kept_by_origin(repo, "a/b/app", {"https://lab.example:8443/a/b/app.git": False})
+
+    def test_gitea_keeps_commits_that_an_empty_remote_lacks(self):
+        self.gitea()
+        origin = "https://git.example:3000/me/app.git"
+        repo = self.repo("tea/me/app", origin)
+        self.gitea_repo("me/app", empty=True)
+        for args in (["delete", "me/app", "--yes", "--include-unpushed"], ["cleanup", "--days", "0", "--yes"]):
+            out = self.cli(*args, code=1 if args[0] == "delete" else 0)
+            self.assertIn("the repository on git.example:3000 is empty", out.stdout + out.stderr)
+            self.assertTrue(repo.exists())
+        remove_tree(repo)
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        self.git(repo, "remote", "add", "origin", origin)
+        self.cli("delete", "me/app", "--yes")
+        self.assertFalse(repo.exists())
+
+    def test_gitea_move_follows_a_rename(self):
+        tea = self.gitea()
+        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        self.gitea_repo("me/app", full_name="team/tool")
+        self.cli("move", cwd=repo)
+        self.assertEqual(self.git(tea / "team/tool", "remote", "get-url", "origin"),
+                         "https://git.example:3000/team/tool.git")
+
+    def test_gitea_account_and_config(self):
+        self.gitea()
+
+        def auth():
+            checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+            [check] = [c for c in checks if c["name"] == "gt auth (tea)"]
+            return check["severity"], check["message"]
+
+        self.assertEqual(auth(), ("ok", "authenticated at git.example:3000"))
+        self.assertEqual(self.gitea_calls(), ["--no-input auth status --verify --json user,active,verified,error"])
+        old = {"user": "old", "active": False, "verified": False, "error": "expired"}
+        for accounts, expected in (
+            ([old, {"user": "me", "active": True, "verified": True}], ("ok", "authenticated at git.example:3000")),
+            ([], ("warn", "Not logged in. Run gt auth login --host git.example:3000")),
+            ([old, old], ("warn", "Not logged in. Run gt auth login --host git.example:3000")),
+            ([old], ("warn", "expired")),
+        ):
+            with self.subTest(accounts=accounts):
+                self.gitea_accounts(*accounts)
+                self.assertEqual(auth(), expected)
+        self.cli("forge", "add", "two", "--type", "gitea", "--dir", "two", code=1)
+        self.cli("forge", "add", "two", "--type", "gitea", "--host", "two.example", "--dir", "two", "--protocol", "ssh")
+        forges = json.loads(self.cli("config", "show").stdout)["config"]["forges"]
+        self.assertEqual(forges["two"]["protocol"], "ssh")
+        self.gitea_calls()
+        config = json.loads((self.root / "forgemap.config.json").read_text())
+        config["forges"]["tea"]["host"] = ""
+        (self.root / "forgemap.config.json").write_text(json.dumps(config))
+        self.assertIn("no host", self.cli("clone", "tea:me/app", code=1).stderr)
+        self.assertEqual(self.gitea_calls(), [])
+
     def test_create_gitlab_clones_canonical_identity_and_recovers_existing_checkout(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({
             "forges": {"lab": {"type": "gitlab", "dir": "lab", "host": "git.example"}},
@@ -3468,7 +3956,7 @@ esac
         self.assertNotIn("POST", calls.read_text())
 
     def test_create_refuses_unsupported_forges_and_failed_imports(self):
-        for kind in ["git", "gitea", "codeberg"]:
+        for kind in ["git", "codeberg"]:
             (self.root / "forgemap.config.json").write_text(json.dumps({
                 "forges": {"other": {"type": kind, "dir": "repos", "host": "git.example"}},
             }))
@@ -3595,7 +4083,7 @@ esac
         self.assertIn("not a fork", self.cli("fork", "team/tool", code=1).stderr)
         self.assertNotIn("repo clone", calls.read_text())
 
-        for kind in ["git", "gitea", "codeberg"]:
+        for kind in ["git", "codeberg"]:
             (self.root / "forgemap.config.json").write_text(json.dumps({
                 "forges": {"other": {"type": kind, "dir": "repos", "host": "git.example"}},
             }))

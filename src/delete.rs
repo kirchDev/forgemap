@@ -1,7 +1,7 @@
 use crate::{
     color::{self, Mark},
     config::{Loaded, flag, strarg},
-    git::{checkout_path, git, remote},
+    git::{checkout_path, git, look_up},
     layout::{self, Repo},
     output::printable,
     platform, tags,
@@ -259,11 +259,13 @@ impl Evaluation {
         let Some(f) = ctx.cfg.forges.get(&self.repo.forge) else {
             return Some("unknown forge".into());
         };
+        // Gitea and GitLab say below which SSH addresses they have.
+        let announces = matches!(f.kind.as_str(), "gitea" | "gitlab");
         if !slug
             .host
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
-            && !(f.is_azure() && slug.matches_host(f))
+            && !((f.is_azure() || announces) && slug.matches_host(f))
             && !slug.on_bitbucket_ssh(f)
         {
             return Some("remote unreachable".into());
@@ -271,8 +273,14 @@ impl Evaluation {
         let Ok((owner, name)) = slug.address_for(f) else {
             return Some("remote unreachable".into());
         };
-        match remote(f, &format!("{owner}/{name}"), &self.origin) {
-            Ok(Some(_)) => None,
+        let slug = format!("{owner}/{name}");
+        match look_up(f, &slug, &self.origin) {
+            Ok(Some(found)) => found
+                .objection(f, &slug, &self.origin, || self.expanded())
+                .or_else(|| {
+                    (found.empty && self.has_commits())
+                        .then(|| format!("the repository on {} is empty", f.host))
+                }),
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),
         }
@@ -296,6 +304,19 @@ impl Evaluation {
                 Err(error.strip_prefix(&kept).unwrap_or(&error).into())
             }
         }
+    }
+    /// Whether Git reads the stored origin as another address.
+    fn expanded(&self) -> bool {
+        !git(
+            &self.repo.path,
+            &["config", "--get-all", "remote.origin.url"],
+        )
+        .is_ok_and(|stored| stored == self.origin)
+    }
+    /// Remote-tracking branches count too: they can outlive the content of the remote.
+    fn has_commits(&self) -> bool {
+        !git(&self.repo.path, &["rev-list", "--all", "--max-count=1"])
+            .is_ok_and(|commit| commit.is_empty())
     }
     /// Returns false if the repository stays because it is frozen. A `delete` names
     /// one repository and ignores that state.
