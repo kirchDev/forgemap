@@ -39,6 +39,16 @@ code {
   font-size: 13px;
 }
 
+/* Two spaces in a name are not one. */
+.mono,
+.name,
+.reason,
+code,
+h2,
+.card li span {
+  white-space: pre-wrap;
+}
+
 .muted,
 header nav span {
   color: var(--muted);
@@ -204,6 +214,13 @@ section > * {
 
 #delete {
   align-self: start;
+}
+
+#select {
+  padding-left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
 }
 
 .title,

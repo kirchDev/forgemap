@@ -33,7 +33,8 @@ pub struct Evaluation {
     trees: Vec<Tree>,
     unpushed: bool,
     stashes: usize,
-    age: i64,
+    /// When the last commit was made, if that is known.
+    last: Option<i64>,
     origin: String,
     /// The newest last commit that still counts as idle.
     cutoff: Option<i64>,
@@ -153,7 +154,7 @@ fn evaluate(repo: Repo, cutoff: Option<i64>) -> Result<Option<Evaluation>> {
         trees,
         unpushed,
         stashes,
-        age: last.unwrap_or(0),
+        last,
         origin,
         cutoff,
     }))
@@ -287,21 +288,30 @@ impl Evaluation {
     }
     /// Why a repository that was idle no longer is.
     fn revived(&self, now: &Self) -> Option<String> {
-        let idle = self.cutoff.is_none_or(|c| now.age > 0 && now.age <= c);
-        (!idle).then(|| "no longer idle".into())
+        let cutoff = self.cutoff?;
+        now.last
+            .is_none_or(|last| last > cutoff)
+            .then(|| "no longer idle".into())
     }
     pub fn idle_days(&self) -> i64 {
-        (unix_now() - self.age) / 86400
+        (unix_now() - self.last.unwrap_or_default()) / 86400
     }
-    /// Delete one candidate of a cleanup. If it no longer qualifies, the reason comes back.
-    pub fn clean_up(&self, ctx: &Loaded, a: &ArgMatches) -> Result<(), String> {
-        match self.remove(ctx, a, true) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("frozen".into()),
+    /// Delete one candidate of a cleanup, unless it no longer qualifies or `stopped` says
+    /// so just before the removal.
+    pub fn clean_up(
+        &self,
+        ctx: &Loaded,
+        a: &ArgMatches,
+        stopped: &dyn Fn() -> Option<String>,
+    ) -> Outcome {
+        match self.remove(ctx, a, true, stopped) {
+            Ok(true) => Outcome::Deleted,
+            Ok(false) => Outcome::Kept("frozen".into()),
+            Err(error) if error.is::<Incomplete>() => Outcome::Incomplete(format!("{error:#}")),
             Err(error) => {
                 let error = format!("{error:#}");
                 let kept = format!("Kept {}: ", self.repo.path.display());
-                Err(error.strip_prefix(&kept).unwrap_or(&error).into())
+                Outcome::Kept(error.strip_prefix(&kept).unwrap_or(&error).into())
             }
         }
     }
@@ -320,7 +330,13 @@ impl Evaluation {
     }
     /// Returns false if the repository stays because it is frozen. A `delete` names
     /// one repository and ignores that state.
-    fn remove(&self, ctx: &Loaded, a: &ArgMatches, keep_frozen: bool) -> Result<bool> {
+    fn remove(
+        &self,
+        ctx: &Loaded,
+        a: &ArgMatches,
+        keep_frozen: bool,
+        stopped: &dyn Fn() -> Option<String>,
+    ) -> Result<bool> {
         // Re-evaluate after confirmation. A user may have changed a checkout while the prompt was open.
         let current = layout::scan_quietly(ctx)?
             .repos
@@ -364,16 +380,40 @@ impl Evaluation {
             let root = platform::canonicalize(&self.repo.path)?;
             crate::worktrees::ensure_removable(&root, &inspected)?;
         }
-        platform::remove_tree(&self.repo.path).with_context(|| {
-            format!(
-                "Cannot delete all of {}. Delete the rest of the folder yourself",
-                self.repo.path.display()
-            )
-        })?;
-        layout::invalidate()?;
+        if let Some(reason) = stopped() {
+            bail!("Kept {}: {reason}", self.repo.path.display())
+        }
+        let removed = platform::remove_tree(&self.repo.path);
+        // The cache expires by itself, and the repository is gone either way.
+        if let Err(error) = layout::invalidate() {
+            let line = format!("Cannot refresh the list of repositories: {error}");
+            let _ = writeln!(std::io::stderr(), "{}", Mark::Warning.err(line));
+        }
+        removed.with_context(|| Incomplete(self.repo.path.clone()))?;
         Ok(true)
     }
 }
+/// What became of one candidate of a cleanup.
+pub enum Outcome {
+    Deleted,
+    Kept(String),
+    Incomplete(String),
+}
+
+/// The removal of a repository failed after it had started.
+#[derive(Debug)]
+struct Incomplete(PathBuf);
+
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "Cannot delete all of {}. Delete the rest of the folder yourself",
+            self.0.display()
+        )
+    }
+}
+
 /// The refusals of `git worktree remove`, for systems where Git must not delete the files.
 /// It also refuses submodules, which the checks for nested checkouts and submodule data
 /// already do.
@@ -494,7 +534,7 @@ pub fn remove_checkout(
             stashes: git(&record.path, &["stash", "list", "--format=%gd"])?
                 .lines()
                 .count(),
-            age: 0,
+            last: None,
             cutoff: None,
             origin: git(&repo.path, &["remote", "get-url", "origin"])
                 .context("Refusing to remove a worktree without an origin")?,
@@ -647,7 +687,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        e.remove(ctx, a, false)?;
+        e.remove(ctx, a, false, &|| None)?;
         prune(ctx)?;
         deleted = true;
     }
@@ -696,8 +736,8 @@ pub fn plan(ctx: &Loaded, a: &ArgMatches, repos: Vec<Repo>) -> Result<Plan> {
             Err(error) => plan.failures.push((repo, error)),
         }
     }
-    plan.candidates.sort_by_key(|e| e.age);
-    plan.kept.sort_by_key(|(e, _)| e.age);
+    plan.candidates.sort_by_key(|e| e.last);
+    plan.kept.sort_by_key(|(e, _)| e.last);
     Ok(plan)
 }
 pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -804,7 +844,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut deleted = vec![];
     for e in candidates {
         let path = e.repo.path.to_str();
-        if e.remove(ctx, a, true)? {
+        if e.remove(ctx, a, true, &|| None)? {
             deleted.push(json!(path));
         } else {
             let shown = printable(&e.repo.path.to_string_lossy());

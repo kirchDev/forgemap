@@ -1662,6 +1662,23 @@ echo "${{2#repos/}}" """)
         self.cli("delete", "team/frozen", "--yes")
         self.assertFalse(frozen.exists())
 
+    def test_cleanup_deletes_a_repository_from_the_start_of_unix_time(self):
+        self.env["GIT_COMMITTER_DATE"] = "@0 +0000"
+        repos = [self.repo("comGithub/team/zero", "https://github.com/team/zero")]
+        self.env["GIT_COMMITTER_DATE"] = "2018-01-02T03:04:05Z"
+        repos.append(self.repo("comGithub/team/old", "https://github.com/team/old"))
+        self.tool("gh", 'echo "${2#repos/}"')
+        report = json.loads(self.cli("cleanup", "--yes", "--format=json").stdout)
+        self.assertEqual(report["deleted"], [str(repo) for repo in repos])
+
+    def test_a_broken_scan_cache_does_not_stop_a_cleanup(self):
+        repos = [self.repo(f"comGithub/team/{n}", f"https://github.com/team/{n}") for n in "ab"]
+        (self.home / ".cache/forgemap/scan-native-v1.json").mkdir(parents=True)
+        self.tool("gh", 'echo "${2#repos/}"')
+        out = self.cli("cleanup", "--yes", "--no-cache", "--format=json")
+        self.assertEqual(sorted(json.loads(out.stdout)["deleted"]), [str(repo) for repo in repos])
+        self.assertIn("Cannot refresh the list of repositories", out.stderr)
+
     def test_cleanup_keeps_a_repository_that_is_no_longer_idle(self):
         repo = self.repo("comGithub/team/idle", "https://github.com/team/idle")
         # The first remote check comes after the one for the last commit.

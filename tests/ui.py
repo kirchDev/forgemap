@@ -269,13 +269,14 @@ class Ui(Fixture):
         self.git(busy, "update-ref", "refs/remotes/origin/main", "HEAD")
         self.tool("gh", f'test "$2" != repos/team/gone || {{ echo "HTTP 404" >&2; exit 1; }}\n{REMOTE}')
         result = self.api("/api/delete", confirmed)
-        self.assertEqual(result["deleted"], [{"name": "github:team/clean"}])
-        self.assertEqual({row["name"]: row["reason"] for row in result["kept"]}, {
-            "github:team/dirty": f"uncommitted changes in {dirty}",
-            "github:team/frozen": "frozen",
-            "github:team/busy": "no longer idle",
-            "github:team/unpushed": "unpushed commits",
-            "github:team/gone": "remote no longer exists",
+        self.assertEqual([(row["repo"], row["path"]) for row in result["deleted"]], [("clean", str(clean))])
+        self.assertEqual(result["incomplete"], [])
+        self.assertEqual({row["repo"]: row["reason"] for row in result["kept"]}, {
+            "dirty": f"uncommitted changes in {dirty}",
+            "frozen": "frozen",
+            "busy": "no longer idle",
+            "unpushed": "unpushed commits",
+            "gone": "remote no longer exists",
         })
         self.assertFalse(clean.exists())
         for repo in (dirty, frozen, busy, unpushed, gone, other, kept):
@@ -292,6 +293,7 @@ class Ui(Fixture):
         self.start()
         shown = self.api("/api/checkouts")
         self.assertEqual(shown["roots"], [str(self.root)])
+        self.assertEqual(shown["forges"], ["github"])
         reported = json.loads(self.cli("status", "--worktrees", "--format=json").stdout)
         rows = [{key: row[key] for key in reported[0]} for row in shown["rows"]]
         self.assertEqual(rows, reported)
@@ -327,12 +329,56 @@ class Ui(Fixture):
                 self.assertNotRegex(text, "[\x00-\x1f‮]")
         if not WINDOWS:
             self.assertIn("gpj\\u{202e}exe", [row["repo"] for row in rows])
+            self.assertIn("\\xff", [row["repo"] for row in rows])
         page = self.enter(self.secret).text
         self.assertNotIn("onerror", page)
         confirmed = self.api("/api/cleanup")
         everything = list(range(len(confirmed["candidates"])))
         result = self.api("/api/delete", {"list": confirmed["list"], "confirmed": everything})
         self.assertEqual(len(result["deleted"]), len(names), result)
+
+    def test_different_names_look_different(self):
+        shown = {"a b": "a b", "a  b": "a  b", "a\u3164": "a\\u{3164}", "a\U000e0041": "a\\u{e0041}",
+                 "a\xa0b": "a\\u{a0}b", "a": "a"}
+        if not WINDOWS:
+            shown |= {"a ": "a\\u{20}", " a": "\\u{20}a", "a\\u{3164}": "a\\\\u{3164}",
+                      "a\u202e": "a\\u{202e}", "a\\u{202e}": "a\\\\u{202e}"}
+            if sys.platform == "linux":
+                shown |= {os.fsdecode(b"a\xff"): "a\\xff", os.fsdecode(b"a\xfe"): "a\\xfe", "a\ufffd": "a\ufffd"}
+        for name in shown:
+            self.repo(f"comGithub/team/{name}", "https://github.com/team/app")
+        self.start()
+        plan = self.api("/api/cleanup")
+        for rows in (self.api("/api/checkouts")["rows"], plan["candidates"]):
+            self.assertEqual(sorted(row["repo"] for row in rows), sorted(shown.values()))
+            self.assertEqual(len({row["path"] for row in rows}), len(shown))
+            for row in rows:
+                self.assertTrue(row["path"].endswith(os.sep + row["repo"]), row)
+
+    def test_a_finished_deletion_does_not_depend_on_the_cache(self):
+        repo, = self.idle("app")
+        self.start()
+        confirmed = self.confirm("app")
+        (self.home / ".cache/forgemap/scan-native-v1.json").mkdir(parents=True)
+        result = self.api("/api/delete", confirmed)
+        self.assertEqual(([row["repo"] for row in result["deleted"]], result["kept"]), (["app"], []))
+        self.assertFalse(repo.exists())
+
+    @unittest.skipIf(WINDOWS or os.geteuid() == 0, "needs a folder that this user cannot change")
+    def test_a_partly_deleted_repository_is_not_called_kept(self):
+        repo, = self.idle("app")
+        (repo / "locked").mkdir()
+        (repo / "locked/file").touch()
+        self.git(repo, "add", ".")
+        self.git(repo, "commit", "-qm", "file")
+        self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        (repo / "locked").chmod(0o500)
+        self.addCleanup((repo / "locked").chmod, 0o700)
+        self.start()
+        result = self.api("/api/delete", self.confirm("app"))
+        self.assertEqual((result["deleted"], result["kept"]), ([], []))
+        self.assertEqual([row["repo"] for row in result["incomplete"]], ["app"])
+        self.assertIn("Delete the rest of the folder yourself", result["incomplete"][0]["reason"])
 
     def test_open_starts_only_the_configured_editor(self):
         app, _ = self.idle("app", "web")
@@ -416,7 +462,7 @@ class Ui(Fixture):
         self.assertEqual(crowd[0].recv(1), b"")
 
     @unittest.skipIf(WINDOWS, "the event also ends the double of gh")
-    def test_the_end_waits_for_the_current_deletion(self):
+    def test_the_end_stops_before_the_next_removal(self):
         first, second = self.idle("first", "second")
         # Like a terminal that was closed: every message fails.
         terminal, stderr = os.pipe()
@@ -440,9 +486,33 @@ class Ui(Fixture):
         self.assertEqual(self.server.wait(20), 0)
         thread.join()
         result, = results
-        self.assertEqual(len(result["deleted"]), 1)
-        self.assertEqual([row["reason"] for row in result["kept"]], ["forgemap ui was ended"])
-        self.assertEqual(sorted([first.exists(), second.exists()]), [False, True])
+        self.assertEqual(result["deleted"], [])
+        self.assertEqual([row["reason"] for row in result["kept"]], ["forgemap ui was ended"] * 2)
+        self.assertTrue(first.exists() and second.exists())
+
+    @unittest.skipIf(WINDOWS, "the event also ends Git")
+    def test_the_end_waits_for_a_removal_that_has_started(self):
+        repo, = self.idle("app")
+        (repo / ".git/info").mkdir(exist_ok=True)
+        (repo / ".git/info/exclude").write_text("build\n")
+        parts = [repo / f"build/{n}" for n in range(40)]
+        for part in parts:
+            part.mkdir(parents=True)
+            for n in range(500):
+                (part / str(n)).touch()
+        self.start()
+        confirmed = self.confirm("app")
+        results = []
+        thread = threading.Thread(target=lambda: results.append(self.api("/api/delete", confirmed)))
+        thread.start()
+        self.addCleanup(thread.join)
+        while all(part.exists() for part in parts):
+            time.sleep(0.001)
+        self.server.send_signal(signal.SIGINT)
+        self.assertEqual(self.server.wait(20), 0)
+        thread.join()
+        self.assertEqual([row["repo"] for row in results[0]["deleted"]], ["app"])
+        self.assertFalse(repo.exists())
 
     def test_there_is_no_other_address_and_no_structured_output(self):
         for option in ("--host=0.0.0.0", "--port=80", "--bind=::"):

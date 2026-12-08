@@ -24,8 +24,11 @@ const errors = {};
 let found = null;
 let selected = null;
 let action = '';
-/** The names of candidates to keep. They stay unchecked when the list is refreshed. */
-const unchecked = new Set();
+/** The numbers of the candidates to delete, as the server sent them. */
+const checked = new Set();
+let deleting = false;
+/** Whether the result of a deletion never arrived. */
+let unknown = false;
 
 /** Build an element. Text never becomes HTML. */
 function el(tag, className, ...children) {
@@ -42,13 +45,18 @@ async function request(path, body) {
     options.headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(body);
   }
-  let response;
+  let response, value;
   try {
     response = await fetch(path, options);
+    value = await response.json();
   } catch {
-    throw new Error('forgemap ui no longer runs. Start it again');
+    throw new Error(
+      deleting || unknown
+        ? 'No connection to forgemap ui. A deletion may still be running. The terminal shows its result'
+        : 'No connection to forgemap ui. If it has ended, start it again',
+      { cause: 'connection' }
+    );
   }
-  const value = await response.json();
   if (!response.ok) throw new Error(value.error);
   return value;
 }
@@ -162,27 +170,39 @@ const candidates = () =>
   data.cleanup.candidates
     .map((row, index) => ({ row, index }))
     .filter(({ row }) => inForge(row));
-const chosen = () =>
-  candidates().filter(({ row }) => !unchecked.has(qualified(row)));
-const sum = (rows) => rows.reduce((all, { row }) => all + row.bytes, 0);
+const chosen = () => candidates().filter(({ index }) => checked.has(index));
+
+/** The sum of some sizes, which says if it misses one. */
+function total(sizes) {
+  const known = sizes.filter((bytes) => bytes !== null);
+  const sum = known.reduce((all, bytes) => all + bytes, 0);
+  if (known.length === sizes.length) return size(sum);
+  return known.length ? `${size(sum)} and an unknown size` : 'unknown size';
+}
 
 function renderDelete() {
   const rows = chosen();
-  $('delete').hidden = !rows.length;
-  $('delete').textContent =
-    `Delete ${repositories(rows.length)}, ${size(sum(rows))}`;
+  const shown = candidates().length;
+  $('select').hidden = !shown;
+  $('all').checked = shown > 0 && rows.length === shown;
+  $('all').indeterminate = rows.length > 0 && rows.length < shown;
+  $('delete').hidden = !shown;
+  $('delete').disabled = deleting || !rows.length;
+  $('delete').textContent = rows.length
+    ? `Delete ${repositories(rows.length)}, ${total(rows.map(({ row }) => row.bytes))}`
+    : 'Delete';
 }
 
 function renderCleanup() {
   const rows = candidates();
   $('candidates').replaceChildren(
-    ...rows.map(({ row }) => {
+    ...rows.map(({ row, index }) => {
       const box = el('input');
       box.type = 'checkbox';
-      box.checked = !unchecked.has(qualified(row));
+      box.checked = checked.has(index);
       box.onchange = () => {
-        if (box.checked) unchecked.delete(qualified(row));
-        else unchecked.add(qualified(row));
+        if (box.checked) checked.add(index);
+        else checked.delete(index);
         renderDelete();
       };
       return el(
@@ -222,12 +242,11 @@ function renderCleanup() {
 
 function renderStats() {
   const forges = data.stats.forges.filter(inForge);
-  const all = forges.reduce((n, forge) => n + forge.bytes, 0);
   const repos = forges.reduce((n, forge) => n + forge.repositories, 0);
   const complete = forges.every((forge) => forge.complete);
   const note = (total) => (total.complete ? '' : ' (incomplete)');
   $('total').textContent =
-    `${repositories(repos)}, ${size(all)}${note({ complete })}`;
+    `${repositories(repos)}, ${total(forges.map((forge) => forge.bytes))}${note({ complete })}`;
   const spaces = forges.flatMap((forge) => forge.namespaces);
   const largest = Math.max(1, ...spaces.map((space) => space.bytes));
   $('usage').replaceChildren(
@@ -263,7 +282,8 @@ function renderStats() {
 }
 
 function renderForges() {
-  const names = new Set(data.repos.rows.map((row) => row.forge));
+  // All configured ones, so a forge stays selected without repositories.
+  const names = data.repos.forges;
   const value = $('forge').value;
   const option = (name, label) => {
     const node = el('option', '', label);
@@ -272,9 +292,9 @@ function renderForges() {
   };
   $('forge').replaceChildren(
     option('', 'All'),
-    ...[...names].map((name) => option(name, name))
+    ...names.map((name) => option(name, name))
   );
-  $('forge').value = names.has(value) ? value : '';
+  $('forge').value = names.includes(value) ? value : '';
 }
 
 function render() {
@@ -287,7 +307,7 @@ function render() {
     if (name === current) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   }
-  $('refresh').disabled = Boolean(loading[current]);
+  $('refresh').disabled = Boolean(loading[current] || deleting);
   $('message').className = errors[current] ? 'bad' : 'muted';
   const wait =
     current === 'cleanup'
@@ -320,10 +340,12 @@ async function load(name) {
   if (loading[name]) return;
   loading[name] = true;
   delete errors[name];
+  if (name === 'cleanup') checked.clear();
   render();
   try {
     const value = await request(sources[name]);
     data[name] = value;
+    if (name === 'cleanup') checked.clear();
     if (name === 'repos') {
       selected = null;
       found = null;
@@ -404,28 +426,36 @@ function ask() {
 }
 
 async function remove(body) {
-  $('delete').disabled = true;
+  deleting = true;
+  checked.clear();
+  render();
   $('result').replaceChildren(el('p', '', 'Deleting…'));
   try {
-    const { deleted, kept } = await request('/api/delete', body);
-    const list = (title, rows) =>
-      rows.length ? [el('h2', '', title), el('ul', 'card', ...rows)] : [];
-    $('result').replaceChildren(
-      ...list(
-        'Deleted',
-        deleted.map(({ name }) => el('li', 'reason name', name))
-      ),
-      ...list(
-        'Not deleted',
-        kept.map(({ name, reason }) =>
-          el('li', 'reason', el('div', 'name', name), el('div', 'bad', reason))
+    const { deleted, incomplete, kept } = await request('/api/delete', body);
+    unknown = false;
+    const list = (title, rows) => {
+      const items = rows.map((row) =>
+        el(
+          'li',
+          'reason',
+          el('div', 'name', qualified(row)),
+          el('div', 'bad', row.reason ?? '')
         )
-      )
+      );
+      return items.length
+        ? [el('h2', '', title), el('ul', 'card', ...items)]
+        : [];
+    };
+    $('result').replaceChildren(
+      ...list('Deleted', deleted),
+      ...list('Not completely deleted', incomplete),
+      ...list('Not deleted', kept)
     );
   } catch (error) {
+    if (error.cause === 'connection') unknown = true;
     $('result').replaceChildren(el('p', 'bad', error.message));
   }
-  $('delete').disabled = false;
+  deleting = false;
   delete data.stats;
   await Promise.all([load('cleanup'), load('repos')]);
 }
@@ -446,12 +476,21 @@ $('refresh').onclick = () => {
 };
 $('forge').onchange = () => {
   action = '';
+  checked.clear();
   render();
 };
 $('search').oninput = search;
 $('open-work').onchange = render;
 $('edit').onclick = edit;
 $('delete').onclick = ask;
+$('all').onchange = () => {
+  checked.clear();
+  if ($('all').checked) candidates().forEach(({ index }) => checked.add(index));
+  for (const box of $('candidates').querySelectorAll('input')) {
+    box.checked = $('all').checked;
+  }
+  renderDelete();
+};
 $('web').onclick = () => {
   const name = word(qualified(data.repos.rows[selected]), '<repository>');
   action = `forgemap open --web ${name}`;

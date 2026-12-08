@@ -72,8 +72,13 @@
         <section id="cleanup" hidden>
           <p>
             These repositories had no commit for a year, have no local work and
-            still exist on their forge. Only the local copy is deleted.
+            still exist on their forge. Select the ones whose local copy should
+            go.
           </p>
+          <label id="select">
+            <input id="all" type="checkbox" />
+            Select all
+          </label>
           <ul id="candidates" class="card"></ul>
           <button id="delete" type="button" class="danger"></button>
           <div id="result" role="status"></div>
@@ -104,7 +109,10 @@
       <form method="dialog">
         <h2 id="question"></h2>
         <ul id="confirmed"></ul>
-        <p>forgemap checks each of them again before it deletes the folder.</p>
+        <p>
+          Everything in these folders is deleted, also ignored files such as
+          <code>.env</code>. forgemap checks each repository again first.
+        </p>
         <div class="tools">
           <button value="cancel" autofocus>Cancel</button>
           <button value="delete" class="danger">Delete</button>

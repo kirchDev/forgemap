@@ -4,10 +4,10 @@ use crate::{
     cli,
     color::Mark,
     config::Loaded,
-    delete::{self, Evaluation},
+    delete::{self, Evaluation, Outcome},
     http::{Connection, Reply, Request},
     layout::{self, Repo},
-    open, output, platform, projects, stats,
+    open, output, platform, stats,
     worktrees::{self, State},
 };
 use anyhow::{Context, Result, ensure};
@@ -19,7 +19,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::{IsTerminal, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{PathBuf, is_separator},
     process::Stdio,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -67,23 +67,78 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Make characters visible that hide or reorder the text around them, so that a name
-/// looks like no other one.
-fn visible(value: Value) -> Value {
-    let hides = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+/// Whether a character is blank or changes the text around it.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || (c != ' ' && c.is_whitespace())
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+        // Otherwise a name could contain what stands for another character. On Windows,
+        // a backslash only separates folders.
+        || (c == '\\' && !is_separator(c))
+}
+
+fn escaped(text: &str) -> String {
+    let show = |c: char| match hides(c) {
+        true => c.escape_default().to_string(),
+        false => c.to_string(),
     };
+    text.chars().map(show).collect()
+}
+
+/// A name or path so that no other one looks the same, except for similar letters.
+fn exact(name: &OsStr) -> String {
+    let mut text = String::new();
+    for chunk in name.as_encoded_bytes().utf8_chunks() {
+        text += &escaped(chunk.valid());
+        for byte in chunk.invalid() {
+            text += &format!("\\x{byte:02x}");
+        }
+    }
+    // Nobody sees a space at the end of a name.
+    let parts = text.split_inclusive(is_separator).map(|part| {
+        let name = part.trim_end_matches(is_separator);
+        let inner = name.trim_matches(' ');
+        let start = name.len() - name.trim_start_matches(' ').len();
+        let end = name.len() - start - inner.len();
+        let space = |n| "\\u{20}".repeat(n);
+        space(start) + inner + &space(end) + &part[name.len()..]
+    });
+    parts.collect()
+}
+
+/// The namespace and name of a repository. Those in `repo` replace bytes that are not
+/// UTF-8, so take them from the path where it has them.
+fn exact_slug(repo: &Repo) -> (String, String) {
+    let slug = repo.slug();
+    let depth = slug.split('/').count();
+    let parts: Vec<_> = repo.path.iter().collect();
+    let parts = &parts[parts.len().saturating_sub(depth)..];
+    let same = parts.iter().map(|part| part.to_string_lossy());
+    if !same.eq(slug.split('/')) {
+        return (exact(repo.owner.as_ref()), exact(repo.name.as_ref()));
+    }
+    let mut parts: Vec<_> = parts.iter().map(|part| exact(part)).collect();
+    let name = parts.pop().unwrap_or_default();
+    (parts.join("/"), name)
+}
+
+/// What names a repository in every view.
+fn identify(row: &mut Value, repo: &Repo) {
+    let (owner, name) = exact_slug(repo);
+    row["forge"] = json!(exact(repo.forge.as_ref()));
+    row["owner"] = json!(owner);
+    row["repo"] = json!(name);
+    row["path"] = json!(exact(repo.path.as_os_str()));
+}
+
+/// Escape all texts of a report that a command would print.
+fn visible(value: Value) -> Value {
     match value {
-        Value::String(text) if text.contains(hides) => text
-            .chars()
-            .map(|c| match hides(c) {
-                true => c.escape_default().to_string(),
-                false => c.to_string(),
-            })
-            .collect::<String>()
-            .into(),
+        Value::String(text) => escaped(&text).into(),
         Value::Array(values) => values.into_iter().map(visible).collect(),
         Value::Object(map) => map.into_iter().map(|(k, v)| (k, visible(v))).collect(),
         value => value,
@@ -287,10 +342,10 @@ impl Server {
                 "/api/checkouts" => self.checkouts(),
                 "/api/search" => return Ok((self.search(&request.query)?, None)),
                 "/api/cleanup" => self.plan(),
-                _ => stats::measure(&self.ctx, &self.stats),
+                _ => stats::measure(&self.ctx, &self.stats).map(visible),
             };
             let value = value.map_err(failed)?;
-            return Ok((Reply::json(200, &visible(value)), None));
+            return Ok((Reply::json(200, &value), None));
         }
         let origin = request.header("origin")?;
         if origin != Some(&format!("http://{}", self.host)) {
@@ -315,7 +370,7 @@ impl Server {
         let layout = layout::scan_quietly(&self.ctx)?;
         let unreadable = layout.unreadable.iter();
         let problems = unreadable
-            .map(|f| format!("Cannot read {}: {}", f.path.display(), f.error))
+            .map(|f| escaped(&format!("Cannot read {}: {}", f.path.display(), f.error)))
             .collect();
         Ok((layout.repos, problems))
     }
@@ -327,19 +382,23 @@ impl Server {
         let shown: Vec<_> = rows
             .iter()
             .map(|row| {
-                let mut shown = row.report.clone();
+                let mut shown = visible(row.report.clone());
+                identify(&mut shown, &row.repo);
                 let forge = &self.ctx.cfg.forges[&row.repo.forge];
                 shown["main"] = json!(row.main);
-                shown["folder"] = json!(projects::folder(&row.repo.path));
-                shown["path"] = json!(row.repo.path.to_string_lossy());
+                shown["folder"] = json!(row.repo.path.file_name().map(exact));
                 shown["web"] = json!(open::web_url(forge, &row.repo).ok().map(String::from));
                 shown
             })
             .collect();
         let roots = self.ctx.roots()?;
-        let roots: Vec<_> = roots.iter().map(|root| root.to_string_lossy()).collect();
+        let roots: Vec<_> = roots.iter().map(|root| exact(root.as_os_str())).collect();
+        let forges = self.ctx.cfg.forges.keys();
+        let forges: Vec<_> = forges.map(|forge| exact(forge.as_ref())).collect();
         let list = lock(&self.checkouts).replace(rows);
-        Ok(json!({"list": list, "roots": roots, "rows": shown, "problems": problems}))
+        Ok(
+            json!({"list": list, "roots": roots, "forges": forges, "rows": shown, "problems": problems}),
+        )
     }
 
     /// The rows whose project matches like in `status --query`.
@@ -370,7 +429,11 @@ impl Server {
     fn plan(&self) -> Result<Value> {
         let (repos, problems) = self.scan()?;
         let plan = delete::plan(&self.ctx, &self.cleanup, repos)?;
-        let name = |repo: &Repo| json!({"forge": repo.forge, "owner": repo.owner, "repo": repo.name, "path": repo.path.to_string_lossy()});
+        let name = |repo: &Repo| {
+            let mut row = json!({});
+            identify(&mut row, repo);
+            row
+        };
         let sizes = crate::git::pool(&plan.candidates, 16, |e| {
             stats::disk_usage(&e.repo.path).ok()
         });
@@ -388,17 +451,17 @@ impl Server {
         let idle = plan.kept.iter().map(|(e, reason)| {
             let mut row = name(&e.repo);
             row["idleDays"] = json!(e.idle_days());
-            row["reason"] = json!(reason);
+            row["reason"] = json!(escaped(reason));
             row
         });
         let failed = plan.failures.iter().map(|(repo, error)| {
             let mut row = name(repo);
-            row["reason"] = json!(error.to_string());
+            row["reason"] = json!(escaped(&error.to_string()));
             row
         });
         let kept: Vec<_> = idle.chain(failed).collect();
         let folders = delete::empties(&self.ctx)?;
-        let folders: Vec<_> = folders.iter().map(|path| path.to_string_lossy()).collect();
+        let folders: Vec<_> = folders.iter().map(|path| exact(path.as_os_str())).collect();
         let list = lock(&self.candidates).replace(plan.candidates);
         Ok(
             json!({"list": list, "candidates": candidates, "kept": kept, "emptyFolders": folders, "problems": problems}),
@@ -440,28 +503,36 @@ impl Server {
             candidates.replace(vec![]);
             rows
         };
-        let (mut deleted, mut kept) = (vec![], vec![]);
+        let (mut deleted, mut incomplete, mut kept) = (vec![], vec![], vec![]);
+        let stopped = || {
+            let stopping = self.stopping.load(SeqCst);
+            stopping.then(|| "forgemap ui was ended".to_owned())
+        };
         for (index, candidate) in candidates.iter().enumerate() {
             if !delete.confirmed.contains(&index) {
                 continue;
             }
-            let repo = &candidate.repo;
-            let result = match self.stopping.load(SeqCst) {
-                true => Err("forgemap ui was ended".into()),
-                false => candidate.clean_up(&self.ctx, &self.cleanup),
+            let outcome = match stopped() {
+                Some(reason) => Outcome::Kept(reason),
+                None => candidate.clean_up(&self.ctx, &self.cleanup, &stopped),
             };
-            let name = repo.qualified();
-            match result {
-                Ok(()) => {
-                    say(Mark::Success, output::printable(&format!("Deleted {name}")));
-                    deleted.push(json!({ "name": name }));
-                }
-                Err(reason) => {
-                    let line = format!("Not deleted: {name}: {reason}");
-                    say(Mark::Warning, output::printable(&line));
-                    kept.push(json!({"name": name, "reason": reason}));
-                }
-            }
+            let name = candidate.repo.qualified();
+            let (mark, line, list, reason) = match outcome {
+                Outcome::Deleted => (Mark::Success, "Deleted", &mut deleted, None),
+                Outcome::Incomplete(e) => (
+                    Mark::Error,
+                    "Not completely deleted",
+                    &mut incomplete,
+                    Some(e),
+                ),
+                Outcome::Kept(e) => (Mark::Warning, "Not deleted", &mut kept, Some(e)),
+            };
+            let why = reason.as_ref().map(|reason| format!(": {reason}"));
+            let line = format!("{line}: {name}{}", why.unwrap_or_default());
+            say(mark, output::printable(&line));
+            let mut row = json!({"reason": reason.as_deref().map(escaped)});
+            identify(&mut row, &candidate.repo);
+            list.push(row);
         }
         if !deleted.is_empty()
             && let Err(error) = delete::prune(&self.ctx)
@@ -471,7 +542,7 @@ impl Server {
                 format!("Cannot remove empty folders: {error:#}"),
             );
         }
-        let report = visible(json!({"deleted": deleted, "kept": kept}));
+        let report = json!({"deleted": deleted, "incomplete": incomplete, "kept": kept});
         Ok((Reply::json(200, &report), guard))
     }
 }
