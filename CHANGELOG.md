@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.19.0](https://github.com/kirchDev/forgemap/compare/v0.18.1...v0.19.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **list:** `list` and `status` leave out a linked worktree if its project is shown, and `status --strict` ignores changes in it. Add `--worktrees` to include linked worktrees.
+
+### Features
+
+* **clone:** make the selected repositories easier to see ([40ac3fe](https://github.com/kirchDev/forgemap/commit/40ac3fe6d7b6a47cfa5735cdb64b4b2093443eb1))
+* color the output for people ([5b5b204](https://github.com/kirchDev/forgemap/commit/5b5b204995ab6f367270010484a8c2bf121d6db2))
+* **gitea:** support Gitea through its CLI ([#210](https://github.com/kirchDev/forgemap/issues/210)) ([4b16016](https://github.com/kirchDev/forgemap/commit/4b1601651c3f2d1904e5874faad3a701d0b0818d))
+* **list:** show linked worktrees below their project ([#205](https://github.com/kirchDev/forgemap/issues/205)) ([5b5b204](https://github.com/kirchDev/forgemap/commit/5b5b204995ab6f367270010484a8c2bf121d6db2))
+* support Windows without WSL ([#201](https://github.com/kirchDev/forgemap/issues/201)) ([62aaa3f](https://github.com/kirchDev/forgemap/commit/62aaa3fabad9da1865339e641b6690d4bf0a6292))
+
+
+### Bug Fixes
+
+* **cleanup:** keep a repository that is no longer idle ([0c2bea7](https://github.com/kirchDev/forgemap/commit/0c2bea7816a0ae57be9a5a8523a0e5322a6c7bec))
+* **cleanup:** print the report if a cleanup stops ([0c2bea7](https://github.com/kirchDev/forgemap/commit/0c2bea7816a0ae57be9a5a8523a0e5322a6c7bec))
+* **config:** find settings folders behind links ([2499cbe](https://github.com/kirchDev/forgemap/commit/2499cbef9b794909bbd3e9c5d498f499784376b7))
+* **delete:** compare the origin with the addresses that a GitLab server announces ([4b16016](https://github.com/kirchDev/forgemap/commit/4b1601651c3f2d1904e5874faad3a701d0b0818d))
+* **delete:** keep files in the folder of an unused submodule ([0a3f44c](https://github.com/kirchDev/forgemap/commit/0a3f44c7ea96e372ed53c59e4689a367c35cae01))
+* **delete:** name the worktrees that are already removed after a stop ([0a3f44c](https://github.com/kirchDev/forgemap/commit/0a3f44c7ea96e372ed53c59e4689a367c35cae01))
+* **delete:** remove only the linked worktrees of the report ([0a3f44c](https://github.com/kirchDev/forgemap/commit/0a3f44c7ea96e372ed53c59e4689a367c35cae01))
+* **delete:** repeat all local checks directly before a removal ([#212](https://github.com/kirchDev/forgemap/issues/212)) ([0a3f44c](https://github.com/kirchDev/forgemap/commit/0a3f44c7ea96e372ed53c59e4689a367c35cae01))
+* **import:** do not move a repository into another one ([2499cbe](https://github.com/kirchDev/forgemap/commit/2499cbef9b794909bbd3e9c5d498f499784376b7))
+* **list:** keep repositories in a worktree folder with their project ([#214](https://github.com/kirchDev/forgemap/issues/214)) ([40ac3fe](https://github.com/kirchDev/forgemap/commit/40ac3fe6d7b6a47cfa5735cdb64b4b2093443eb1))
+* **worktree:** keep new worktrees in the repository ([#209](https://github.com/kirchDev/forgemap/issues/209)) ([2499cbe](https://github.com/kirchDev/forgemap/commit/2499cbef9b794909bbd3e9c5d498f499784376b7))
+* **worktree:** refuse a target folder that is in use ([2499cbe](https://github.com/kirchDev/forgemap/commit/2499cbef9b794909bbd3e9c5d498f499784376b7))
+
 ## [0.18.1](https://github.com/kirchDev/forgemap/compare/v0.18.0...v0.18.1) (2026-12-07)
 
 
