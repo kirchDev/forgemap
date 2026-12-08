@@ -986,13 +986,16 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     for e in candidates {
         let path = e.repo.path.to_str();
         let removed = e.remove(ctx, a, true, &|| None);
-        if let Err(error) = &removed
-            && let Some(stopped) = error.downcast_ref::<Stopped>()
-        {
+        if let Err(error) = &removed {
+            // Repositories before this one can be gone already.
+            let stopped = error.downcast_ref::<Stopped>();
+            let reason = stopped.map_or_else(|| format!("{error:#}"), |s| s.reason.clone());
             let errors = report["errors"].as_array_mut().unwrap();
-            errors.push(json!({"path":path,"error":stopped.reason}));
+            errors.push(json!({"path":path,"error":reason}));
             report["deleted"] = json!(deleted);
-            report["removedWorktrees"] = stopped.report();
+            if let Some(stopped) = stopped {
+                report["removedWorktrees"] = stopped.report();
+            }
             crate::output::result(a, report)?;
             return removed.map(|_| ());
         }

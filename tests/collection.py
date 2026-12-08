@@ -1671,6 +1671,42 @@ echo "${{2#repos/}}" """)
         report = json.loads(self.cli("cleanup", "--yes", "--format=json").stdout)
         self.assertEqual(report["deleted"], [str(repo) for repo in repos])
 
+    def test_a_cleanup_that_stops_reports_what_it_deleted(self):
+        for format in ("json", "yaml", None):
+            with self.subTest(format=format):
+                (self.home / "checked").unlink(missing_ok=True)
+                self.tool("gh", 'echo "${2#repos/}"')
+                repos = []
+                for year, name in enumerate(("first", "second", "third"), 2016):
+                    self.env["GIT_COMMITTER_DATE"] = f"{year}-01-02T03:04:05Z"
+                    name = f"{name}-{format}"
+                    repos.append(self.repo(f"comGithub/team/{name}", f"https://github.com/team/{name}"))
+                first, second, third = repos
+                # Each repository is checked once for the report. The second one changes after that.
+                self.tool("gh", f"""
+if test "${{2##*/}}" = "{second.name}"; then
+    test ! -e "$HOME/checked" || touch "{second}/work"
+    touch "$HOME/checked"
+fi
+echo "${{2#repos/}}" """)
+                options = [f"--format={format}"] if format else []
+                out = self.cli("cleanup", "--yes", "--no-cache", *options, code=1)
+                reason = f"Kept {second}: uncommitted changes in {second}"
+                self.assertIn(reason, out.stderr)
+                self.assertEqual([repo.exists() for repo in repos], [False, True, True])
+                if format == "json":
+                    report = json.loads(out.stdout)
+                    self.assertEqual(report["deleted"], [str(first)])
+                    self.assertEqual(report["errors"], [{"path": str(second), "error": reason}])
+                    self.assertNotIn("removedWorktrees", report)
+                elif format == "yaml":
+                    errors, deleted = out.stdout.split("\ndeleted:")
+                    self.assertIn("uncommitted changes in", errors)
+                    self.assertIn(first.name, deleted)
+                    self.assertNotIn(second.name, deleted)
+                for repo in (second, third):
+                    repo.rename(self.home / repo.name)
+
     def test_a_broken_scan_cache_does_not_stop_a_cleanup(self):
         repos = [self.repo(f"comGithub/team/{n}", f"https://github.com/team/{n}") for n in "ab"]
         (self.home / ".cache/forgemap/scan-native-v1.json").mkdir(parents=True)
