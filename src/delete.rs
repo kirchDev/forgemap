@@ -482,11 +482,7 @@ impl Evaluation {
                 return Ok(true);
             }
             let deleted = platform::remove_tree(path);
-            // The cache expires by itself, and the repository is gone either way.
-            if let Err(error) = layout::invalidate() {
-                let line = format!("Cannot refresh the list of repositories: {error}");
-                let _ = writeln!(std::io::stderr(), "{}", Mark::Warning.err(line));
-            }
+            layout::invalidate();
             deleted.with_context(|| {
                 format!(
                     "Cannot delete all of {}. Delete the rest of the folder yourself",
@@ -632,7 +628,7 @@ pub fn remove_checkout(
         let last = evaluate_target()?;
         refuse(first.replaced_by(&last))?;
         remove_worktree(&repo.path, &selected.path, last.trees[0].dirty)?;
-        layout::invalidate()?;
+        layout::invalidate();
         removed = true;
     }
     crate::output::result(

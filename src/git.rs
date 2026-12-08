@@ -997,7 +997,7 @@ pub fn clone_one(
         }
     }
     cloned?;
-    layout::invalidate()?;
+    layout::invalidate();
     let verify = || -> Result<()> {
         if let Some(url) = alias_url
             && url != target

@@ -220,12 +220,18 @@ class Collection(Fixture):
             self.assertIn("Invalid repository path", self.cli(command, "--", slug, code=1).stderr)
         self.assertFalse((self.root / "started").exists())
 
-    def test_a_scan_counts_even_if_its_cache_cannot_be_written(self):
+    def test_commands_work_without_their_scan_cache(self):
         (self.root / "forgemap.config.json").write_text("{}")
-        repo = self.repo("comGithub/team/project")
+        repo = self.repo("comGithub/team/project", "git@github.com:team/project.git")
         (self.home / ".cache/forgemap/scan-native-v1.json/occupied").mkdir(parents=True)
         rows = json.loads(self.cli("status", "--format=json").stdout)
         self.assertEqual([row["localPath"] for row in rows], [str(repo)])
+
+        self.tool("gh", """git init -q "$4" && git -C "$4" remote add origin https://github.com/team/wrong.git""")
+        out = self.cli("clone", "team/new", code=1)
+        self.assertIn("Cannot refresh the list of repositories", out.stderr)
+        # The check after the download still runs.
+        self.assertIn("team/wrong", out.stderr)
 
     def test_agent_remote_discovery_never_clones(self):
         config = self.root / "forgemap.config.json"

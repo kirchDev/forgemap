@@ -481,22 +481,26 @@ fn save(dir: &Path, file: &Path, cache: &Cache) -> Result<()> {
     tmp.persist(file)?;
     Ok(())
 }
-pub fn invalidate() -> Result<()> {
+/// Call this after a change. The cache expires by itself, so the change counts either way.
+pub fn invalidate() {
     let Some(base) = cache_home() else {
-        return Ok(());
+        return;
     };
     let file = base.join("forgemap/scan-native-v1.json");
     let mut tries = 20;
-    loop {
-        match fs::remove_file(&file) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    while let Err(error) = fs::remove_file(&file) {
+        match error.kind() {
+            ErrorKind::NotFound => return,
             // On Windows, another process may be replacing the file right now.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries > 0 => {
+            ErrorKind::PermissionDenied if tries > 0 => {
                 tries -= 1;
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(e) => return Err(e.into()),
+            _ => {
+                let line = format!("Cannot refresh the list of repositories: {error}");
+                let _ = writeln!(std::io::stderr(), "{}", Mark::Warning.err(line));
+                return;
+            }
         }
     }
 }
