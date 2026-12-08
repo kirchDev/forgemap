@@ -41,6 +41,12 @@ pub fn command() -> Command {
             .hide_possible_values(true)
             .value_parser(["auto", "always", "never"]),
         )
+        .arg(
+            option("parent", "End with this process, which started this one")
+                .global(true)
+                .hide(true)
+                .value_parser(value_parser!(u32)),
+        )
         .styles(crate::color::HELP)
         .subcommand(worktree())
         .subcommand(backup())
@@ -380,6 +386,13 @@ fn sync() -> Command {
             )
             .conflicts_with("pull"),
         )
+        .arg(
+            flag(
+                "skip-mirrors",
+                "Skip repositories whose Git settings let a fetch change local branches",
+            )
+            .conflicts_with("pull"),
+        )
         .arg(option(
             "concurrency",
             "Number of parallel workers (default: 4)",
@@ -603,7 +616,7 @@ fn mcp() -> Command {
         .arg(
             option(
                 "config",
-                "Path to the forgemap config (overrides walk-up discovery)",
+                "Path to the forgemap config (default: the user-level config)",
             )
             .value_parser(value_parser!(PathBuf)),
         )

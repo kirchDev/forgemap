@@ -485,16 +485,28 @@ fn add_settings(cmd: &mut Command, settings: &[(&str, &str)]) -> Result<()> {
 /// repository and gives up on a dead connection, also if nobody can end it any more.
 pub fn unattended(cmd: &mut Command, ssh: &BatchSsh) -> Result<()> {
     refuse_prompts(cmd, ssh.program());
-    add_settings(
-        cmd,
-        &[
-            ("core.hooksPath", "/dev/null"),
-            ("core.fsmonitor", "false"),
-            ("http.lowSpeedLimit", "1"),
-            ("http.lowSpeedTime", "120"),
-        ],
-    )
+    let hooks = HOOK_EVENTS.map(|event| format!("hook.{event}.enabled"));
+    let mut settings = vec![
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        // It would go on in the background.
+        ("maintenance.auto", "false"),
+        ("http.lowSpeedLimit", "1"),
+        ("http.lowSpeedTime", "120"),
+    ];
+    settings.extend(hooks.iter().map(|key| (key.as_str(), "false")));
+    add_settings(cmd, &settings)
 }
+
+/// The events of `git clone`, `fetch`, `worktree add` and what they call. Hooks for them can
+/// also be in the Git config. Git 2.54 knows such hooks, but has no switch for an event yet.
+const HOOK_EVENTS: [&str; 5] = [
+    "post-checkout",
+    "post-index-change",
+    "post-merge",
+    "pre-auto-gc",
+    "reference-transaction",
+];
 
 /// Before origin gets the SSH alias: the client must have cloned the requested
 /// repository, from an address that Git replaced with the alias. Git sends the
@@ -1341,6 +1353,31 @@ enum Synced {
     Skipped(&'static str),
 }
 
+/// Whether a fetch writes only remote-tracking branches, tags and other refs of no branch.
+fn keeps_branches(path: &Path) -> Result<bool> {
+    // --list succeeds without a match, so an error is always a broken config.
+    let config = checkout_bytes(path, &["config", "--list", "-z"])?;
+    Ok(config.split(|byte| *byte == 0).all(|entry| {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((key, refspec)) = entry.split_once('\n') else {
+            return true;
+        };
+        if !key.starts_with("remote.") || !key.ends_with(".fetch") {
+            return true;
+        }
+        let Some((_, to)) = refspec.split_once(':').filter(|(_, to)| !to.is_empty()) else {
+            return true;
+        };
+        // Git completes a short name to a branch. Some systems ignore the case.
+        let to = to.to_lowercase();
+        let kind = to.strip_prefix("refs/").and_then(|to| to.split_once('/'));
+        kind.is_some_and(|(kind, _)| {
+            !kind.contains('*')
+                && !["heads", "stash", "bisect", "rewritten", "worktree"].contains(&kind)
+        })
+    }))
+}
+
 fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
     let pull = flag(a, "pull");
     if pull {
@@ -1354,14 +1391,23 @@ fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
         }
     }
 
-    let args: &[&str] = if pull {
-        &["pull", "--ff-only"]
+    let mut args = if pull {
+        vec!["pull", "--ff-only"]
     } else if flag(a, "no-prune") {
         // The option also overrules fetch.prune in the Git config.
-        &["fetch", "--all", "--no-prune"]
+        vec!["fetch", "--all", "--no-prune"]
     } else {
-        &["fetch", "--all", "--prune"]
+        vec!["fetch", "--all", "--prune"]
     };
+    if flag(a, "skip-mirrors") {
+        if !keeps_branches(&repo.path)? {
+            return Ok(Synced::Skipped(
+                "its Git settings let a fetch change local branches",
+            ));
+        }
+        // A submodule has settings of its own.
+        args.push("--no-recurse-submodules");
+    }
     if flag(a, "dry-run") {
         if !pull {
             checkout_command(&repo.path)?;
@@ -1373,7 +1419,19 @@ fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
         checkout_command(&repo.path)?
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_SSH_COMMAND", BATCH_SSH)
-            .args(args),
+            // The hint below is recognized by the untranslated text.
+            .env("LANGUAGE", "en")
+            .args(&args),
+    );
+    // Git's own text can contain an address with a password, so only this case is named.
+    let replaced = result.as_ref().is_ok_and(|out| {
+        let text = String::from_utf8_lossy(&out.stderr);
+        flag(a, "no-prune") && text.contains("git remote prune")
+    });
+    ensure!(
+        !replaced,
+        "Failed to sync {slug}: the remote replaced a branch such as x by x/y. Run sync without \
+         --no-prune, which removes the old remote-tracking branch"
     );
     ensure!(
         result.is_ok_and(|o| o.status.success()),

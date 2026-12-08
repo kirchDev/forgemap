@@ -46,7 +46,11 @@ use windows_sys::Win32::{
         },
         IO::DeviceIoControl,
         Ioctl::FSCTL_SET_REPARSE_POINT,
-        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
+        },
         Pipes::PeekNamedPipe,
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
@@ -494,19 +498,33 @@ pub struct Group(pub Child, OwnedHandle);
 
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::start(command, 0)
+        Self::start(command, 0, false)
     }
 
     /// For a server without a console: no window opens, and the programs do not keep the
     /// streams of the server open.
-    pub fn spawn_hidden(command: &mut Command) -> io::Result<Self> {
+    pub fn spawn_hidden(command: &mut Command, end_with_server: bool) -> io::Result<Self> {
         keep_streams();
-        Self::start(command, CREATE_NO_WINDOW)
+        Self::start(command, CREATE_NO_WINDOW, end_with_server)
     }
 
-    fn start(command: &mut Command, flags: u32) -> io::Result<Self> {
+    fn start(command: &mut Command, flags: u32, end_with_server: bool) -> io::Result<Self> {
         // SAFETY: both arguments are optional.
         let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
+        if end_with_server {
+            // Windows closes the only handle of the job when this process ends.
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: the job is open, and the structure has the size that is passed.
+            check(unsafe {
+                SetInformationJobObject(
+                    job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                )
+            })?;
+        }
         // Suspended, so that it cannot start another program before it is in the job.
         let mut child = command.creation_flags(CREATE_SUSPENDED | flags).spawn()?;
         // SAFETY: both handles are open.
@@ -528,6 +546,9 @@ impl Group {
         Ok(())
     }
 }
+
+/// The job of `Group::spawn_hidden` already ends this process.
+pub fn end_with(_parent: u32) {}
 
 /// Let a program outlive this process and its console.
 pub fn detach(command: &mut Command) {

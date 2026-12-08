@@ -218,8 +218,9 @@ impl Group {
         command.process_group(0).spawn().map(Self)
     }
 
-    /// For a server without a terminal.
-    pub fn spawn_hidden(command: &mut Command) -> io::Result<Self> {
+    /// For a server without a terminal. A forgemap process that should end with the server
+    /// calls `end_with`.
+    pub fn spawn_hidden(command: &mut Command, _end_with_server: bool) -> io::Result<Self> {
         Self::spawn(command)
     }
 
@@ -231,6 +232,20 @@ impl Group {
         self.0.wait()?;
         Ok(())
     }
+}
+
+/// End this process and everything it started once its parent is gone.
+pub fn end_with(parent: u32) {
+    // Only in a group of its own, as `Group` makes one.
+    if unsafe { libc::getpgrp() } != std::process::id() as i32 {
+        return;
+    }
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == parent {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        unsafe { libc::kill(0, libc::SIGKILL) };
+    });
 }
 
 /// Let a program outlive this process and its terminal.
