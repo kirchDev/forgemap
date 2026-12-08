@@ -3,7 +3,7 @@ mod backup;
 mod cli;
 mod completion;
 mod create;
-use forgemap::{color, config};
+use forgemap::{address, color, config};
 mod delete;
 mod discovery;
 mod exec;

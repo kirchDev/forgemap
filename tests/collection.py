@@ -3455,7 +3455,15 @@ esac""")
             self.gitea_protocol(setting)
             for fields in ({"ssh_url": "git@else.example:me/app.git"}, {"ssh_url": "git@git.example:me/other.git"},
                            {"ssh_url": ""}, {"ssh_url": "https://git.example:3000/me/app.git"},
-                           {"clone_url": "https://else.example/me/app.git"}):
+                           {"ssh_url": "ssh://g%69t@git.example:2222/me/app.git"},
+                           {"ssh_url": "ssh://git@git.example:2222/me/a%70p.git"},
+                           {"ssh_url": "ssh://git@git.example:2222/me/app.git?x"},
+                           {"ssh_url": "ssh://git@git.example:2222/me/app.git\n"},
+                           {"ssh_url": "ssh://git@git.example:2222/sub/me/app.git"},
+                           {"clone_url": "https://else.example/me/app.git"},
+                           {"clone_url": "https://m%65@git.example:3000/me/app.git"},
+                           {"clone_url": "https://me@git.example:3000/me/app.git"},
+                           {"clone_url": "https://git.example:3000/me/app.git#x"}):
                 with self.subTest(setting=setting, fields=fields):
                     self.gitea_repo("me/app", **fields)
                     err = self.cli("clone", "me/app", *args, code=1).stderr
@@ -3477,15 +3485,27 @@ esac""")
             self.gitea_repo("me/app", ".next", clone_url="https://git.example:3000/me/other.git")
             err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
             self.assertIn("changed the address", err)
+            self.assertIn(f"renamed the repository to tea:me/other. The checkout stays at {app}", err)
             self.assertNotIn("Cloned tea:me/app", err)
+            self.assertTrue(app.exists())
             remove_tree(tea)
+            self.gitea_repo("me/app", full_name="team/tool")
+            self.assertIn("tea:me/app is now team/tool", self.cli("clone", "me/app", *args, code=1).stderr)
+            self.assertFalse(app.exists())
+            self.gitea_repo("me/app")
+            self.gitea_protocol("https")
         # The origin is checked over HTTPS and in batches as well.
-        self.gitea_repo("me/app", clone_url="https://git.example:3000/me/other.git")
-        for slugs in (["me/app"], ["me/app", "me/two"]):
-            err = self.cli("clone", *slugs, code=1).stderr
-            self.assertIn("does not match", err)
-            self.assertNotIn("Cloned tea:me/app", err)
-            remove_tree(tea)
+        for path, named in (("me/other.git", True), ("me/a%70p.git", False), ("me/app.git?x", False)):
+            self.gitea_repo("me/app", clone_url=f"https://git.example:3000/{path}")
+            for slugs in (["me/app"], ["me/app", "me/two"], ["git@tea-work:me/app.git"]):
+                with self.subTest(path=path, slugs=slugs):
+                    err = self.cli("clone", *slugs, code=1).stderr
+                    self.assertIn(f"Origin at {app} does not match tea:me/app.", err)
+                    self.assertEqual("renamed the repository to tea:me/other." in err, named)
+                    self.assertIn(f"The checkout stays at {app}", err)
+                    self.assertNotIn("Cloned tea:me/app", err)
+                    self.assertTrue(app.exists())
+                    remove_tree(tea)
         self.gitea_repo("me/app")
         self.cli("clone", "git@tea-work:me/app.git")
         self.assertEqual((self.home / "transport").read_text().strip(), "git@tea-work:me/app.git")
@@ -3608,12 +3628,37 @@ esac""")
                 if not allowed:
                     self.assertRegex(out.stderr, "not an address|unreachable")
 
+    def accepts_a_port_from_git(self, repo, slug, host):
+        """An origin without the announced SSH port works with the Git setting that the refusal names."""
+        origin = f"git@{host}:{slug}.git"
+        setting = [f"url.ssh://git@{host}:2222/.insteadOf", f"git@{host}:"]
+        self.git(repo, "remote", "set-url", "origin", origin)
+        hint = f'git config --global url."ssh://git@{host}:2222/".insteadOf "git@{host}:"'
+        self.assertIn(hint, self.cli("delete", slug, "--yes", code=1).stderr)
+        self.assertIn(hint, self.cli("cleanup", "--days", "0", "--yes").stdout)
+        self.git(repo, "config", "--global", *setting)
+        self.kept_by_origin(repo, slug, {origin: True})
+        self.git(repo, "config", "--global", "--unset", setting[0])
+
+    def test_gitea_needs_a_host_without_a_path(self):
+        for host in ("git.example/gitea", "https://git.example", "git.example:3000/"):
+            (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "tea", "forges": {
+                "tea": {"type": "gitea", "host": host, "dir": "tea"}}}))
+            self.assertIn("A scheme or a path is not supported", self.cli("clone", "me/app", code=1).stderr)
+
     def test_deletion_needs_an_origin_that_the_forge_announces(self):
         self.gitea(aliases=["ssh.example", "tea-work"])
         repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
         self.kept_by_origin(repo, "me/app", {
             "https://git.example:3000/me/app.git": True,
             "https://me@GIT.example:3000/me/app": True,
+            "https://me:token@git.example:3000/me/app.git": True,
+            "https://m%65@git.example:3000/me/app.git": False,
+            "https://git.example:3000/me/a%70p.git": False,
+            "https://git.example:3000/me/app.git?x": False,
+            "ssh://g%69t@git.example:2222/me/app.git": False,
+            "ssh://git@git.example:2222/me/app.git#x": False,
+            "ssh://git:x@git.example:2222/me/app.git": False,
             "http://git.example:3000/me/app.git": False,
             "https://git.example/me/app.git": False,
             "https://git.example:3001/me/app.git": False,
@@ -3625,6 +3670,14 @@ esac""")
             "ssh://git@ssh.example:2222/me/app.git": False,
             "git@tea-work:me/app.git": False,
         })
+        self.accepts_a_port_from_git(repo, "me/app", "git.example")
+        for url in ("ssh://g%69t@git.example:2222/me/app.git", "ssh://git@git.example:2222/sub/me/app.git"):
+            self.gitea_repo("me/app", ssh_url=url)
+            self.kept_by_origin(repo, "me/app", {"ssh://git@git.example:2222/me/app.git": False, url: False})
+        # An old name still leads to the repository.
+        self.gitea_repo("me/app", full_name="me/new", clone_url="https://git.example:3000/me/new.git")
+        self.kept_by_origin(repo, "me/app", {"https://git.example:3000/me/app.git": True})
+        self.gitea_repo("me/app")
         worktree = self.root / "linked"
         self.git(repo, "worktree", "add", "-qb", "topic", worktree)
         self.git(repo, "update-ref", "refs/remotes/origin/topic", "topic")
@@ -3667,7 +3720,13 @@ esac""")
             "ssh://git@lab.example:2223/a/b/app.git": False,
             "git@lab.example:a/b/app.git": False,
             "git@ssh.example:a/b/app.git": False,
+            "ssh://g%69t@lab.example:2222/a/b/app.git": False,
+            "https://lab.example:8443/a/b/a%70p.git": False,
         })
+        self.accepts_a_port_from_git(repo, "a/b/app", "lab.example")
+        for url in ("https://lab.example:8443/lab/a/b/app.git", "https://l%61b@lab.example:8443/a/b/app.git"):
+            answer.write_text(json.dumps({**project, "http_url_to_repo": url}))
+            self.kept_by_origin(repo, "a/b/app", {"https://lab.example:8443/a/b/app.git": False})
         answer.write_text(json.dumps({**project, "ssh_url_to_repo": "git@ssh.example:a/b/app.git"}))
         self.kept_by_origin(repo, "a/b/app", {"git@ssh.example:a/b/app.git": True})
         answer.write_text(json.dumps({"path_with_namespace": "a/b/app"}))

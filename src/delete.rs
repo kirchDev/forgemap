@@ -270,15 +270,12 @@ impl Evaluation {
         let Ok((owner, name)) = slug.address_for(f) else {
             return Some("remote unreachable".into());
         };
-        match look_up(f, &format!("{owner}/{name}"), &self.origin) {
-            Ok(Some(found)) if !found.serves(&self.origin) => Some(format!(
-                "origin is not an address that {} announces for the repository",
-                f.host
-            )),
-            Ok(Some(found)) if found.empty && self.has_commits() => {
-                Some(format!("the repository on {} is empty", f.host))
-            }
-            Ok(Some(_)) => None,
+        let slug = format!("{owner}/{name}");
+        match look_up(f, &slug, &self.origin) {
+            Ok(Some(found)) => found.objection(f, &slug, &self.origin).or_else(|| {
+                (found.empty && self.has_commits())
+                    .then(|| format!("the repository on {} is empty", f.host))
+            }),
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),
         }

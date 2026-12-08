@@ -2,9 +2,10 @@
 //! version can change the flags, so no call happens before the program has been checked.
 
 use crate::{
+    address::Address,
     config::{Forge, Loaded},
     git,
-    layout::{self, Repo},
+    layout::Repo,
     output::printable,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -171,20 +172,28 @@ pub fn addresses(ctx: &Loaded, repo: &Repo) -> Result<Addresses> {
     let forge = &ctx.cfg.forges[&repo.forge];
     let found = view(forge, &repo.slug())?
         .with_context(|| format!("{} does not exist on {}", repo.slug(), forge.host))?;
+    let name = found["full_name"].as_str().context("Missing Gitea path")?;
+    check_slug(name)?;
+    ensure!(
+        name.eq_ignore_ascii_case(&repo.slug()),
+        "{} is now {name} on {}. Clone it under that name",
+        repo.qualified(),
+        forge.host
+    );
     let address = |field: &str, ssh: bool| {
         let url = found[field].as_str().context("Missing clone address")?;
-        let web = url.starts_with("https://") || url.starts_with("http://");
-        ensure!(
-            !url.contains(|c: char| c.is_whitespace() || c.is_control())
-                && ssh != web
-                && layout::resolve_remote(ctx, url, Some(&repo.forge))
-                    .is_ok_and(|remote| remote.identity(ctx) == repo.identity(ctx)),
-            "{} announces the address {url:?}, which does not belong to {}. \
-             If its SSH host is missing in the config, add it to the aliases of the forge",
-            forge.host,
-            repo.qualified()
-        );
-        Ok(url.to_owned())
+        let address = Address::parse(url)
+            .filter(|address| address.is_ssh() == ssh && !address.has_web_login())
+            .filter(|address| git::belongs_to(ctx, repo, address));
+        // Git gets what was checked, and not the text of the server.
+        address.map(|address| address.to_string()).with_context(|| {
+            format!(
+                "{} announces the address {url:?}, which does not belong to {}. \
+                 If its SSH host is missing in the config, add it to the aliases of the forge",
+                forge.host,
+                repo.qualified()
+            )
+        })
     };
     Ok(Addresses {
         web: address("clone_url", false)?,

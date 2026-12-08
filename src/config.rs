@@ -271,6 +271,14 @@ impl Config {
                 !forge.is_azure() || forge.host.eq_ignore_ascii_case(AZURE_HOST),
                 "Forge {key} has the type azure-devops, which needs the host {AZURE_HOST}"
             );
+            ensure!(
+                forge.kind != "gitea"
+                    || forge.host.trim().is_empty()
+                    || crate::address::is_host(&forge.host),
+                "Forge {key} has the type gitea, which needs a host with an optional port. \
+                 A scheme or a path is not supported: {:?}",
+                forge.host
+            );
             if let Some(base) = &forge.web_base {
                 parse_web_base(base).with_context(|| format!("Invalid webBase on forge {key}"))?;
             }
