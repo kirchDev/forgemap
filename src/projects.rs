@@ -199,8 +199,11 @@ impl Projects {
             .iter()
             .filter(|repo| !linked.contains_key(&key(repo)))
             .filter_map(|repo| {
-                let mut mains = beside(&repo.path).map(|path| (repo.forge.clone(), path));
-                Some((key(repo), mains.find(|main| known.contains(main))?))
+                let mains = beside(&repo.path)
+                    .map(|path| (repo.forge.clone(), path))
+                    .filter(|main| known.contains(main));
+                // The outermost project is in no such folder itself.
+                Some((key(repo), mains.last()?))
             })
             .collect();
         let projects: HashSet<_> = linked
@@ -228,6 +231,11 @@ impl Projects {
             Main::Project(main) => Some(main),
             _ => None,
         }
+    }
+
+    /// Whether a repository of its own is in the worktree folder of this project.
+    pub fn is_stray_of(&self, repo: &Repo, main: &Repo) -> bool {
+        self.stray.get(&key(repo)) == Some(&key(main))
     }
 
     pub fn is_unregistered(&self, repo: &Repo) -> bool {

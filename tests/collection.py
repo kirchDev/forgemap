@@ -500,6 +500,12 @@ fi""")
                 self.assertEqual(paths(command), sorted(map(str, (main, lone))))
                 everything = sorted(map(str, (main, folder / "topic", *stray, lone)))
                 self.assertEqual(paths(command, "--worktrees"), everything)
+                text = [line for _, line in self.lines(command, "--worktrees", "--format=pretty")]
+                self.assertEqual([line.split("  ")[0] for line in text],
+                                 ["github", "team", "app", "topic", "direct", "install",
+                                  "team/gone.worktrees", "kept"])
+                self.assertEqual([line.split("  ")[0] for line in text if "separate repository" in line],
+                                 ["direct", "install"])
         self.assertEqual(paths("list", "install"), [str(stray[1])])
         self.assertIn("+1 worktree", self.cli("list", "--format=pretty").stdout)
         # A project that Git cannot use stands only for itself.

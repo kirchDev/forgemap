@@ -753,22 +753,45 @@ fn entries<'a>(projects: &Projects, heads: &'a [Head]) -> Vec<Entry<'a>> {
     entries
 }
 
-/// Put the lines of linked worktrees below the line of their main checkout.
-fn print_tree(lines: Vec<(&Entry, String)>) {
-    let mut rows: Vec<tree::Row> = vec![];
-    let mut above: Option<&Repo> = None;
+/// Put the lines of linked worktrees below the line of their main checkout, and then those
+/// of other repositories in its worktree folder.
+fn print_tree(projects: &Projects, lines: Vec<(&Entry, String)>) {
+    let mut rows: Vec<(Option<&Repo>, tree::Row)> = vec![];
     for (entry, mut line) in lines {
-        if !entry.main && above.is_some_and(|repo| std::ptr::eq(repo, entry.repo)) {
-            rows.last_mut().unwrap().nested.push(line);
-        } else {
-            if !entry.main {
-                let note = format!("worktree of {}", entry.repo.qualified());
-                line += &format!("  {}", out(color::WORKTREE, note));
+        match rows.last_mut() {
+            Some((Some(above), row)) if !entry.main && std::ptr::eq(*above, entry.repo) => {
+                row.nested.push(line);
             }
-            rows.push(tree::Row::new(entry.repo, line));
-            above = entry.main.then_some(entry.repo);
+            _ => {
+                if !entry.main {
+                    let note = format!("worktree of {}", entry.repo.qualified());
+                    line += &format!("  {}", out(color::WORKTREE, note));
+                }
+                let above = entry.main.then_some(entry.repo);
+                rows.push((above, tree::Row::new(entry.repo, line)));
+            }
         }
     }
+    let shown: Vec<_> = rows.iter().map(|(repo, _)| *repo).collect();
+    let (mut kept, mut strays) = (vec![], vec![]);
+    for (i, (repo, row)) in rows.into_iter().enumerate() {
+        let is_project = |main: &Option<&Repo>| {
+            main.zip(repo)
+                .is_some_and(|(main, repo)| projects.is_stray_of(repo, main))
+        };
+        match shown.iter().position(is_project) {
+            Some(project) => strays.push((project, row)),
+            None => kept.push((i, row)),
+        }
+    }
+    for (project, row) in strays {
+        if let Some((_, main)) = kept.iter_mut().find(|(i, _)| *i == project) {
+            let note = out(color::DIM, "separate repository");
+            main.nested.push(format!("{}  {note}", row.line));
+            main.nested.extend(row.nested);
+        }
+    }
+    let rows: Vec<_> = kept.into_iter().map(|(_, row)| row).collect();
     tree::print(&rows);
 }
 
@@ -833,6 +856,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
                 }
             }
             _ => print_tree(
+                &projects,
                 rows.map(|(entry, tree)| {
                     let Entry { repo, main, .. } = *entry;
                     let (style, path) = match main {
@@ -910,7 +934,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
             }
             lines.push((entry, line));
         }
-        print_tree(lines);
+        print_tree(&projects, lines);
     }
     ensure!(!failed, "Could not inspect every checkout");
     ensure!(
