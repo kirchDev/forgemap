@@ -12,6 +12,7 @@ mod git;
 mod gitea;
 mod grep;
 mod hooks;
+mod http;
 mod import;
 mod inspect;
 mod install;
@@ -28,6 +29,7 @@ mod shell;
 mod stats;
 mod tags;
 mod tree;
+mod ui;
 mod update_check;
 mod update_files;
 mod version;
@@ -66,6 +68,7 @@ fn run() -> Result<()> {
         "status" => git::statuses(&profile::load(a)?, a),
         "tag" | "freeze" | "unfreeze" => tags::run(&profile::load(a)?, cmd, a),
         "stats" => stats::run(&profile::load(a)?, a),
+        "ui" => ui::run(profile::load(a)?, a),
         "exec" => exec::exec(&profile::load(a)?, a),
         "grep" => {
             let code = grep::run(a);

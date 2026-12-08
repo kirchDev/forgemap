@@ -556,6 +556,8 @@ dependencies = [
  "criterion",
  "dialoguer",
  "flate2",
+ "getrandom 0.4.3",
+ "httparse",
  "indexmap",
  "libc",
  "minisign",

@@ -31,6 +31,7 @@ That's it. Every repo lands at a predictable `<root>/<forge.dir>/<namespace…>/
 - **🔁 Mass sync + status** — `forgemap sync` fetches every clone in parallel, `forgemap status` shows branch / dirty / ahead / behind per repo — narrow either to given owners or forges with a repeatable `--filter`.
 - **📥 Import existing trees** — `forgemap import <path>` adopts a folder already laid out as `<server>/<owner>/<repo>`, reconciles each repo against its git remote (spotting moved or deleted remotes), and derives a config.
 - **🧹 Safe cleanup** — `forgemap cleanup` deletes long-idle clones, `forgemap delete <slug>` drops a single one — both only when it is clean, fully pushed, free of stashed work, and still on its remote, so nothing unbacked-up is ever lost.
+- **🖥️ Web interface** — `forgemap ui` shows the collection in your browser, only on this computer and only while the command runs.
 - **🛡️ Preflight validate** — `forgemap validate` checks the config schema and required CLIs before you discover a problem mid-clone.
 - **🧰 YAML and JSON config** — editor support through JSON Schema, parent walk-up discovery, and a global fallback.
 - **🚀 Shell-friendly** — `forgemap shell-init --install` wires up real `forgemap cd <slug>` **and** tab-completion in one step.
@@ -91,7 +92,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, grep, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, grep, stats, ui, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
 
 ### Create a repository
 
@@ -248,6 +249,14 @@ forgemap stats --format json         # sizes as whole bytes
 ```
 
 The size is the disk space used below the main checkout, with `.git`, ignored files and worktrees inside it. If a folder cannot be read, its size is unknown, the totals are marked incomplete and the command exits 1. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#see-what-uses-the-disk).
+
+### See it in the browser — `ui`
+
+```bash
+forgemap ui                          # opens the browser, runs until Ctrl-C
+```
+
+Search the collection, open a repo in your editor or on its forge, see the disk usage and clean up after a confirmation, with the same checks as `cleanup`. The server listens only on this computer, and only the browser it opened has access. See the [web interface guide](docs/2.guides/3.use-the-web-interface.md) · [Design decision](docs/99.adr/7.local-web-interface.md).
 
 ### Back up and restore the list — `backup`, `restore`
 
