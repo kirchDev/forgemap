@@ -1,6 +1,6 @@
 [package]
 name = "forgemap"
-version = "0.19.1"
+version = "0.20.0"
 edition = "2024"
 description = "Manage local repositories grouped by forge and namespace"
 repository = "https://github.com/kirchDev/forgemap"

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.20.0](https://github.com/kirchDev/forgemap/compare/v0.19.1...v0.20.0) (2026-12-08)
+
+
+### Features
+
+* **mcp:** serve programs without a shell over MCP ([#216](https://github.com/kirchDev/forgemap/issues/216)) ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+* **sync:** add --no-prune and --skip-mirrors ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+* **worktree:** add --repo to name the repository ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+
+
+### Bug Fixes
+
+* **clone:** go on if the scan cache cannot be removed ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+* **delete:** prefer a qualified name over a folder that looks like one ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+* **grep:** use less memory for many matches ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+* **status:** keep the result of a scan if its cache cannot be written ([a00f114](https://github.com/kirchDev/forgemap/commit/a00f114b3b69cc78879c17510ea3a2d27a95edad))
+
 ## [0.19.1](https://github.com/kirchDev/forgemap/compare/v0.19.0...v0.19.1) (2026-12-08)
 
 
