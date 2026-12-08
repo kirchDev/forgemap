@@ -874,10 +874,13 @@ pub fn find_refused(ctx: &Loaded, input: &str) -> Result<Option<Repo>> {
     if !path.starts_with('-') && !path.split('/').any(reserved_by_git) {
         return Ok(None);
     }
-    let named = |r: &Repo| {
-        r.qualified() == input || (r.forge == ctx.cfg.default_forge && r.slug() == input)
-    };
-    Ok(scan_quietly(ctx)?.repos.into_iter().find(named))
+    // A folder of the default forge can look like a qualified name.
+    let repos = scan_quietly(ctx)?.repos;
+    let found = repos.iter().find(|r| r.qualified() == input).or_else(|| {
+        let mut own = repos.iter().filter(|r| r.forge == ctx.cfg.default_forge);
+        own.find(|r| r.slug() == input)
+    });
+    Ok(found.cloned())
 }
 impl Slug {
     pub fn matches_host(&self, forge: &Forge) -> bool {

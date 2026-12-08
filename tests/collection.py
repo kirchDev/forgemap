@@ -378,6 +378,18 @@ class Collection(Fixture):
         self.assertFalse((self.root / "started").exists())
         self.assertTrue(repo.is_dir())
 
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold a colon")
+    def test_a_qualified_name_wins_over_a_folder_that_looks_like_one(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "hub", "forges": {
+            name: {"type": "github", "host": f"{name}.example", "dir": name} for name in ("hub", "own")}}))
+        self.tool("gh", 'echo "${2#repos/}"')
+        misleading = self.repo("hub/own:-a/app", "https://hub.example/a/app.git")
+        repo = self.repo("own/-a/app", "https://own.example/a/app.git")
+        for path in (misleading, repo):
+            self.git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
+        out = self.cli("delete", "--dry-run", "--format=json", "--", "own:-a/app")
+        self.assertEqual(json.loads(out.stdout)["path"], str(repo))
+
     def test_validate_reports_git_data_in_a_forge_folder(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "own", "forges": {
             "own": {"type": "git", "host": "git.example", "dir": "own"}}}))
