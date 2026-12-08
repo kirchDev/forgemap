@@ -469,20 +469,35 @@ pub fn cached_in(ctx: &Loaded, base: &Path, ttl_ms: u64) -> Result<Vec<Repo>> {
     if paths.any(|path| path.to_str().is_none()) {
         return Ok(c.repos);
     }
-    fs::create_dir_all(&dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-    serde_json::to_writer(&mut tmp, &c)?;
-    tmp.persist(file)?;
+    // The scan counts without its cache. Windows refuses to replace the file while another
+    // process does the same.
+    let _ = save(&dir, &file, &c);
     Ok(c.repos)
+}
+fn save(dir: &Path, file: &Path, cache: &Cache) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, cache)?;
+    tmp.persist(file)?;
+    Ok(())
 }
 pub fn invalidate() -> Result<()> {
     let Some(base) = cache_home() else {
         return Ok(());
     };
-    match fs::remove_file(base.join("forgemap/scan-native-v1.json")) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    let file = base.join("forgemap/scan-native-v1.json");
+    let mut tries = 20;
+    loop {
+        match fs::remove_file(&file) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // On Windows, another process may be replacing the file right now.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries > 0 => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 fn filters(a: &ArgMatches) -> Vec<&str> {

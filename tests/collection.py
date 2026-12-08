@@ -220,6 +220,13 @@ class Collection(Fixture):
             self.assertIn("Invalid repository path", self.cli(command, "--", slug, code=1).stderr)
         self.assertFalse((self.root / "started").exists())
 
+    def test_a_scan_counts_even_if_its_cache_cannot_be_written(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        repo = self.repo("comGithub/team/project")
+        (self.home / ".cache/forgemap/scan-native-v1.json/occupied").mkdir(parents=True)
+        rows = json.loads(self.cli("status", "--format=json").stdout)
+        self.assertEqual([row["localPath"] for row in rows], [str(repo)])
+
     def test_agent_remote_discovery_never_clones(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

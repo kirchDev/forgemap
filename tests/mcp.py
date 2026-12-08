@@ -123,7 +123,7 @@ class Client:
         for thread in self.threads:
             thread.join()
         self.test.assertEqual((code, self.stderr), (0, b""))
-        self.test.assertTrue(self.messages.empty())
+        self.test.assertEqual(list(self.messages.queue), [])
 
 
 class Mcp(collection.Fixture):
@@ -537,6 +537,19 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.assertEqual([client.receive()["id"], client.receive()["id"]], [calls[0], calls[2]])
         self.assertEqual(self.started(), ["team/a", "team/c"])
         self.assertFalse((self.root / "comGithub/team/b").exists())
+        client.close()
+
+    def test_parallel_reads_share_the_scan_cache(self):
+        self.repo("comGithub/team/app")
+        # Every call writes the cache again.
+        self.env["FORGEMAP_CACHE_TTL_MS"] = "0"
+        client = self.client()
+        for _ in range(4):
+            calls = {client.start("get_repository_status") for _ in range(16)}
+            for _ in range(16):
+                answer = client.receive()
+                calls.remove(answer["id"])
+                self.assertFalse(answer["result"]["isError"], answer)
         client.close()
 
     def test_too_many_calls_are_refused(self):
