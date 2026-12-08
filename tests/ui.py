@@ -285,6 +285,57 @@ class Ui(Fixture):
         self.api("/api/delete", confirmed, status=409)
         self.assertTrue(other.exists())
 
+    def test_changes_while_the_forge_answers_keep_the_repository(self):
+        names = ("clean", "dirty", "unpushed", "busy", "frozen", "origin", "replaced", "nested", "tree",
+                 "module")
+        repos = dict(zip(names, self.idle(*names)))
+        for name in ("nested", "tree"):
+            (repos[name] / ".git/info").mkdir(exist_ok=True)
+            (repos[name] / ".git/info/exclude").write_text("side\n")
+        self.git(repos["tree"], "worktree", "add", "-qb", "topic", "side")
+        module = repos["module"]
+        self.git(module, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},lib")
+        self.git(module, "commit", "-qm", "submodule")
+        self.git(module, "update-ref", "refs/remotes/origin/main", "HEAD")
+        (module / "lib").mkdir()
+        self.start()
+        confirmed = self.confirm(*names)
+        self.tool("gh", f"""
+cd "{repos["clean"].parent}/${{2##*/}}" || exit 1
+case ${{2##*/}} in
+dirty) touch work ;;
+unpushed) git commit -qm new --allow-empty ;;
+busy)
+    unset GIT_COMMITTER_DATE
+    git commit -qm new --allow-empty
+    git update-ref refs/remotes/origin/main HEAD ;;
+frozen) git config forgemap.frozen true ;;
+origin) git remote set-url origin https://github.com/team/other ;;
+replaced) cd .. && mv replaced "$HOME/before" && cp -R "$HOME/before" replaced ;;
+nested) git worktree add -q --detach side ;;
+tree) git -C side checkout -q --detach ;;
+module) touch lib/work ;;
+esac >&2
+{REMOTE}""")
+        result = self.api("/api/delete", confirmed)
+        self.assertEqual([row["repo"] for row in result["deleted"]], ["clean"])
+        self.assertEqual(result["incomplete"], [])
+        replaced = "another repository is there now, or its origin changed"
+        self.assertEqual({row["repo"]: row["reason"] for row in result["kept"]}, {
+            "dirty": f"uncommitted changes in {repos['dirty']}",
+            "unpushed": "unpushed commits",
+            "busy": "no longer idle",
+            "frozen": "frozen",
+            "origin": replaced,
+            "replaced": replaced,
+            "nested": f"{repos['nested']} contains another repository or checkout at "
+                      f"{repos['nested'] / 'side'}. Move or delete it first",
+            "tree": "its worktrees changed",
+            "module": f"uncommitted changes in {module / 'lib'} (a submodule that is not checked out)",
+        })
+        for name, repo in repos.items():
+            self.assertEqual((repo / ".git").exists(), name != "clean", name)
+
     def test_the_views_show_what_the_commands_report(self):
         app, _ = self.idle("app", "web")
         self.git(app, "worktree", "add", "-q", app / ".worktrees/topic", "-b", "topic")

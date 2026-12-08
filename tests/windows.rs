@@ -457,7 +457,7 @@ fn removing_a_worktree_deletes_junctions_and_not_their_targets() {
 }
 
 /// forgemap deletes the files itself, so it looks for other repositories once more after
-/// its last question to Git.
+/// its last question to the forge.
 #[test]
 fn a_repository_that_appears_late_keeps_its_worktree() {
     for (command, args) in [
@@ -471,10 +471,10 @@ fn a_repository_that_appears_late_keeps_its_worktree() {
         let path = tree.to_str().unwrap();
         f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
         f.tool(
-            "git",
-            r#"PATH=${PATH#*:}
-case "$*" in *--ignore-submodules=none*) git init -q --bare vendor/tool ;; esac
-exec git "$@""#,
+            "gh",
+            r#"[ ! -e "$HOME/asked" ] || git init -q --bare "$HOME/../external/vendor/tool"
+touch "$HOME/asked"
+echo "${2#repos/}""#,
         );
         let mut run = f.forgemap();
         run.current_dir(&repo).arg(command).args(args);
