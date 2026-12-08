@@ -1,9 +1,14 @@
 use crate::{
+    color::{self, Mark, out},
     config::{Forge, Loaded, flag, strarg},
     hooks::Hooks,
     layout::{self, Repo},
+    output::printable,
     platform,
+    projects::{Projects, folder},
+    tree,
 };
+use anstyle::Style;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::{Value, json};
@@ -111,6 +116,8 @@ pub fn own_environment(command: &mut Command) {
 pub fn tool(name: &str) -> Command {
     let mut command = Command::new(platform::tool(name, &search_path()));
     own_environment(&mut command);
+    // The forge clients would color the reports that forgemap reads.
+    command.env_remove("CLICOLOR_FORCE");
     command
 }
 
@@ -495,7 +502,7 @@ fn needed_prompt(output: &str) -> bool {
 }
 
 fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
-    eprintln!("Cloning {label}");
+    Mark::Info.say(format!("Cloning {}", printable(label)));
     let (success, output) = captured(cmd, label, ssh)?;
     ensure!(
         success || !needed_prompt(&output),
@@ -640,15 +647,19 @@ pub fn clone_one(
         if verify_path {
             verify_clone_path(ctx, &r)?;
         }
-        eprintln!("Already cloned at {}", r.path.display());
+        let path = printable(&r.path.to_string_lossy());
+        Mark::Info.say(format!("Already cloned at {path}"));
         if let Some(branch) = branch {
-            eprintln!("The branch was not switched to {branch}");
+            Mark::Info.say(format!(
+                "The branch was not switched to {}",
+                printable(branch)
+            ));
         }
         if submodules {
-            eprintln!("The submodules were not fetched");
+            Mark::Info.say("The submodules were not fetched");
         }
         if let Some((name, _)) = size {
-            eprintln!("The existing clone was not made {name}");
+            Mark::Info.say(format!("The existing clone was not made {name}"));
         }
         return Ok(Checkout {
             repo: r,
@@ -712,7 +723,7 @@ pub fn clone_one(
         verify_alias_clone(ctx, &r, &sources)?;
         checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
     }
-    eprintln!("Cloned {}", r.qualified());
+    Mark::Success.say(format!("Cloned {}", printable(&r.qualified())));
     if verify_path || submodules {
         verify_clone_path(ctx, &r)?;
     }
@@ -832,9 +843,12 @@ pub fn clone_batch(
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
                     match &targets[i] {
-                        _ if mode == CloneMode::Single => eprintln!("{e}"),
-                        Some(repo) => eprintln!("{}: {e}", repo.qualified()),
-                        None => eprintln!("Repository argument {}: {e}", i + 1),
+                        _ if mode == CloneMode::Single => Mark::Error.say(e),
+                        Some(repo) => {
+                            let name = printable(&repo.qualified());
+                            Mark::Error.say(format!("{name}: {e}"));
+                        }
+                        None => Mark::Error.say(format!("Repository argument {}: {e}", i + 1)),
                     }
                 }
                 (i, result)
@@ -927,71 +941,93 @@ pub fn status(r: &Repo) -> Result<Value> {
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
     crate::tags::select(layout::cached(ctx, a)?, a, strarg(a, "query"))
 }
-pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let mut results = vec![];
-    let mut pretty = vec![];
-    let mut has_dirty = false;
-    let mut inspection_failed = false;
-    let repos = rows(ctx, a)?;
-    let states = parallel(&repos, 16, status);
-    for (r, s) in repos.into_iter().zip(states) {
-        let s = match s {
-            Ok(state) => state,
-            Err(error) => {
-                inspection_failed = true;
-                let message = error.to_string();
-                let mut row = r.report(&r.path);
-                row["status"] = json!(null);
-                row["error"] = json!(message);
-                results.push(row);
-                let line = format!("{}  {message}", r.name);
-                pretty.push((r, line));
-                continue;
-            }
-        };
-        has_dirty |= s["dirty"] == true;
-        let mut line = vec![r.name.clone()];
-        let arrows = [("↑", "ahead"), ("↓", "behind")]
-            .into_iter()
-            .filter_map(|(arrow, k)| match s[k].as_u64() {
-                Some(0) => None,
-                Some(v) => Some(format!("{arrow}{v}")),
-                None => Some(format!("{arrow}?")),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !arrows.is_empty() {
-            line.push(arrows)
+/// The status of a checkout in one line.
+pub fn summary(name: Style, path: &Path, state: &Result<Value>) -> String {
+    let mut line = vec![out(name, folder(path))];
+    let s = match state {
+        Ok(state) => state,
+        Err(error) => {
+            line.push(out(color::BAD, error));
+            return line.join("  ");
         }
-        line.push(if s["dirty"] == true { "●" } else { "✓" }.into());
-        if s["stashes"] != 0 {
-            line.push(format!("⚑{}", s["stashes"]));
-        }
-        line.push(s["branch"].as_str().unwrap().into());
-        if let Some(sha) = s["lastCommit"]["sha"].as_str() {
-            line.push(format!(
-                "{sha} {}",
-                s["lastCommit"]["relativeDate"].as_str().unwrap()
-            ));
-        }
-        let mut row = r.report(&r.path);
-        row["status"] = s;
-        row["error"] = json!(null);
-        results.push(row);
-        pretty.push((r, line.join("  ")));
+    };
+    let arrows = [("↑", "ahead"), ("↓", "behind")]
+        .into_iter()
+        .filter_map(|(arrow, k)| match s[k].as_u64() {
+            Some(0) => None,
+            Some(v) => Some(out(color::DIVERGED, format!("{arrow}{v}"))),
+            None => Some(out(color::DIM, format!("{arrow}?"))),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !arrows.is_empty() {
+        line.push(arrows)
     }
-    match strarg(a, "format").unwrap_or("pretty") {
-        "json" | "yaml" => crate::output::report(a, json!(results)),
-        "pretty" => {
-            if pretty.is_empty() {
-                eprintln!("No repos to report on.")
-            } else {
-                layout::tree(&pretty)
+    line.push(if s["dirty"] == true {
+        out(color::WARN, "●")
+    } else {
+        out(color::GOOD, "✓")
+    });
+    if s["stashes"] != 0 {
+        line.push(out(color::WARN, format!("⚑{}", s["stashes"])));
+    }
+    line.push(out(color::PLAIN, s["branch"].as_str().unwrap()));
+    if let Some(sha) = s["lastCommit"]["sha"].as_str() {
+        let date = s["lastCommit"]["relativeDate"].as_str().unwrap();
+        line.push(out(color::DIM, format!("{sha} {date}")));
+    }
+    line.join("  ")
+}
+
+pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let format = strarg(a, "format").unwrap_or("pretty");
+    ensure!(
+        matches!(format, "pretty" | "json" | "yaml"),
+        "Invalid status format"
+    );
+    let repos = layout::cached(ctx, a)?;
+    let projects = Projects::read(&repos);
+    let (mut repos, covered) = projects.select(repos, a, strarg(a, "query"))?;
+    let mut states = parallel(&repos, 16, status);
+    // A project that Git cannot use does not stand for its worktrees.
+    let failed = |worktree: &Repo| {
+        let main = projects.project(worktree);
+        let is_main =
+            |repo: &Repo| main.is_some_and(|m| m.forge == repo.forge && m.path == repo.path);
+        let mut rows = repos.iter().zip(&states);
+        rows.any(|(repo, state)| state.is_err() && is_main(repo))
+    };
+    let uncovered: Vec<_> = covered.into_iter().filter(failed).collect();
+    states.extend(parallel(&uncovered, 16, status));
+    repos.extend(uncovered);
+    let has_dirty = states.iter().flatten().any(|s| s["dirty"] == true);
+    let inspection_failed = states.iter().any(Result::is_err);
+    if format != "pretty" {
+        let row = |(r, s): (&Repo, Result<Value>)| {
+            let mut row = r.report(&r.path);
+            row["error"] = json!(s.as_ref().err().map(ToString::to_string));
+            row["status"] = json!(s.ok());
+            row
+        };
+        let rows: Vec<_> = repos.iter().zip(states).map(row).collect();
+        crate::output::report(a, json!(rows))?;
+    } else if repos.is_empty() {
+        Mark::Info.say("No repos to report on.");
+    } else {
+        let row = |(r, s): (&Repo, &Result<Value>)| {
+            let origin = projects.origin(r);
+            let name = match origin {
+                Some(_) => color::WORKTREE,
+                None => color::NAME,
+            };
+            let mut line = summary(name, &r.path, s);
+            if let Some(note) = origin.or_else(|| projects.hidden(r, &repos)) {
+                line += &format!("  {}", out(color::WORKTREE, note));
             }
-            Ok(())
-        }
-        _ => bail!("Invalid status format"),
-    }?;
+            tree::Row::new(r, line)
+        };
+        tree::print(&repos.iter().zip(&states).map(row).collect::<Vec<_>>());
+    }
     ensure!(
         !inspection_failed,
         "Unable to inspect all selected repositories"
@@ -1071,21 +1107,22 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                         json!({"slug":slug,"action":"skip","reason":reason,"dryRun":dry_run}),
                     );
                 } else if dry_run {
-                    println!("Would skip {slug} ({reason})");
+                    println!("Would skip {} ({reason})", printable(&slug));
                 } else {
-                    eprintln!("{slug} — skipped ({reason})");
+                    let name = printable(&slug);
+                    Mark::Warning.say(format!("{name} — skipped ({reason})"));
                 }
             }
             Ok(Synced::Ran(action)) => {
                 if crate::output::structured(a) {
                     report.push(json!({"slug":slug,"action":action,"dryRun":dry_run}));
                 } else if dry_run {
-                    println!("Would {action} {slug}");
+                    println!("Would {action} {}", printable(&slug));
                 }
             }
             Err(error) => {
                 failed = true;
-                eprintln!("{error}");
+                Mark::Error.say(printable(&error.to_string()));
                 report.push(json!({"slug":slug,"error":error.to_string()}));
             }
         }

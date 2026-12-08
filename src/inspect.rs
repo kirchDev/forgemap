@@ -1,6 +1,9 @@
 use crate::{
+    color::{self, Mark, out},
     config::{Loaded, flag},
-    git, layout, moves, tags,
+    git, layout, moves,
+    output::printable,
+    tags,
 };
 use anyhow::{Result, bail};
 use clap::ArgMatches;
@@ -43,7 +46,7 @@ pub fn info(a: &ArgMatches) -> Result<()> {
             }
         }
         if let Some(e) = config["error"].as_str() {
-            eprintln!("{e}");
+            Mark::Error.say(e);
         }
         Ok(())
     }
@@ -253,7 +256,8 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     if flag(a, "fix") && !plans.is_empty() {
         for p in &plans {
-            eprintln!("{} → {}", p.from.path.display(), p.to.path.display());
+            let line = format!("{} → {}", p.from.path.display(), p.to.path.display());
+            eprintln!("{}", printable(&line));
         }
         if moves::confirm(a)? {
             for p in plans {
@@ -279,20 +283,20 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             println!(
                 "{} {:22} {}",
                 match text("severity") {
-                    "ok" => "✓",
-                    "warn" => "!",
-                    _ => "✗",
+                    "ok" => out(color::GOOD, "✓"),
+                    "warn" => out(color::WARN, "!"),
+                    _ => out(color::BAD, "✗"),
                 },
-                text("name"),
-                text("message")
+                printable(text("name")),
+                printable(text("message"))
             );
         }
         println!(
             "\n{}",
             if ok {
-                "All checks passed."
+                out(color::GOOD, "All checks passed.")
             } else {
-                "Validation failed."
+                out(color::BAD, "Validation failed.")
             }
         );
     }

@@ -1,8 +1,10 @@
 use crate::{
+    color::{self, Mark, out},
     config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, bitbucket_host, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
-    platform,
+    output::printable,
+    platform, tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -323,12 +325,13 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         if !warnings.is_empty() {
             issues += 1;
         }
-        pretty.push((
-            r.clone(),
+        pretty.push(tree::Row::new(
+            r,
             if warnings.is_empty() {
-                format!("✓ {}", r.name)
+                format!("{} {}", out(color::GOOD, "✓"), out(color::NAME, &r.name))
             } else {
-                format!("! {}  {warnings}", r.name)
+                let (mark, name) = (out(color::WARN, "!"), out(color::NAME, &r.name));
+                format!("{mark} {name}  {}", printable(&warnings))
             },
         ));
         reports.push(report);
@@ -352,9 +355,9 @@ pub fn run(a: &ArgMatches) -> Result<()> {
     } else {
         println!("Scanned {} (forgemap)\n", root.display());
         if pretty.is_empty() {
-            eprintln!("No repos found.");
+            Mark::Info.say("No repos found.");
         } else {
-            layout::tree(&pretty);
+            tree::print(&pretty);
             println!();
         }
         println!("Derived config");

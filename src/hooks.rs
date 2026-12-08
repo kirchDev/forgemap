@@ -1,9 +1,11 @@
 use crate::{
+    color::Mark,
     config::{
         self, AZURE_HOST, BITBUCKET_SSH_HOST, Config, Forge, Hook, Loaded, bitbucket_host, flag,
     },
     exec, git,
     layout::{self, Slug},
+    output::printable,
     platform,
     update_files::open_plain,
 };
@@ -75,9 +77,10 @@ impl Hooks {
             });
             if !listed {
                 if !hooks.is_empty() || self.0.hooks.iter().any(|hook| same_host(&hook.host)) {
-                    eprintln!(
+                    let line = format!(
                         "{label}: Skipped the hooks. Your user-level config does not list the SSH alias {alias} for {host}"
                     );
+                    Mark::Warning.say(printable(&line));
                 }
                 return Ok(());
             }
@@ -87,7 +90,8 @@ impl Hooks {
         }
         git::verify_clone_path(ctx, repo)?;
         for hook in hooks {
-            eprintln!("{label}: Running {}", hook.run.join(" "));
+            let line = format!("{label}: Running {}", hook.run.join(" "));
+            Mark::Info.say(printable(&line));
             let mut program = exec::program(&repo.path, &hook.run);
             git::own_environment(&mut program);
             let problem = match platform::collect(&mut program) {
@@ -151,7 +155,8 @@ fn literal(origin: &str, owner: &str, name: &str) -> bool {
 }
 
 fn ignored(file: &Path, reason: &str) {
-    eprintln!("Ignored the hooks in {}. {reason}", file.display());
+    let path = printable(&file.to_string_lossy());
+    Mark::Warning.say(format!("Ignored the hooks in {path}. {reason}"));
 }
 
 fn read() -> Result<Config> {
@@ -163,7 +168,7 @@ fn read() -> Result<Config> {
         Ok(Some(path)) => path,
         Ok(None) => return Ok(Config::default()),
         Err(e) => {
-            eprintln!("No hooks are used. {e}");
+            Mark::Warning.say(format!("No hooks are used. {e}"));
             return Ok(Config::default());
         }
     };
@@ -171,10 +176,10 @@ fn read() -> Result<Config> {
         path.extension().and_then(|ext| ext.to_str()),
         Some("json" | "yaml" | "yml")
     ) {
-        eprintln!(
-            "No hooks are used. {} is not a YAML or JSON config",
-            path.display()
-        );
+        let path = printable(&path.to_string_lossy());
+        Mark::Warning.say(format!(
+            "No hooks are used. {path} is not a YAML or JSON config"
+        ));
         return Ok(Config::default());
     }
     let has_hooks = |value: &Value| value.get("hooks").is_some();

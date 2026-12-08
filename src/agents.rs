@@ -435,7 +435,7 @@ pub fn migrate(from: &Path, to: &Path, dry: bool, out: &mut impl Write) -> Resul
             any = true;
             writeln!(out, "  {tool}")?;
             for c in changes {
-                writeln!(out, "    {c}")?;
+                writeln!(out, "    {}", crate::output::printable(&c))?;
             }
         }
     }

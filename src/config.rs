@@ -1,4 +1,8 @@
-use crate::platform;
+use crate::{
+    color::{self, Mark},
+    output::printable,
+    platform,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use indexmap::{IndexMap, IndexSet};
@@ -719,7 +723,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
     let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let key = match strarg(a, "key") {
         Some(v) => v.to_string(),
-        None if tty => dialoguer::Input::new()
+        None if tty => dialoguer::Input::with_theme(&*color::theme())
             .with_prompt("Forge key")
             .interact_text()?,
         None => bail!("Missing forge key"),
@@ -760,7 +764,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                         || forge["type"] == "azure-devops")
                 {
                     let current = forge[field].as_str().unwrap_or_default();
-                    let v: String = dialoguer::Input::new()
+                    let v: String = dialoguer::Input::with_theme(&*color::theme())
                         .with_prompt(field)
                         .default(current.into())
                         .interact_text()?;
@@ -822,7 +826,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
     }
     if tty
         && !flag(a, "yes")
-        && !dialoguer::Confirm::new()
+        && !dialoguer::Confirm::with_theme(&*color::theme())
             .with_prompt("Apply this change?")
             .default(false)
             .interact()?
@@ -865,11 +869,12 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
                 let target = physical(&existing.forge_root(&base, f)?.join(&f.dir));
                 let other = taken.iter().find(|(_, dir)| overlap(dir, &target));
                 if let Some((key, dir)) = other.filter(|(key, dir)| key != k && *dir != target) {
-                    eprintln!(
+                    let line = format!(
                         "Not added to the config: {} overlaps forge {key} in {}",
                         target.display(),
                         dir.display()
                     );
+                    Mark::Warning.say(printable(&line));
                 }
                 if after["forges"].get(k).is_none() && other.is_none() {
                     after["forges"][k] = json!(f);
