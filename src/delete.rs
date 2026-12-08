@@ -1,7 +1,7 @@
 use crate::{
     color::{self, Mark},
     config::{Loaded, flag, strarg},
-    git::{checkout_path, git, look_up},
+    git::{checkout_bytes, checkout_path, git, look_up},
     layout::{self, Repo},
     output::printable,
     platform, tags,
@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use serde_json::json;
 use std::{
+    cell::Cell,
     ffi::OsStr,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -26,8 +27,13 @@ struct Tree {
     prunable: bool,
     inspection_failed: bool,
     dirty: bool,
+    /// A folder with files that `git status` does not show.
+    hidden: Option<PathBuf>,
     detached: bool,
     submodules: bool,
+    branch: Option<String>,
+    /// Only for a linked worktree of the repository.
+    git_dir: Option<Identity>,
 }
 struct Evaluation {
     repo: Repo,
@@ -42,6 +48,30 @@ struct Evaluation {
 /// Tells a folder from a later one at the same path. The number of a deleted folder can
 /// return, so the time of its creation counts too, where the file system has one.
 type Identity = (u64, Option<SystemTime>);
+
+/// A removal that ended after some worktrees were gone.
+#[derive(Debug)]
+struct Stopped {
+    reason: String,
+    worktrees: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let paths = self.worktrees.iter();
+        let paths: Vec<_> = paths.map(|p| printable(&p.to_string_lossy())).collect();
+        let reason = self.reason.trim_end_matches('.');
+        write!(f, "{reason}. Already removed: {}", paths.join(", "))
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+impl Stopped {
+    fn report(&self) -> serde_json::Value {
+        self.worktrees.iter().map(|path| path.to_str()).collect()
+    }
+}
 
 fn git_dir(checkout: &Path) -> Result<Identity> {
     let dir = checkout_path(
@@ -61,11 +91,15 @@ fn inspect(p: &Path) -> Result<Vec<Tree>> {
         records.retain(|t| t.path == root);
     }
     let common = crate::worktrees::git_common(p).ok();
-    let out: Vec<_> = records
+    let mut out: Vec<_> = records
         .iter()
         .map(|record| inspect_one(record, !record.path.starts_with(&root), common.as_deref()))
         .collect();
     ensure!(!out.is_empty(), "Cannot inspect worktrees");
+    for tree in out.iter_mut().skip(1).filter(|tree| !tree.prunable) {
+        tree.git_dir = git_dir(&tree.path).ok();
+        tree.inspection_failed |= tree.git_dir.is_none();
+    }
     Ok(out)
 }
 fn inspect_one(record: &crate::worktrees::Checkout, external: bool, common: Option<&Path>) -> Tree {
@@ -74,6 +108,7 @@ fn inspect_one(record: &crate::worktrees::Checkout, external: bool, common: Opti
         external,
         locked: record.locked,
         prunable: record.prunable,
+        branch: record.branch.clone(),
         ..Tree::default()
     };
     if !tree.prunable {
@@ -98,6 +133,10 @@ impl Tree {
             "--ignore-submodules=none",
         ];
         self.dirty = !git(p, &status)?.is_empty();
+        if !self.dirty {
+            self.hidden = files_in_unused_submodule(p)?;
+            self.dirty = self.hidden.is_some();
+        }
         self.detached = record.detached
             && !git(
                 p,
@@ -107,6 +146,34 @@ impl Tree {
         self.submodules = has_submodules(p)?;
         Ok(())
     }
+    fn changes(&self) -> String {
+        match &self.hidden {
+            Some(dir) => format!("{} (a submodule that is not checked out)", dir.display()),
+            None => self.path.display().to_string(),
+        }
+    }
+}
+
+/// Git does not look into the folder of a submodule that is not checked out.
+fn files_in_unused_submodule(checkout: &Path) -> Result<Option<PathBuf>> {
+    let entries = checkout_bytes(checkout, &["ls-files", "--stage", "-z"])?;
+    for entry in entries.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        if !entry.starts_with(b"160000 ") {
+            continue;
+        }
+        let dir = checkout.join(platform::git_path(&entry[tab + 1..]));
+        // The other checks cover a checkout, and a file or a link in its place.
+        if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            && dir.join(".git").symlink_metadata().is_err()
+            && contains_file(&dir)?
+        {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether .git holds submodule data, also of a submodule that was deinitialized
@@ -197,7 +264,7 @@ impl Evaluation {
                 v.push(format!("external worktree {p}"))
             }
             if t.dirty {
-                v.push(format!("uncommitted changes in {p}"))
+                v.push(format!("uncommitted changes in {}", t.changes()))
             }
             if t.detached {
                 v.push(format!("unpushed detached HEAD in {p}"))
@@ -243,9 +310,10 @@ impl Evaluation {
             }
         }
         if !flag(a, "include-dirty") {
-            let dirty = paths(|t| t.dirty);
+            let dirty = self.trees.iter().filter(|t| t.dirty);
+            let dirty: Vec<_> = dirty.map(Tree::changes).collect();
             if !dirty.is_empty() {
-                return Some(format!("uncommitted changes in {dirty}"));
+                return Some(format!("uncommitted changes in {}", dirty.join(", ")));
             }
         }
         if self.unpushed && !flag(a, "include-unpushed") {
@@ -264,6 +332,19 @@ impl Evaluation {
     fn replaced_by(&self, now: &Self) -> Option<String> {
         (self.origin != now.origin || self.git_dir != now.git_dir)
             .then(|| "another repository is there now, or its origin changed".into())
+    }
+    /// Whether the linked worktrees are still those of the report, except for the removed ones.
+    fn same_worktrees(&self, now: &Self, removed: &[&PathBuf]) -> bool {
+        let linked = |e: &Self| -> Vec<_> {
+            let trees = e.trees.iter().skip(1);
+            trees
+                .map(|t| (t.path.clone(), t.branch.clone(), t.git_dir))
+                .collect()
+        };
+        let mut shown = linked(self);
+        shown.retain(|(path, ..)| !removed.contains(&path));
+        let now = linked(now);
+        shown.len() == now.len() && now.iter().all(|tree| shown.contains(tree))
     }
     /// Find checkouts that deletion would remove although none of the other checks
     /// looked at them. Walks every folder, so it runs after the cheaper checks.
@@ -340,14 +421,18 @@ impl Evaluation {
             })
             .context("Repository moved or left the configured layout")?;
         let kept = |reason: String| anyhow!("Kept {}: {reason}", self.repo.path.display());
-        let recheck = || -> Result<Self> {
+        let recheck = |removed: &[&PathBuf]| -> Result<Self> {
             let now = evaluate(current.clone(), None)?.context("Repository changed")?;
-            match self.replaced_by(&now).or_else(|| now.local_gate(a)) {
+            let changed = || {
+                (!self.same_worktrees(&now, removed)).then(|| "its worktrees changed".to_owned())
+            };
+            let reason = self.replaced_by(&now).or_else(|| now.local_gate(a));
+            match reason.or_else(changed) {
                 Some(reason) => Err(kept(reason)),
                 None => Ok(now),
             }
         };
-        let now = recheck()?;
+        let now = recheck(&[])?;
         if let Some(reason) = now.check_remote(ctx) {
             return Err(kept(reason));
         }
@@ -366,28 +451,23 @@ impl Evaluation {
             platform::ensure_unused(path)?;
         }
         let inspected: Vec<_> = now.trees.iter().map(|t| t.path.clone()).collect();
-        for (removed, path) in targets.iter().enumerate() {
-            // The forge and the steps above take time, so nothing but the removal may follow
-            // these checks. Git sees new files, so its part comes after the search for
-            // repositories in ignored folders.
+        let started = Cell::new(0);
+        let remove_next = |removed: usize| -> Result<bool> {
+            let path = targets[removed];
+            // The forge and the steps above take time, so check again directly before the
+            // removal. A short window remains. Git sees new files, so its part comes after
+            // the search for repositories in ignored folders.
             crate::worktrees::ensure_removable(&platform::canonicalize(path)?, &inspected)
                 .map_err(|e| kept(e.to_string()))?;
             if keep_frozen && tags::frozen(&self.repo.path)? {
+                ensure!(removed == 0, kept("frozen".into()));
                 return Ok(false);
             }
-            let last = recheck()?;
-            let left = &targets[removed..targets.len() - 1];
-            let known = |t: &Tree| match t.external {
-                true => left.contains(&&t.path),
-                false => inspected.contains(&t.path),
-            };
-            let external = last.trees.iter().filter(|t| t.external).count();
-            if external != left.len() || !last.trees.iter().all(known) {
-                return Err(kept("its worktrees changed".into()));
-            }
-            if let Some(tree) = last.trees.iter().find(|t| t.external && t.path == **path) {
+            let last = recheck(&targets[..removed])?;
+            if let Some(tree) = last.trees.iter().find(|t| t.external && t.path == *path) {
+                started.set(removed + 1);
                 remove_worktree(&self.repo.path, path, tree.dirty)?;
-                continue;
+                return Ok(true);
             }
             platform::remove_tree(path).with_context(|| {
                 format!(
@@ -395,6 +475,21 @@ impl Evaluation {
                     path.display()
                 )
             })?;
+            Ok(true)
+        };
+        for removed in 0..targets.len() {
+            let result = remove_next(removed);
+            // The last step can fail although its worktree is gone.
+            let worktrees = targets[..started.get()].iter().filter(|path| gone(path));
+            let worktrees: Vec<_> = worktrees.map(|path| path.to_path_buf()).collect();
+            match result {
+                Ok(true) => {}
+                Err(e) if !worktrees.is_empty() => bail!(Stopped {
+                    reason: format!("{e:#}"),
+                    worktrees,
+                }),
+                result => return result,
+            }
         }
         layout::invalidate()?;
         Ok(true)
@@ -647,7 +742,19 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        e.remove(ctx, a, false)?;
+        if let Err(error) = e.remove(ctx, a, false) {
+            if let Some(stopped) = error.downcast_ref::<Stopped>() {
+                let report = json!({
+                    "path": e.repo.path.to_str(),
+                    "details": details,
+                    "deleted": false,
+                    "error": stopped.reason,
+                    "removedWorktrees": stopped.report(),
+                });
+                crate::output::result(a, report)?;
+            }
+            return Err(error);
+        }
         prune(ctx)?;
         deleted = true;
     }
@@ -785,7 +892,18 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut deleted = vec![];
     for e in candidates {
         let path = e.repo.path.to_str();
-        if e.remove(ctx, a, true)? {
+        let removed = e.remove(ctx, a, true);
+        if let Err(error) = &removed
+            && let Some(stopped) = error.downcast_ref::<Stopped>()
+        {
+            let errors = report["errors"].as_array_mut().unwrap();
+            errors.push(json!({"path":path,"error":stopped.reason}));
+            report["deleted"] = json!(deleted);
+            report["removedWorktrees"] = stopped.report();
+            crate::output::result(a, report)?;
+            return removed.map(|_| ());
+        }
+        if removed? {
             deleted.push(json!(path));
         } else {
             let shown = printable(&e.repo.path.to_string_lossy());
