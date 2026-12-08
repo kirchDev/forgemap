@@ -800,8 +800,9 @@ fn repository_parts(path: &str) -> Result<(&str, &str)> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
     };
+    // The forge clients would read a leading dash as an option.
     ensure!(
-        valid(name) && owner.split('/').all(valid),
+        valid(name) && owner.split('/').all(valid) && !owner.starts_with('-'),
         "Invalid repository path"
     );
     Ok((owner, name))
