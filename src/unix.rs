@@ -153,8 +153,9 @@ fn read_available(pipe: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) -> io::R
 
 /// Collect everything a program writes until it exits. A background process can
 /// hold the pipes open and keep writing, so the end of the streams is not awaited.
+/// A program that writes more than `limit` bytes to stdout is ended.
 /// Files would not do: a program that opens /dev/stdout truncates them.
-pub fn collect(command: &mut Command) -> io::Result<Output> {
+pub fn collect(command: &mut Command, limit: usize) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -179,6 +180,12 @@ pub fn collect(command: &mut Command) -> io::Result<Output> {
             read_available(&mut out, &mut stdout)?,
             read_available(&mut err, &mut stderr)?,
         ];
+        let status = if status.is_none() && stdout.len() > limit {
+            child.kill()?;
+            Some(child.wait()?)
+        } else {
+            status
+        };
         if let Some(status) = status {
             return Ok(Output {
                 status,

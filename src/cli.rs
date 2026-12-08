@@ -470,6 +470,11 @@ fn grep() -> Command {
             "Read the pattern as an extended regular expression",
         ))
         .arg(flag("ignore-case", "Match upper and lower case alike"))
+        .arg(
+            option("max-output", "Stop after this many bytes of matches")
+                .hide(true)
+                .value_parser(value_parser!(usize)),
+        )
         .arg(option("concurrency", "Number of repos to search at once").default_value("16"))
         .arg(option("forge", "Restrict to a single forge alias"))
         .arg(

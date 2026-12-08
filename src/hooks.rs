@@ -94,7 +94,7 @@ impl Hooks {
             Mark::Info.say(printable(&line));
             let mut program = exec::program(&repo.path, &hook.run);
             git::own_environment(&mut program);
-            let problem = match platform::collect(&mut program) {
+            let problem = match platform::collect(&mut program, usize::MAX) {
                 Ok(out) => {
                     let mut lines = exec::labelled(&label, &out.stdout);
                     lines.extend(exec::labelled(&label, &out.stderr));
