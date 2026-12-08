@@ -692,9 +692,11 @@ fn confirm(a: &ArgMatches, prompt: &str) -> Result<bool> {
     Ok(answer.trim() == "yes")
 }
 pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let r = layout::parse(strarg(a, "slug").unwrap())?
-        .resolve(ctx)?
-        .with_local_spelling(ctx)?;
+    let input = strarg(a, "slug").unwrap();
+    let r = match layout::parse(input) {
+        Ok(slug) => slug.resolve(ctx)?.with_local_spelling(ctx)?,
+        Err(error) => layout::find_refused(ctx, input)?.ok_or(error)?,
+    };
     ensure!(
         r.path.join(".git").exists(),
         "No local repo at {}",
