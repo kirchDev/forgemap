@@ -16,6 +16,7 @@ mod import;
 mod inspect;
 mod install;
 use forgemap::{layout, output, platform};
+mod mcp;
 mod moves;
 mod open;
 mod profile;
@@ -95,6 +96,7 @@ fn run() -> Result<()> {
         "open" => open::run(&profile::load(a)?, a),
         "completion" | "shell-init" => shell::run(cmd, a),
         "self-update" => std::process::exit(self_update::run(a)?),
+        "mcp" => mcp::run(a),
         "list" => projects::list(&profile::load(a)?, a),
         "path" if flag(a, "cloned") => output::path(
             a,

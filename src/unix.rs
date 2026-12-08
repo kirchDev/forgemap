@@ -211,6 +211,11 @@ impl Group {
         command.process_group(0).spawn().map(Self)
     }
 
+    /// For a server without a terminal.
+    pub fn spawn_hidden(command: &mut Command) -> io::Result<Self> {
+        Self::spawn(command)
+    }
+
     pub fn kill(mut self) -> io::Result<()> {
         // The unreaped child owns this group, including any ssh/credential helper.
         unsafe {

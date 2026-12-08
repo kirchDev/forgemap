@@ -78,7 +78,9 @@ def find_shell(name):
     return BASH if name == "bash" else shutil.which(name)
 
 
-class Collection(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A home, tools and a layout of its own for each test."""
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -157,6 +159,8 @@ class Collection(unittest.TestCase):
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")
         return p
 
+
+class Collection(Fixture):
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -191,6 +195,14 @@ class Collection(unittest.TestCase):
             json.loads(self.cli("cd", "team/project@topic", "--format=json").stdout),
             {"path": str(linked)},
         )
+        named = repo / ".worktrees" / "named"
+        # A Git hook runs with the folders of its own repository.
+        self.env["GIT_DIR"] = str(self.repo("elsewhere") / ".git")
+        self.assertEqual(
+            json.loads(self.cli("wt", "add", "named", "--repo=team/project", "--format=json").stdout),
+            {"branch": "named", "path": str(named)},
+        )
+        del self.env["GIT_DIR"]
         (self.root / "comGithub/team/occupied").mkdir()
         partial = self.cli("clone", "team/project", "team/occupied", "--format=json", code=1)
         batch = json.loads(partial.stdout)
@@ -198,8 +210,15 @@ class Collection(unittest.TestCase):
         self.assertIn("error", batch[1])
         self.assertNotIn("path", batch[1])
         records = json.loads(self.cli("ls", "--worktrees", "--format=json").stdout)
-        self.assertEqual({row["localPath"] for row in records}, {str(repo), str(linked)})
+        self.assertEqual({row["localPath"] for row in records}, {str(repo), str(linked), str(named)})
         self.assertIn("branch:", self.cli("status", "--worktrees", "--format=yaml").stdout)
+
+    def test_a_slug_cannot_become_an_option_of_a_forge_client(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", f"touch '{self.root.as_posix()}/started'")
+        for command, slug in (("clone", "-u/x"), ("create", "-s/x"), ("create", "github:-s/x"), ("fork", "-X/x")):
+            self.assertIn("Invalid repository path", self.cli(command, "--", slug, code=1).stderr)
+        self.assertFalse((self.root / "started").exists())
 
     def test_agent_remote_discovery_never_clones(self):
         config = self.root / "forgemap.config.json"

@@ -487,10 +487,21 @@ pub struct Group(pub Child, OwnedHandle);
 
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        Self::start(command, 0)
+    }
+
+    /// For a server without a console: no window opens, and the programs do not keep the
+    /// streams of the server open.
+    pub fn spawn_hidden(command: &mut Command) -> io::Result<Self> {
+        keep_streams();
+        Self::start(command, CREATE_NO_WINDOW)
+    }
+
+    fn start(command: &mut Command, flags: u32) -> io::Result<Self> {
         // SAFETY: both arguments are optional.
         let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
         // Suspended, so that it cannot start another program before it is in the job.
-        let mut child = command.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let mut child = command.creation_flags(CREATE_SUSPENDED | flags).spawn()?;
         // SAFETY: both handles are open.
         let started =
             check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) })

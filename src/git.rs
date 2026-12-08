@@ -460,21 +460,40 @@ fn alias_clone_target(
 
 /// Let Git use `base` wherever an address starts with one of the sources.
 fn replace_urls(cmd: &mut Command, base: &str, sources: &[String]) -> Result<()> {
+    let key = format!("url.{base}.insteadOf");
+    let settings: Vec<_> = sources.iter().map(|s| (&*key, s.as_str())).collect();
+    add_settings(cmd, &settings)
+}
+
+/// Give Git settings that win over those of the user and of the repository.
+fn add_settings(cmd: &mut Command, settings: &[(&str, &str)]) -> Result<()> {
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
         .parse::<usize>()?;
     let total = count
-        .checked_add(sources.len())
+        .checked_add(settings.len())
         .context("Invalid Git configuration count")?;
     cmd.env("GIT_CONFIG_COUNT", total.to_string());
-    for (i, source) in sources.iter().enumerate() {
-        cmd.env(
-            format!("GIT_CONFIG_KEY_{}", count + i),
-            format!("url.{base}.insteadOf"),
-        )
-        .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
+    for (i, (key, value)) in settings.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", count + i), key)
+            .env(format!("GIT_CONFIG_VALUE_{}", count + i), value);
     }
     Ok(())
+}
+
+/// Prepare a forgemap process that nobody watches. Git asks nothing, runs no hooks of a
+/// repository and gives up on a dead connection, also if nobody can end it any more.
+pub fn unattended(cmd: &mut Command, ssh: &BatchSsh) -> Result<()> {
+    refuse_prompts(cmd, ssh.program());
+    add_settings(
+        cmd,
+        &[
+            ("core.hooksPath", "/dev/null"),
+            ("core.fsmonitor", "false"),
+            ("http.lowSpeedLimit", "1"),
+            ("http.lowSpeedTime", "120"),
+        ],
+    )
 }
 
 /// Before origin gets the SSH alias: the client must have cloned the requested
@@ -593,10 +612,19 @@ pub struct BatchSsh {
 
 impl BatchSsh {
     fn new() -> Self {
+        Self::with(BATCH_SSH)
+    }
+
+    /// For `unattended`: also ends a connection that broke down later.
+    pub fn unattended() -> Self {
+        Self::with(&format!("{BATCH_SSH} -oServerAliveInterval=15"))
+    }
+
+    fn with(command: &str) -> Self {
         if std::env::var_os("GIT_SSH").is_some() {
             return Self::default();
         }
-        match platform::ssh_program(BATCH_SSH) {
+        match platform::ssh_program(command) {
             Ok(program) => Self {
                 program,
                 ..Self::default()
@@ -1313,7 +1341,8 @@ enum Synced {
     Skipped(&'static str),
 }
 
-fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synced> {
+fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
+    let pull = flag(a, "pull");
     if pull {
         // Read last, so that it is as close to the pull as possible.
         let dirty = dirty(&repo.path)?;
@@ -1327,10 +1356,13 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synce
 
     let args: &[&str] = if pull {
         &["pull", "--ff-only"]
+    } else if flag(a, "no-prune") {
+        // The option also overrules fetch.prune in the Git config.
+        &["fetch", "--all", "--no-prune"]
     } else {
         &["fetch", "--all", "--prune"]
     };
-    if dry_run {
+    if flag(a, "dry-run") {
         if !pull {
             checkout_command(&repo.path)?;
         }
@@ -1352,7 +1384,6 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synce
 
 pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let repos = rows(ctx, a)?;
-    let pull = flag(a, "pull");
     let dry_run = flag(a, "dry-run");
     let workers = worker_limit(a)?;
     let mut slug_counts = HashMap::new();
@@ -1367,7 +1398,7 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         } else {
             r.slug()
         };
-        let result = sync_repo(r, &slug, pull, dry_run);
+        let result = sync_repo(r, &slug, a);
         (slug, result)
     });
     let mut report = vec![];

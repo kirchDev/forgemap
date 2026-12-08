@@ -254,11 +254,17 @@ pub fn records(repo: &Path) -> Result<Vec<Checkout>> {
         .collect()
 }
 
-fn context(ctx: &Loaded) -> Result<Repo> {
+/// The checkout around the current folder.
+fn current_root() -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     let to_root = git(&cwd, &["rev-parse", "--show-cdup"])
         .context("Run this command inside a configured repository's checkout")?;
-    let trees = records(&cwd.join(to_root))?;
+    Ok(cwd.join(to_root))
+}
+
+/// The repository of a checkout.
+fn context(ctx: &Loaded, checkout: &Path) -> Result<Repo> {
+    let trees = records(checkout)?;
     let main = &trees.first().context("No main checkout")?.path;
     let parent =
         layout_parent(ctx, &trees)?.context("The repository is outside the configured layout")?;
@@ -369,15 +375,20 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
 }
 
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let repo = context(ctx)?;
     if let Some(("add", args)) = a.subcommand() {
+        let from = match strarg(args, "repo") {
+            Some(slug) => layout::locate_to_change(ctx, slug)?.path,
+            None => current_root()?,
+        };
+        let repo = context(ctx, &from)?;
         let branch = strarg(args, "branch").unwrap();
-        let path = add(ctx, &repo, branch, strarg(args, "base"))?;
+        let path = add(ctx, &repo, &from, branch, strarg(args, "base"))?;
         return crate::output::result(
             args,
             serde_json::json!({"branch":branch,"path":path.to_str()}),
         );
     }
+    let repo = context(ctx, &current_root()?)?;
     let trees = records(&repo.path)?;
     if let Some(("remove", args)) = a.subcommand() {
         let linked = &trees[1..];
@@ -511,22 +522,29 @@ fn check_free(dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<PathBuf> {
-    let cwd = env::current_dir()?;
+/// `from` is the checkout whose HEAD and revisions count.
+fn add(
+    ctx: &Loaded,
+    repo: &Repo,
+    from: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<PathBuf> {
     ensure!(
         !branch.starts_with('-')
-            && git(&cwd, &["check-ref-format", "--branch", branch]).is_ok_and(|s| s == branch),
+            && checkout_git(from, &["check-ref-format", "--branch", branch])
+                .is_ok_and(|s| s == branch),
         "Invalid branch name"
     );
     let local_ref = format!("refs/heads/{branch}");
-    let existing = git(&cwd, &["for-each-ref", "--format=%(refname)", &local_ref])?
+    let existing = checkout_git(from, &["for-each-ref", "--format=%(refname)", &local_ref])?
         .lines()
         .any(|s| s == local_ref);
     let mut remote_refs = vec![];
     if !existing {
-        for remote in git(&cwd, &["remote"])?.lines() {
+        for remote in checkout_git(from, &["remote"])?.lines() {
             let remote_ref = format!("refs/remotes/{remote}/{branch}");
-            if git(&cwd, &["for-each-ref", "--format=%(refname)", &remote_ref])?
+            if checkout_git(from, &["for-each-ref", "--format=%(refname)", &remote_ref])?
                 .lines()
                 .any(|s| s == remote_ref)
             {
@@ -545,7 +563,7 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
     let start = if !existing && remote_refs.is_empty() {
         let rev = format!("{}^{{commit}}", base.unwrap_or("HEAD"));
         Some(
-            git(&cwd, &["rev-parse", "--verify", "--end-of-options", &rev])
+            checkout_git(from, &["rev-parse", "--verify", "--end-of-options", &rev])
                 .context("Invalid base revision")?,
         )
     } else {

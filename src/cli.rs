@@ -57,6 +57,7 @@ pub fn command() -> Command {
         .subcommand(import())
         .subcommand(info())
         .subcommand(list())
+        .subcommand(mcp())
         .subcommand(move_command())
         .subcommand(open())
         .subcommand(path())
@@ -133,6 +134,10 @@ fn worktree() -> Command {
                 .arg(option(
                     "base",
                     "Start a new branch at this revision (default HEAD)",
+                ))
+                .arg(option(
+                    "repo",
+                    "Use this cloned repository instead of the current one",
                 )),
         )
         .subcommand(
@@ -368,6 +373,13 @@ fn sync() -> Command {
             "pull",
             "Pull --ff-only instead of fetch. Dirty working trees are skipped.",
         ))
+        .arg(
+            flag(
+                "no-prune",
+                "Keep remote-tracking branches that the remote has deleted",
+            )
+            .conflicts_with("pull"),
+        )
         .arg(option(
             "concurrency",
             "Number of parallel workers (default: 4)",
@@ -573,6 +585,24 @@ fn list() -> Command {
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
 }
 
+fn mcp() -> Command {
+    Command::new("mcp")
+        .about("Serve forgemap to a program without a shell, over MCP on stdin and stdout")
+        .long_about(
+            "Serve forgemap to a program without a shell, such as Claude Desktop, over the Model \
+             Context Protocol on stdin and stdout. The program starts this command itself. It can \
+             list, search, clone, create, fork, fetch and tag repositories and add worktrees. It \
+             cannot delete or move repositories, run other commands or change the config. An \
+             agent with a shell should use the CLI and the agent skill instead.",
+        )
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (overrides walk-up discovery)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
 fn info() -> Command {
     Command::new("info")
         .about("Describe this installation: version, binary path, node, and resolved config")
