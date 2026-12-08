@@ -358,13 +358,6 @@ fn repair(root: &Path, nested: &[std::path::PathBuf]) -> Result<()> {
 
 fn check_destination(base: &Path, from: &Path, to: &Path) -> Result<()> {
     check_placement(to)?;
-    ensure!(
-        !to.strip_prefix(base)?
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
-        "target enters Git metadata: {}",
-        to.display()
-    );
     for dir in to
         .parent()
         .unwrap()

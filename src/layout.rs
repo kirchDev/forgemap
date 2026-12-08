@@ -1,7 +1,7 @@
 use crate::{
     color::{self, Mark},
     config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg},
-    output::printable,
+    output::{invisible, printable},
     platform,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -334,11 +334,27 @@ fn walk(out: &mut Layout, alias: &str, base: &Path, target: Option<&Path>) {
     }
 }
 
+/// Refuse a place with a folder name that Git reserves, also behind a link.
+pub fn check_reserved(path: &Path) -> Result<()> {
+    for place in [path, &crate::config::physical(path)] {
+        for part in place.components() {
+            ensure!(
+                !reserved_by_git(&part.as_os_str().to_string_lossy()),
+                "Cannot put a checkout at {}: Git reserves the name {:?}",
+                path.display(),
+                part.as_os_str().to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The scanner starts at the configured forge directory, skips symlink entries,
 /// and stops descending when it reaches a checkout.
 pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
     // Windows would find another folder, or a device, under such a name.
     platform::check_names(&repo.path)?;
+    check_reserved(&repo.path)?;
     check_root(ctx, &repo.forge)?;
     let base = ctx.forge_dir(&ctx.cfg.forges[&repo.forge])?;
     for path in repo.path.ancestors().take_while(|p| p.starts_with(&base)) {
@@ -746,18 +762,24 @@ pub fn azure_name(name: &str) -> bool {
             || "%\\/:*?\"<>|;#${},+=[]".contains(c)
             // Azure DevOps refuses surrogates, so nothing above this plane.
             || c > '\u{ffff}'
-            // Invisible characters and those that change the text direction.
-            || matches!(c,
-                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{ffff}')
+            || invisible(c)
     };
     !name.is_empty()
         && !name.starts_with('.')
         && !name.ends_with('.')
         && name.trim() == name
         && !name.contains(refused)
+        && !reserved_by_git(name)
+}
+
+/// Whether some system takes this name for `.git`. Windows ignores dots and spaces at the
+/// end, knows a short name and reads a colon as the start of a stream. macOS ignores the
+/// case and some invisible characters. A collection can move between systems.
+pub fn reserved_by_git(name: &str) -> bool {
+    let name: String = name.chars().filter(|c| !invisible(*c)).collect();
+    let name = name.split([':', '\\']).next().unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
 }
 
 /// Read an Azure DevOps address as organization/project and repository.
@@ -796,12 +818,14 @@ fn repository_parts(path: &str) -> Result<(&str, &str)> {
         !seg.is_empty()
             && seg != "."
             && seg != ".."
+            && !reserved_by_git(seg)
             && seg
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
     };
+    // No forge has an owner with a leading dash.
     ensure!(
-        valid(name) && owner.split('/').all(valid),
+        valid(name) && owner.split('/').all(valid) && !owner.starts_with('-'),
         "Invalid repository path"
     );
     Ok((owner, name))

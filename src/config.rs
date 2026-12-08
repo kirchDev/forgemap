@@ -447,6 +447,7 @@ pub fn enters_settings(path: &Path, from: &Path) -> bool {
 /// and Git decide which programs run, so no repository may supply them.
 pub fn check_placement(path: &Path) -> Result<()> {
     platform::check_names(path)?;
+    crate::layout::check_reserved(path)?;
     let Ok(base) = config_home() else {
         return Ok(());
     };
