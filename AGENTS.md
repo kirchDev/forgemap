@@ -16,7 +16,8 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
   - `github` → `gh`; `gitlab` → `glab`, **required, never a silent git fallback**, every call sets `GITLAB_HOST=<forge.host>`.
   - `git` → plain `git clone`, ssh unless `protocol: 'https'`; the fallback for GitLab-shaped remotes without `glab`.
   - `azure-devops` → plain `git clone`; its address rules live in `azure_parts` in `src/layout.rs`. No listing, no `create`.
-  - `gitea` / `codeberg` are typed but unimplemented — the adapter returns an error and points at `type: 'git'`.
+  - `gitea` → Gitea's `gt`, version 2 only, through `src/gitea.rs`: **required, never a silent git fallback**. It checks that `gt` is Gitea's CLI before the first call, and every call passes `--host <forge.host>`. Only `gt`'s own commands, no `gt api`. Git clones over SSH only from the announced address that forgemap checked.
+  - `codeberg` is typed but unimplemented — the adapter returns an error and points at `type: 'git'`, which also serves Forgejo and Gitea before 28.
 
 ## Platforms
 

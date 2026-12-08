@@ -2,7 +2,7 @@ use crate::{
     color::Mark,
     config::{Forge, Loaded, strarg},
     create::{api, body, decode, encoded, response},
-    git,
+    git, gitea,
     hooks::Hooks,
     layout::{self, Repo},
     output::printable,
@@ -68,7 +68,7 @@ fn owned_by(slug: &str, user: &str) -> bool {
 }
 
 /// A transferred fork keeps its parent, and its old address redirects to it.
-fn is_github_fork(repo: &Value, source: u64, user: &str) -> Result<bool> {
+fn is_fork(repo: &Value, source: u64, user: &str) -> Result<bool> {
     Ok(repo["parent"]["id"].as_u64() == Some(source) && owned_by(remote_slug(repo)?, user))
 }
 
@@ -85,7 +85,7 @@ fn github_fork(
     let Some(repo) = lookup(forge, &endpoint(forge, expected))? else {
         return Ok(None);
     };
-    if is_github_fork(&repo, source, user)? {
+    if is_fork(&repo, source, user)? {
         return Ok(Some(repo));
     }
     // A former name redirects to the renamed or transferred repository and is free.
@@ -109,7 +109,7 @@ fn github_fork(
     for slug in forks.iter().filter_map(|f| f["nameWithOwner"].as_str()) {
         if owned_by(slug, user)
             && let Some(fork) = lookup(forge, &endpoint(forge, slug))?
-            && is_github_fork(&fork, source, user)?
+            && is_fork(&fork, source, user)?
         {
             return Ok(Some(fork));
         }
@@ -243,6 +243,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let (login, fork_path) = match forge.kind.as_str() {
         "github" => ("login", "forks"),
         "gitlab" => ("username", "fork"),
+        // gt has commands of its own for both.
+        "gitea" => ("", ""),
         _ => bail!("Fork is unsupported for forge type {}", forge.kind),
     };
     // Keep the SSH account the user chose for the clone and for a retry.
@@ -256,12 +258,26 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         None => repo.qualified(),
     };
 
-    let source = response(api(forge, &endpoint(forge, &requested.slug()))?)
-        .with_context(|| format!("Cannot look up {}", requested.qualified()))?;
+    let gitea = forge.kind == "gitea";
+    let source = if gitea {
+        gitea::view(forge, &requested.slug())
+            .and_then(|repo| repo.context("The repository does not exist"))
+    } else {
+        api(forge, &endpoint(forge, &requested.slug())).and_then(response)
+    }
+    .with_context(|| format!("Cannot look up {}", requested.qualified()))?;
     let source_id = source["id"].as_u64().context("Missing repository ID")?;
     let original = layout::parse(&format!("{alias}:{}", remote_slug(&source)?))?.resolve(ctx)?;
-    let account = response(api(forge, "user")?).context("Cannot look up your account")?;
-    let user = account[login].as_str().context("Missing account name")?;
+    let user = if gitea {
+        gitea::login(forge)
+    } else {
+        api(forge, "user").and_then(response).and_then(|account| {
+            let name = account[login].as_str().context("Missing account name")?;
+            Ok(name.to_owned())
+        })
+    }
+    .context("Cannot look up your account")?;
+    let user = user.as_str();
     ensure!(
         !original.owner.eq_ignore_ascii_case(user),
         "{} is already in your namespace. Run forgemap clone {}",
@@ -270,10 +286,11 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     );
 
     let expected = format!("{user}/{}", original.name);
-    let existing = if forge.kind == "github" {
-        github_fork(forge, source_id, &original, user, &expected)?
-    } else {
-        gitlab_fork(forge, source_id, user, &expected)?
+    let existing = match forge.kind.as_str() {
+        "github" => github_fork(forge, source_id, &original, user, &expected)?,
+        // gt returns an existing fork when asked for another.
+        "gitea" => None,
+        _ => gitlab_fork(forge, source_id, user, &expected)?,
     };
     let target = match &existing {
         Some(fork) => remote_slug(fork)?,
@@ -283,6 +300,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let created = existing.is_none();
     let fork = match existing {
         Some(fork) => fork,
+        None if gitea => gitea::fork(forge, &original.slug())
+            .map_err(|e| request_failed(e, &original.qualified(), &address(&original)))?,
         None => {
             let mut create = api(
                 forge,
@@ -293,6 +312,12 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 .map_err(|e| request_failed(e, &original.qualified(), &address(&original)))?
         }
     };
+    ensure!(
+        !gitea || is_fork(&fork, source_id, user)?,
+        "Gitea returned {}, which is not a fork of {} in your namespace",
+        printable(remote_slug(&fork)?),
+        original.qualified()
+    );
     let slug = remote_slug(&fork)?;
     let fork = resolve(ctx, alias, slug)?;
     let line = format!("Fork of {}: {}", original.qualified(), fork.qualified());
@@ -309,13 +334,16 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if created && forge.kind == "github" {
         let repo = poll(deadline, || lookup(forge, &endpoint(forge, slug))).with_context(retry)?;
         ensure!(
-            is_github_fork(&repo, source_id, user)?,
+            is_fork(&repo, source_id, user)?,
             "GitHub returned {}, which is not a fork of {} in your namespace",
             fork.qualified(),
             original.qualified()
         );
     }
-    wait_until_available(forge, slug, deadline).with_context(retry)?;
+    // Gitea answers after it has copied the repository.
+    if !gitea {
+        wait_until_available(forge, slug, deadline).with_context(retry)?;
+    }
     let cloned = git::clone_one(
         ctx,
         &address(&fork),

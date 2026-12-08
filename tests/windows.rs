@@ -820,6 +820,44 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:team/${4##*[/\
 }
 
 #[test]
+fn parallel_gitea_clones_warn_only_if_they_use_ssh() {
+    let f = Fixture::new();
+    f.tool(
+        "gt",
+        r#"case "$*" in
+--version) printf 'gt version 2.1.0\nbuilt with go1.27.4\n' ;;
+*"config get git_protocol"*) echo "{\"git_protocol\":\"$PROTOCOL\"}" ;;
+*"repo view"*) echo "{\"full_name\":\"$6\",\"clone_url\":\"https://git.example/$6.git\",\"ssh_url\":\"ssh://git@git.example:2222/$6.git\",\"empty\":false}" ;;
+*"repo clone"*) git init -q "$6" && git -C "$6" remote add origin "https://git.example/team/${6##*[/\\]}.git" ;;
+*) exit 9 ;;
+esac"#,
+    );
+    let temp = f.dir.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    share(&temp, true);
+    let mut number = 0;
+    let mut warnings = |protocol: &str, setting: &str| {
+        number += 1;
+        f.config(&format!(
+            r#"{{"root":"~/code"{setting},"defaultForge":"tea","forges":{{"tea":{{"type":"gitea","host":"git.example","dir":"tea","aliases":["work"]}}}}}}"#
+        ));
+        let mut clone = f.forgemap();
+        clone.env("TEMP", &temp).env("TMP", &temp);
+        clone.env("PROTOCOL", protocol);
+        let slugs = ["a", "b"].map(|name| format!("team/{name}{number}"));
+        let (_, error) = text(clone.arg("clone").args(slugs), 0);
+        error.matches("SSH clones have no connect timeout").count()
+    };
+    assert_eq!(warnings("ssh", ""), 1);
+    assert_eq!(warnings("https", ""), 0);
+    assert_eq!(warnings("https", r#","protocol":"ssh""#), 1);
+    assert_eq!(warnings("ssh", r#","protocol":"https""#), 0);
+    let replace = "[url \"git@work:\"]\ninsteadOf = https://git.example/\n";
+    fs::write(f.home.join(".gitconfig"), replace).unwrap();
+    assert_eq!(warnings("https", ""), 1);
+}
+
+#[test]
 fn profiles_that_would_share_a_file_are_refused() {
     let f = Fixture::new();
     for (profiles, message) in [

@@ -28,7 +28,8 @@ fn template_path(input: &str, forge: &Forge) -> Result<()> {
     layout::check_depth(forge, owner)
 }
 
-fn github(forge: &Forge, slug: &str, a: &ArgMatches) -> Result<()> {
+/// Create with `repo create`, which `gh` and `gt` share.
+fn with_cli(forge: &Forge, slug: &str, a: &ArgMatches, readme: &str) -> Result<()> {
     ensure!(
         !flag(a, "internal"),
         "--internal is only available on GitLab"
@@ -48,16 +49,16 @@ fn github(forge: &Forge, slug: &str, a: &ArgMatches) -> Result<()> {
         cmd.args(["--template", template]);
     }
     if flag(a, "readme") {
-        cmd.arg("--add-readme");
+        cmd.arg(readme);
     }
     let status = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::from(std::io::stderr()))
         .status()
-        .context("Cannot run gh repo create")?;
+        .context("Cannot run the forge CLI")?;
     ensure!(
         status.success(),
-        "GitHub repository creation failed on {}",
+        "Repository creation failed on {}",
         forge.host
     );
     Ok(())
@@ -261,7 +262,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let hooks = clone.then(|| Hooks::load(ctx, a)).transpose()?;
     match forge.kind.as_str() {
-        "github" => github(forge, &repo.slug(), a)?,
+        "github" => with_cli(forge, &repo.slug(), a, "--add-readme")?,
+        "gitea" => with_cli(forge, &repo.slug(), a, "--auto-init")?,
         "gitlab" => gitlab(forge, &repo, a)?,
         _ => bail!("Create is unsupported for forge type {}", forge.kind),
     }

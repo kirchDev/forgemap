@@ -1,3 +1,4 @@
+pub mod address;
 pub mod color;
 pub mod config;
 pub mod layout;

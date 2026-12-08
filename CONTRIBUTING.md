@@ -11,7 +11,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 ## Development setup
 
-Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and Node 24 with pnpm 12. Run `pnpm install --frozen-lockfile` to install the contributor tools and Husky hooks. Configured GitHub and GitLab forges use `gh` and `glab`.
+Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and Node 24 with pnpm 12. Run `pnpm install --frozen-lockfile` to install the contributor tools and Husky hooks. Configured GitHub, GitLab and Gitea forges use `gh`, `glab` and `gt`.
 
 The transition gate is `pnpm check && pnpm typecheck && pnpm test && pnpm build`. It checks formatting, Clippy, Rust types and CLI behavior, then builds the optimized binary. Run `pnpm check:fix` to apply formatting.
 
