@@ -2,7 +2,7 @@ use crate::{
     agents,
     color::{self, Mark},
     config::{Loaded, check_placement, flag, strarg},
-    git::{checkout_command, checkout_git, create_parents, remote},
+    git::{checkout_command, checkout_git, create_parents, remote, remove_created},
     layout::{self, Repo},
     output::printable,
     platform, tags,
@@ -358,13 +358,6 @@ fn repair(root: &Path, nested: &[std::path::PathBuf]) -> Result<()> {
 
 fn check_destination(base: &Path, from: &Path, to: &Path) -> Result<()> {
     check_placement(to)?;
-    ensure!(
-        !to.strip_prefix(base)?
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git")),
-        "target enters Git metadata: {}",
-        to.display()
-    );
     for dir in to
         .parent()
         .unwrap()
@@ -413,10 +406,7 @@ fn relocate(from: &Path, to: &Path) -> Result<()> {
     let created = create_parents(to)?;
     let moved = rename_checkout(from, to);
     if moved.is_err() {
-        for dir in created {
-            // Fails on a folder with content, which stays.
-            let _ = fs::remove_dir(dir);
-        }
+        remove_created(created);
     }
     moved
 }

@@ -176,9 +176,26 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
         }
     }
-    let layout = layout::scan_quietly(ctx)?;
+    let mut layout = layout::scan_quietly(ctx)?;
     for (_, message) in &layout.unavailable {
         push("layout", "fail", message.clone());
+    }
+    for forge in ctx.cfg.forges.values() {
+        let dir = ctx.forge_dir(forge)?;
+        let marker = dir.join(".git");
+        if marker.symlink_metadata().is_ok() {
+            layout.hints.retain(|(path, _)| *path != dir);
+            push(
+                "layout",
+                "fail",
+                format!(
+                    "{} hides every repository in {}. Look at what it contains, and move it away \
+                     if it does not belong there",
+                    marker.display(),
+                    dir.display()
+                ),
+            );
+        }
     }
     for warning in crate::profile::validate(ctx, &layout.repos) {
         push("Git profiles", "warn", warning);
