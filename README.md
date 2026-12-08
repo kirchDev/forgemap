@@ -72,7 +72,7 @@ npm install -g forgemap
 
 Already installed through npm or pnpm? See [moving from npm or pnpm](docs/distribution.md#moving-from-npm-or-pnpm) to run forgemap without Node.js.
 
-Git is required on PATH. GitHub and GitLab adapters also require `gh` and `glab` respectively, and the Gitea adapter [`gt`](https://gitea.com/gitea/cli) 2 or newer. Run `forgemap validate` to check your configuration.
+Git is required on PATH. GitHub and GitLab adapters also require `gh` and `glab` respectively, and the Gitea adapter version 2 of [`gt`](https://gitea.com/gitea/cli). Run `forgemap validate` to check your configuration.
 
 ```bash
 cd ~/projects                            # the directory that should hold all your repos

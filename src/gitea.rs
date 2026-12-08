@@ -1,5 +1,5 @@
-//! Gitea through its official CLI `gt`. Other programs share that name, and version 2
-//! changed the flags, so no call happens before the program has been checked.
+//! Gitea through its official CLI `gt`. Other programs share that name, and a new major
+//! version can change the flags, so no call happens before the program has been checked.
 
 use crate::{
     config::{Forge, Loaded},
@@ -8,7 +8,10 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
-use std::{process::Command, sync::OnceLock};
+use std::{
+    process::{Command, Output, Stdio},
+    sync::OnceLock,
+};
 
 pub const CLI_URL: &str = "https://gitea.com/gitea/cli";
 
@@ -31,8 +34,8 @@ fn check_version(output: &str) -> Result<()> {
         .next()
         .and_then(|v| v.parse::<u32>().ok());
     ensure!(
-        major.is_some_and(|major| major >= 2),
-        "gt {version} is not supported. Install version 2 or newer from {CLI_URL}"
+        major == Some(2),
+        "gt {version} is not supported. Install version 2 from {CLI_URL}"
     );
     Ok(())
 }
@@ -67,13 +70,17 @@ pub fn command(forge: &Forge) -> Result<Command> {
     Ok(cmd)
 }
 
-/// The JSON that a command prints, or the error object of one that failed.
-fn call(forge: &Forge, args: &[&str]) -> Result<Result<Value, Value>> {
+fn request(forge: &Forge, args: &[&str]) -> Result<Command> {
     let mut cmd = git::adapter(forge)?;
     cmd.arg("--no-input")
         .args(args)
         .env("GITEA_CLI_ERROR_FORMAT", "json");
-    let out = git::network(&mut cmd).context("Cannot run gt")?;
+    Ok(cmd)
+}
+
+/// The JSON that a command printed, or the error object of one that failed.
+fn answer(out: std::io::Result<Output>) -> Result<Result<Value, Value>> {
+    let out = out.context("Cannot run gt")?;
     if out.status.success() {
         return Ok(Ok(
             serde_json::from_slice(&out.stdout).context("Unexpected output of gt")?
@@ -100,21 +107,34 @@ fn failure(error: &Value) -> anyhow::Error {
 }
 
 fn query(forge: &Forge, args: &[&str]) -> Result<Value> {
-    call(forge, args)?.map_err(|error| failure(&error))
+    answer(git::network(&mut request(forge, args)?))?.map_err(|error| failure(&error))
 }
 
-fn check_operand(slug: &str) -> Result<()> {
-    ensure!(!slug.starts_with('-'), "gt would read {slug} as an option");
+/// gt also accepts options, a name alone, HOST/OWNER/REPO and URLs, and drops a final
+/// `.git`. Each of them could select another repository or host.
+pub fn check_slug(slug: &str) -> Result<()> {
+    let valid = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+    };
+    ensure!(
+        slug.split_once('/')
+            .is_some_and(|(owner, name)| valid(owner) && valid(name))
+            && !slug.starts_with('-')
+            && !slug.ends_with(".git"),
+        "{slug} is not a Gitea repository. Expected owner/repo"
+    );
     Ok(())
 }
 
 /// `None` only if the instance says that this repository does not exist.
 pub fn view(forge: &Forge, slug: &str) -> Result<Option<Value>> {
-    check_operand(slug)?;
-    match call(
-        forge,
-        &["repo", "view", slug, "--json", "id,full_name,ssh_url"],
-    )? {
+    check_slug(slug)?;
+    let fields = "id,full_name,clone_url,ssh_url,empty";
+    let mut cmd = request(forge, &["repo", "view", slug, "--json", fields])?;
+    match answer(git::network(&mut cmd))? {
         Ok(repo) => Ok(Some(repo)),
         // A server that is not Gitea answers other requests with 404 as well.
         Err(error)
@@ -127,22 +147,47 @@ pub fn view(forge: &Forge, slug: &str) -> Result<Option<Value>> {
     }
 }
 
-/// The SSH address that the instance announces. Its host and port can differ from those of
-/// the web address, and gt clones from no other.
-pub fn ssh_address(ctx: &Loaded, repo: &Repo) -> Result<String> {
+/// Whether gt clones from this host over SSH if nothing else is asked for.
+pub fn prefers_ssh(forge: &Forge) -> Result<bool> {
+    let key = "git_protocol";
+    match query(forge, &["config", "get", key, "--json", key])?[key].as_str() {
+        Some("ssh") => Ok(true),
+        Some("https") => Ok(false),
+        _ => bail!("Cannot read the Git protocol of gt"),
+    }
+}
+
+/// The addresses that the instance announces for a repository.
+pub struct Addresses {
+    pub web: String,
+    pub ssh: String,
+}
+
+/// The host and port for SSH can differ from those of the web address, so only the
+/// instance knows them. Both addresses must belong to the forge.
+pub fn addresses(ctx: &Loaded, repo: &Repo) -> Result<Addresses> {
     let forge = &ctx.cfg.forges[&repo.forge];
     let found = view(forge, &repo.slug())?
         .with_context(|| format!("{} does not exist on {}", repo.slug(), forge.host))?;
-    let url = found["ssh_url"].as_str().context("Missing SSH address")?;
-    ensure!(
-        layout::resolve_remote(ctx, url, Some(&repo.forge))
-            .is_ok_and(|remote| remote.identity(ctx) == repo.identity(ctx)),
-        "{} has the SSH address {url}, which does not belong to {}. \
-         If its SSH host is missing in the config, add it to the aliases of the forge",
-        forge.host,
-        repo.qualified()
-    );
-    Ok(url.to_owned())
+    let address = |field: &str, ssh: bool| {
+        let url = found[field].as_str().context("Missing clone address")?;
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        ensure!(
+            !url.contains(|c: char| c.is_whitespace() || c.is_control())
+                && ssh != web
+                && layout::resolve_remote(ctx, url, Some(&repo.forge))
+                    .is_ok_and(|remote| remote.identity(ctx) == repo.identity(ctx)),
+            "{} announces the address {url:?}, which does not belong to {}. \
+             If its SSH host is missing in the config, add it to the aliases of the forge",
+            forge.host,
+            repo.qualified()
+        );
+        Ok(url.to_owned())
+    };
+    Ok(Addresses {
+        web: address("clone_url", false)?,
+        ssh: address("ssh_url", true)?,
+    })
 }
 
 /// The account that gt uses on this host, after the instance accepted its credentials.
@@ -211,11 +256,14 @@ pub fn repositories(forge: &Forge) -> Result<Vec<u8>> {
 
 /// Fork into the account's namespace. gt returns a fork that already exists.
 pub fn fork(forge: &Forge, slug: &str) -> Result<Value> {
-    check_operand(slug)?;
-    query(
+    check_slug(slug)?;
+    let mut cmd = request(
         forge,
         &["repo", "fork", slug, "--json", "id,full_name,parent"],
-    )
+    )?;
+    // Gitea answers after it has copied the repository, and stops if the caller is gone.
+    cmd.env("GITEA_CLI_HTTP_TIMEOUT", "0").stdin(Stdio::null());
+    answer(cmd.output())?.map_err(|error| failure(&error))
 }
 
 #[cfg(test)]
@@ -225,12 +273,12 @@ mod tests {
     #[test]
     fn only_supported_versions_of_giteas_cli_pass() {
         let gitea = |version| format!("gt version {version}\nbuilt with go1.27.4\n");
-        for version in ["2.0.0 (2026-11-18)", "2.1.0+5-g9cf7d40", "10.0.0"] {
+        for version in ["2.0.0 (2026-11-18)", "2.1.0+5-g9cf7d40"] {
             check_version(&gitea(version)).unwrap();
         }
-        for version in ["1.2.0 (2026-11-01)", "development"] {
+        for version in ["1.2.0 (2026-11-01)", "3.0.0", "10.0.0", "development"] {
             let error = check_version(&gitea(version)).unwrap_err().to_string();
-            assert!(error.contains("version 2 or newer"), "{error}");
+            assert!(error.contains("Install version 2 from"), "{error}");
         }
         for output in [
             "",
@@ -240,6 +288,29 @@ mod tests {
         ] {
             let error = check_version(output).unwrap_err().to_string();
             assert!(error.contains("not Gitea's CLI"), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_an_owner_and_a_name_reach_gt() {
+        for slug in ["me/app", "Me/.github", "me/-app", "a.b/c_d"] {
+            check_slug(slug).unwrap();
+        }
+        for slug in [
+            "",
+            "app",
+            "me/",
+            "/app",
+            "a/b/c",
+            "-me/app",
+            "me/..",
+            "me/app.git",
+            "me:app/x",
+            "me/app?x",
+            "https://else.example/me/app",
+            "me/a b",
+        ] {
+            assert!(check_slug(slug).is_err(), "{slug}");
         }
     }
 }

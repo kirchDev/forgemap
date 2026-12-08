@@ -1,6 +1,6 @@
 use crate::{
     config::{Loaded, flag, strarg},
-    git::{checkout_path, git, remote},
+    git::{checkout_path, git, look_up},
     layout::{self, Repo},
     platform, tags,
 };
@@ -254,11 +254,13 @@ impl Evaluation {
         let Some(f) = ctx.cfg.forges.get(&self.repo.forge) else {
             return Some("unknown forge".into());
         };
+        // Gitea and GitLab say below which SSH addresses they have.
+        let announces = matches!(f.kind.as_str(), "gitea" | "gitlab");
         if !slug
             .host
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
-            && !(f.is_azure() && slug.matches_host(f))
+            && !((f.is_azure() || announces) && slug.matches_host(f))
             && !slug.on_bitbucket_ssh(f)
         {
             return Some("remote unreachable".into());
@@ -266,11 +268,23 @@ impl Evaluation {
         let Ok((owner, name)) = slug.address_for(f) else {
             return Some("remote unreachable".into());
         };
-        match remote(f, &format!("{owner}/{name}"), &self.origin) {
+        match look_up(f, &format!("{owner}/{name}"), &self.origin) {
+            Ok(Some(found)) if !found.serves(&self.origin) => Some(format!(
+                "origin is not an address that {} announces for the repository",
+                f.host
+            )),
+            Ok(Some(found)) if found.empty && self.has_commits() => {
+                Some(format!("the repository on {} is empty", f.host))
+            }
             Ok(Some(_)) => None,
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),
         }
+    }
+    /// Remote-tracking branches count too: they can outlive the content of the remote.
+    fn has_commits(&self) -> bool {
+        !git(&self.repo.path, &["rev-list", "--all", "--max-count=1"])
+            .is_ok_and(|commit| commit.is_empty())
     }
     /// Returns false if the repository stays because it is frozen. A `delete` names
     /// one repository and ignores that state.
