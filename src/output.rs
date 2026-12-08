@@ -26,7 +26,21 @@ pub fn invisible(c: char) -> bool {
         | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{ffff}')
 }
 
-/// The same for a message with line breaks of its own.
+/// Like `printable`, and also escape invisible characters.
+pub fn visible(text: &str) -> String {
+    let escaped = |c: char| c.is_control() || invisible(c) || matches!(c, '\u{2028}' | '\u{2029}');
+    text.chars()
+        .map(|c| {
+            if escaped(c) {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// `printable` for a message with line breaks of its own.
 pub fn printable_lines(text: &str) -> String {
     let lines: Vec<_> = text.split('\n').map(printable).collect();
     lines.join("\n")

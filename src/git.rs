@@ -607,8 +607,9 @@ pub enum CloneIo<'a> {
     /// The only clone running: progress and questions go to the terminal.
     Terminal,
     /// One of several: output is held until the clone ends, questions fail it.
-    /// Carries the SSH program for users who configured none.
-    Captured(&'a BatchSsh),
+    /// Carries the SSH program for users who configured none, and collects the folders that
+    /// failed clones created. Other clones may still need those.
+    Captured(&'a BatchSsh, &'a std::sync::Mutex<Vec<PathBuf>>),
 }
 
 /// Git resolves GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH. Only Git can
@@ -824,6 +825,18 @@ pub fn create_parents(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(created)
 }
 
+/// Remove folders from `create_parents` that are still empty.
+pub fn remove_created(mut created: Vec<PathBuf>) {
+    created.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for dir in created {
+        // Windows would also remove a link that took the place of the folder.
+        if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            // Fails on a folder with content, which stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
 /// Run a clone with progress and prompts on the terminal, and nothing on stdout.
 fn terminal_clone(cmd: &mut Command, repo: &Repo, branch: Option<&str>) -> Result<()> {
     let status = cmd.stdout(Stdio::from(std::io::stderr())).status()?;
@@ -863,7 +876,7 @@ fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
             .stdout(Stdio::from(std::io::stderr()))
             .status()?
             .success(),
-        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh.program())?.0,
+        CloneIo::Captured(ssh, _) => captured(&mut cmd, &label, ssh.program())?.0,
     };
     ensure!(
         fetched,
@@ -979,7 +992,7 @@ pub fn clone_one(
     if gitea {
         // With a parent, gt would make the default branch of a fork track the parent.
         c.arg("--no-upstream");
-        if matches!(io, CloneIo::Captured(_)) {
+        if matches!(io, CloneIo::Captured(..)) {
             c.arg("--no-input");
         }
     }
@@ -996,16 +1009,15 @@ pub fn clone_one(
     }
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
-        CloneIo::Captured(ssh) => {
+        CloneIo::Captured(ssh, _) => {
             ssh.warn(|| ssh_alias.is_some() || announced.is_some() || uses_ssh(f, &target));
             captured_clone(&mut c, &r.qualified(), ssh.program())
         }
     };
-    // Other clones of a batch may need the same folders, but a branch is for one clone.
-    if cloned.is_err() && branch.is_some() {
-        for dir in created {
-            // Fails on a folder with content, which stays.
-            let _ = fs::remove_dir(dir);
+    if cloned.is_err() {
+        match io {
+            CloneIo::Terminal => remove_created(created),
+            CloneIo::Captured(_, unused) => unused.lock().unwrap().extend(created),
         }
     }
     cloned?;
@@ -1130,11 +1142,12 @@ pub fn clone_batch(
     let mut failed = 0;
     let mut results = Vec::new();
     let ssh;
+    let unused = std::sync::Mutex::default();
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
         ssh = BatchSsh::new();
-        CloneIo::Captured(&ssh)
+        CloneIo::Captured(&ssh, &unused)
     };
     let targets: Vec<_> = slugs
         .iter()
@@ -1171,6 +1184,7 @@ pub fn clone_batch(
     .into_iter()
     .flatten()
     .collect();
+    remove_created(unused.into_inner().unwrap());
     clones.sort_by_key(|(i, _)| *i);
     for (index, result) in clones {
         match result {

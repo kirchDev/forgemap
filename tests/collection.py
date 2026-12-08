@@ -233,6 +233,162 @@ class Collection(Fixture):
         # The check after the download still runs.
         self.assertIn("team/wrong", out.stderr)
 
+    def test_reserved_repository_names_are_refused(self):
+        config = self.root / "forgemap.config.json"
+        forges = {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+            "own": {"type": "git", "host": "git.example", "dir": "own"},
+            "azure": {"type": "azure-devops", "host": "dev.azure.com", "dir": "azure"},
+        }
+        config.write_text(json.dumps({"defaultForge": "hub", "forges": forges}))
+        kept = [self.repo(path) for path in ("hub/team/app", "own/team/app", "azure/org/app/app")]
+        for name in ("gh", "ssh"):
+            self.tool(name, f"touch '{self.root.as_posix()}/started'; exit 1")
+        before = sorted(self.root.rglob("*"))
+        slugs = [f"{forge}:{path}" for forge in ("hub", "own") for path in (
+            ".git/x", ".GIT/x", ".git./x", ".git../x", "team/.git", "team/.git.git", "team/.GIT.git", "team/.git..",
+            "-s/x", "-u/x",
+        )]
+        slugs += ["own:a/.git/x", "own:a/.Git./x", "git@git.example:a/.git/x.git", "ssh://git@git.example/.git/x.git",
+                  "https://github.com/.git/x", "https://github.com/team/.git.git"]
+        slugs += ["azure:org/git~1/x", "azure:org/app/GIT~1", "azure:org/.git/x", "azure:-org/app/x", "https://dev.azure.com/org/app/_git/git~1"]
+        for slug in slugs:
+            for command in (["clone"], ["create"], ["create", "--no-clone"], ["fork"], ["path"]):
+                with self.subTest(slug=slug, command=command):
+                    self.cli(*command, "--", slug, code=1)
+        self.cli("clone", "--sequential", "hub:.git/x", "hub:team/.git.git", code=1)
+        self.cli("clone", "hub:.git/x", "hub:team/.git.git", code=1)
+        for namespace, name in ((".git", "x"), ("team", ".git"), ("team", ".GIT."), ("-s", "x")):
+            entry = {"host": "github.com", "namespace": namespace, "name": name}
+            file = self.home / "backup.json"
+            file.write_text(json.dumps({"version": 1, "repositories": [entry]}))
+            self.cli("restore", "--yes", str(file), code=1)
+            file.unlink()
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+        rows = json.loads(self.cli("list", "--format=json").stdout)
+        self.assertEqual({row["localPath"] for row in rows}, {str(path) for path in kept})
+
+        # Neither an origin nor an answer of the forge can name such a place.
+        outside = self.repo("outside", "git@git.example:team/.git.git")
+        self.cli("move", str(outside), "--no-remote-check", code=1)
+        self.git(outside, "remote", "set-url", "origin", "git@git.example:.git/x.git")
+        self.cli("move", str(outside), "--no-remote-check", code=1)
+        self.assertTrue(outside.is_dir())
+        self.assertFalse((self.root / "started").exists())
+        rows = [{"full_name": name, "archived": False} for name in ("team/new", ".git/x", "team/.git.git")]
+        self.tool("gh", f"printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'")
+        found = self.cli("clone", "--list", "--forge=hub", "--format=json", code=1)
+        self.assertEqual(json.loads(found.stdout), ["hub:team/new"])
+
+    def test_reserved_folders_are_refused_as_a_place_for_checkouts(self):
+        config = self.root / "forgemap.config.json"
+        self.tool("ssh", f"touch '{self.root.as_posix()}/started'; exit 1")
+        forge = {"type": "git", "host": "git.example"}
+        for folder in (".git", ".GIT", "git~1", ".g\u200cit", "a/.git/b"):
+            with self.subTest(folder=folder):
+                config.write_text(json.dumps({"defaultForge": "own", "forges": {"own": {**forge, "dir": folder}}}))
+                error = self.cli("clone", "team/app", code=1).stderr
+                self.assertIn("Git reserves the name", error)
+                self.assertNotIn("\u200c", error)
+                outside = self.repo("outside", "git@git.example:team/app.git")
+                self.assertIn("Git reserves the name", self.cli("move", str(outside), "--no-remote-check", code=1).stderr)
+                remove_tree(outside)
+                self.assertFalse((self.root / folder).exists())
+        self.assertFalse((self.root / "started").exists())
+
+        other = self.repo("other")
+        link_dir(self.root / "link", other / ".git")
+        repo = self.repo("own/team/app", "git@git.example:team/app.git")
+        for folder in (str(other / ".git/trees"), str(self.root / "link/trees")):
+            with self.subTest(folder=folder):
+                config.write_text(json.dumps({
+                    "defaultForge": "own", "forges": {"own": {**forge, "dir": "own"}}, "worktrees": {"dir": folder},
+                }))
+                self.assertIn("Git reserves the name", self.cli("wt", "add", "topic", cwd=repo, code=1).stderr)
+        for branch in (".git", "a/.git", "a/.git/b", "git~1"):
+            self.cli("wt", "add", branch, cwd=repo, code=1)
+        self.assertEqual(self.git(repo, "branch", "--format=%(refname:short)"), "main")
+
+    def test_failed_clones_leave_no_empty_folders(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "lab", "forges": {"lab": {"type": "git", "host": "git.example", "dir": "lab"}},
+        }))
+        self.tool("ssh", "exit 1")
+        self.cli("clone", "a/b/c", code=1)
+        self.assertFalse((self.root / "lab").exists())
+        self.cli("clone", "a/b/c", "a/d/e", "f/g", code=1)
+        self.assertFalse((self.root / "lab").exists())
+        (self.root / "lab/a").mkdir(parents=True)
+        self.cli("clone", "a/b/c", "a/d/e", code=1)
+        self.assertEqual(list((self.root / "lab").rglob("*")), [self.root / "lab/a"])
+
+    def test_failed_clones_keep_folders_and_links_of_others(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "lab", "forges": {"lab": {"type": "git", "host": "git.example", "dir": "lab"}},
+        }))
+        lab = self.root / "lab"
+        self.tool("ssh", f"mkdir -p '{lab.as_posix()}/q'; exit 1")
+        for options in (["--sequential"], ["--concurrency=1"]):
+            with self.subTest(options=options):
+                self.cli("clone", *options, "p/x", "q/y", code=1)
+                self.assertEqual(list(lab.rglob("*")), [lab / "q"])
+                remove_tree(lab)
+        target = self.root / "away"
+        for place in ("lab", "lab/q"):
+            for slugs in (["q/x"], ["q/x", "q/y"]):
+                with self.subTest(place=place, slugs=slugs):
+                    link = self.root / place
+                    link.parent.mkdir(exist_ok=True)
+                    target.mkdir()
+                    link_dir(link, target)
+                    target.rmdir()
+                    self.cli("clone", *slugs, code=1)
+                    self.assertTrue(os.path.lexists(link))
+                    os.rmdir(link) if WINDOWS else link.unlink()
+
+    def test_existing_checkouts_with_refused_names_are_found(self):
+        config = self.root / "forgemap.config.json"
+        config.write_text(json.dumps({"defaultForge": "own", "forges": {
+            "own": {"type": "github", "host": "github.com", "dir": "own"},
+            "lab": {"type": "git", "host": "git.example", "dir": "lab"},
+        }}))
+        self.tool("gh", 'echo "${2#repos/}"')
+        repo = self.repo("own/-team/app", "https://github.com/team/app.git")
+        self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        for slug in ("-team/app", "own:-team/app"):
+            self.assertEqual(self.cli("path", "--", slug).stdout, f"{repo}\n")
+            self.assertEqual(self.cli("path", "--cloned", "--", slug).stdout, f"{repo}\n")
+            self.cli("tag", "add", "old", "--", slug)
+            self.cli("delete", "--dry-run", "--", slug)
+        for slug in ("lab:-team/app", "-team/other", "-team/app/x"):
+            self.assertIn("starts with a dash", self.cli("path", "--", slug, code=1).stderr)
+            self.cli("delete", "--yes", "--", slug, code=1)
+        self.assertIn("starts with a dash", self.cli("clone", "--", "-team/app", code=1).stderr)
+        self.cli("delete", "--yes", "--", "own:-team/app")
+        self.assertFalse(repo.exists())
+        nested = self.repo("lab/-team/sub/app", "git@git.example:team/sub/app.git")
+        self.assertEqual(self.cli("path", "--cloned", "--", "lab:-team/sub/app").stdout, f"{nested}\n")
+
+        # The forge client gets no such name from the origin either.
+        repo = self.repo("own/-team/app", "https://github.com/-team/app.git")
+        self.tool("gh", f"touch '{self.root.as_posix()}/started'")
+        self.cli("delete", "--yes", "--", "-team/app", code=1)
+        out = self.cli("backup", str(self.home / "backup.json"), code=1)
+        self.assertIn("own:-team/app: Invalid repository path: the namespace -team starts with a dash", out.stderr)
+        self.assertFalse((self.root / "started").exists())
+        self.assertTrue(repo.is_dir())
+
+    def test_validate_reports_git_data_in_a_forge_folder(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "own", "forges": {
+            "own": {"type": "git", "host": "git.example", "dir": "own"}}}))
+        self.repo("own/team/app", "git@git.example:team/app.git")
+        self.cli("validate")
+        marker = self.root / "own/.git"
+        marker.mkdir()
+        self.assertIn(f"{marker} hides every repository", self.cli("validate", code=1).stdout)
+        self.cli("validate", "--fix", "--yes", code=1)
+        self.assertTrue(marker.is_dir())
+
     def test_agent_remote_discovery_never_clones(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

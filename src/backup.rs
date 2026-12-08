@@ -48,12 +48,6 @@ impl Entry {
     /// Apply the slug rules of one forge. The names must survive them unchanged.
     fn resolve_in(&self, ctx: &Loaded, alias: &str) -> Result<Repo> {
         let path = format!("{}/{}", self.namespace, self.name);
-        // A folder named .git would hide its neighbours from the layout scan, and
-        // gh, glab and gt would read a leading dash as an option.
-        ensure!(
-            !path.starts_with('-') && !path.split('/').any(|s| s.eq_ignore_ascii_case(".git")),
-            "Invalid repository path"
-        );
         let repo = layout::parse(&format!("{alias}:{path}"))?.resolve(ctx)?;
         ensure!(
             repo.forge == alias && repo.owner == self.namespace && repo.name == self.name,

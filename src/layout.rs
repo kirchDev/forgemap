@@ -1,7 +1,7 @@
 use crate::{
     color::{self, Mark},
     config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg},
-    output::printable,
+    output::{invisible, printable, visible},
     platform,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -334,11 +334,28 @@ fn walk(out: &mut Layout, alias: &str, base: &Path, target: Option<&Path>) {
     }
 }
 
+/// Refuse a place with a folder name that Git reserves, also behind a link.
+pub fn check_reserved(path: &Path) -> Result<()> {
+    for place in [path, &crate::config::physical(path)] {
+        for part in place.components() {
+            let part = part.as_os_str().to_string_lossy();
+            ensure!(
+                !reserved_by_git(&part),
+                "Cannot put a checkout at {}: Git reserves the name {}",
+                visible(&path.to_string_lossy()),
+                visible(&part)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The scanner starts at the configured forge directory, skips symlink entries,
 /// and stops descending when it reaches a checkout.
 pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
     // Windows would find another folder, or a device, under such a name.
     platform::check_names(&repo.path)?;
+    check_reserved(&repo.path)?;
     check_root(ctx, &repo.forge)?;
     let base = ctx.forge_dir(&ctx.cfg.forges[&repo.forge])?;
     for path in repo.path.ancestors().take_while(|p| p.starts_with(&base)) {
@@ -640,7 +657,8 @@ pub struct Slug {
     pub host: Option<String>,
     scheme: Option<String>,
     literal_web_path: Option<String>,
-    plain: Option<(String, String)>,
+    /// Or why the address cannot be read this way.
+    plain: Result<(String, String), String>,
     azure: Option<(String, String)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -723,7 +741,7 @@ fn parse_address(input: &str, kind: AddressKind) -> Result<Slug> {
     let azure = azure_parts(s, path, scheme.as_deref());
     let plain = match plain {
         Err(error) if azure.is_none() => return Err(error),
-        plain => plain.ok(),
+        plain => plain.map_err(|error| error.to_string()),
     };
     Ok(Slug {
         alias,
@@ -765,18 +783,24 @@ pub fn azure_name(name: &str) -> bool {
             || "%\\/:*?\"<>|;#${},+=[]".contains(c)
             // Azure DevOps refuses surrogates, so nothing above this plane.
             || c > '\u{ffff}'
-            // Invisible characters and those that change the text direction.
-            || matches!(c,
-                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{ffff}')
+            || invisible(c)
     };
     !name.is_empty()
         && !name.starts_with('.')
         && !name.ends_with('.')
         && name.trim() == name
         && !name.contains(refused)
+        && !reserved_by_git(name)
+}
+
+/// Whether some system takes this name for `.git`. Windows ignores dots and spaces at the
+/// end, knows a short name and reads a colon as the start of a stream. macOS ignores the
+/// case and some invisible characters. A collection can move between systems.
+pub fn reserved_by_git(name: &str) -> bool {
+    let name: String = name.chars().filter(|c| !invisible(*c)).collect();
+    let name = name.split([':', '\\']).next().unwrap_or_default();
+    let name = name.trim_end_matches(['.', ' ']);
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1")
 }
 
 /// Read an Azure DevOps address as organization/project and repository.
@@ -803,7 +827,8 @@ fn azure_parts(input: &str, path: &str, scheme: Option<&str>) -> Option<(String,
     };
     let [org, project, repo] =
         names.map(|part| percent_decode(part).filter(|name| azure_name(name)));
-    Some((format!("{}/{}", org?, project?), repo?))
+    let org = org.filter(|org| !org.starts_with('-'))?;
+    Some((format!("{org}/{}", project?), repo?))
 }
 
 fn repository_parts(path: &str) -> Result<(&str, &str)> {
@@ -811,20 +836,48 @@ fn repository_parts(path: &str) -> Result<(&str, &str)> {
         .rsplit_once('/')
         .context("Expected a namespace and repository")?;
     let name = last.strip_suffix(".git").unwrap_or(last);
-    let valid = |seg: &str| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && seg
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+    let check = |kind: &str, part: &str| {
+        ensure!(
+            !matches!(part, "" | "." | ".."),
+            "Invalid repository path: the {kind} is empty, . or .."
+        );
+        ensure!(
+            !reserved_by_git(part),
+            "Invalid repository path: Git reserves the {kind} {}",
+            visible(part)
+        );
+        // The part can be a misplaced password, so the message does not repeat it.
+        ensure!(
+            part.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c)),
+            "Invalid repository path: the {kind} has characters other than letters, digits, \
+             -, _ and ."
+        );
+        Ok(())
     };
-    // The forge clients would read a leading dash as an option.
+    for part in owner.split('/') {
+        check("namespace", part)?;
+    }
+    check("repository name", name)?;
+    // No forge has an owner with a leading dash.
     ensure!(
-        valid(name) && owner.split('/').all(valid) && !owner.starts_with('-'),
-        "Invalid repository path"
+        !owner.starts_with('-'),
+        "Invalid repository path: the namespace {owner} starts with a dash"
     );
     Ok((owner, name))
+}
+
+/// Find an existing checkout by its exact name if no new one could have that name.
+pub fn find_refused(ctx: &Loaded, input: &str) -> Result<Option<Repo>> {
+    let input = input.trim();
+    let (_, path) = input.split_once(':').unwrap_or(("", input));
+    if !path.starts_with('-') && !path.split('/').any(reserved_by_git) {
+        return Ok(None);
+    }
+    let named = |r: &Repo| {
+        r.qualified() == input || (r.forge == ctx.cfg.default_forge && r.slug() == input)
+    };
+    Ok(scan_quietly(ctx)?.repos.into_iter().find(named))
 }
 impl Slug {
     pub fn matches_host(&self, forge: &Forge) -> bool {
@@ -925,7 +978,9 @@ impl Slug {
         {
             return repository_parts(path);
         } else {
-            self.plain.as_ref().context("Invalid repository path")?
+            self.plain
+                .as_ref()
+                .map_err(|error| anyhow!(error.clone()))?
         };
         Ok((&parts.0, &parts.1))
     }
@@ -967,7 +1022,11 @@ pub fn locate_named(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
 /// `locate` for commands that change the repository. A root that cannot be read
 /// may hold another match, so only a qualified slug or URL is safe then.
 pub fn locate_to_change(ctx: &Loaded, q: &str) -> Result<Repo> {
-    if !parse(q).is_ok_and(|slug| slug.alias.is_some() || slug.host.is_some()) {
+    let exact = match parse(q) {
+        Ok(slug) => slug.alias.is_some() || slug.host.is_some(),
+        Err(_) => find_refused(ctx, q)?.is_some_and(|repo| repo.qualified() == q.trim()),
+    };
+    if !exact {
         for key in ctx.cfg.forges.keys() {
             check_root(ctx, key).with_context(|| {
                 format!(
@@ -981,7 +1040,10 @@ pub fn locate_to_change(ctx: &Loaded, q: &str) -> Result<Repo> {
 
 pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
     if q.contains('/') || q.trim().is_empty() {
-        let slug = parse(q)?;
+        let slug = match parse(q) {
+            Ok(slug) => slug,
+            Err(error) => return find_refused(ctx, q)?.ok_or(error),
+        };
         let result = slug.resolve(ctx);
         if !cloned {
             return result?.with_local_spelling(ctx);
