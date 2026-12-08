@@ -961,8 +961,8 @@ pub fn clone_one(
             captured_clone(&mut c, &r.qualified(), ssh.program())
         }
     };
-    // Other clones of a batch may need the same folders, but a branch is for one clone.
-    if cloned.is_err() && branch.is_some() {
+    // Other clones that run at the same time may need the same folders.
+    if cloned.is_err() && matches!(io, CloneIo::Terminal) {
         for dir in created {
             // Fails on a folder with content, which stays.
             let _ = fs::remove_dir(dir);
@@ -1105,6 +1105,11 @@ pub fn clone_batch(
     } else {
         clone_groups(&targets)
     };
+    let parents = targets.iter().flatten().flat_map(|repo| {
+        let parents = repo.path.ancestors().skip(1);
+        parents.take_while(|dir| !dir.exists()).map(Path::to_owned)
+    });
+    let mut parents: Vec<_> = parents.collect();
     let mut clones: Vec<_> = pool(&groups, workers, |group| {
         group
             .iter()
@@ -1131,6 +1136,13 @@ pub fn clone_batch(
     .into_iter()
     .flatten()
     .collect();
+    if clones.iter().any(|(_, result)| result.is_err()) {
+        parents.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in parents {
+            // Fails on a folder with content, which stays.
+            let _ = fs::remove_dir(dir);
+        }
+    }
     clones.sort_by_key(|(i, _)| *i);
     for (index, result) in clones {
         match result {
