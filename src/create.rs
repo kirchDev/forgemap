@@ -1,8 +1,10 @@
 use crate::{
+    color::Mark,
     config::{Forge, Loaded, flag, strarg},
     git,
     hooks::Hooks,
     layout,
+    output::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -263,7 +265,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         "gitlab" => gitlab(forge, &repo, a)?,
         _ => bail!("Create is unsupported for forge type {}", forge.kind),
     }
-    eprintln!("Created {}", repo.qualified());
+    Mark::Success.say(format!("Created {}", printable(&repo.qualified())));
     if let Some(hooks) = hooks {
         let cloned = git::clone_one(
             ctx,

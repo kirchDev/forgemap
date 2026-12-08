@@ -1,4 +1,5 @@
 use crate::{
+    color::{self, Mark},
     config::{self, Loaded, Profile, flag, strarg},
     git, layout, platform,
 };
@@ -382,7 +383,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         flag(a, "yes")
             || (std::io::stdin().is_terminal()
                 && std::io::stderr().is_terminal()
-                && dialoguer::Confirm::new()
+                && dialoguer::Confirm::with_theme(&*color::theme())
                     .with_prompt("Add this include to your global Git configuration?")
                     .default(false)
                     .interact()?)
@@ -463,11 +464,13 @@ fn stale(ctx: &Loaded) -> Result<bool> {
         }))
 }
 
+const STALE: &str = "Git profile files are stale; run forgemap profile apply";
+
 pub fn load(a: &ArgMatches) -> Result<Loaded> {
     let ctx = Loaded::load(a)?;
     match stale(&ctx) {
-        Ok(true) => eprintln!("Git profile files are stale; run forgemap profile apply"),
-        Err(e) if configured(&ctx) => eprintln!("Git profiles: {e}"),
+        Ok(true) => Mark::Warning.say(STALE),
+        Err(e) if configured(&ctx) => Mark::Warning.say(format!("Git profiles: {e}")),
         _ => {}
     }
     Ok(ctx)
@@ -777,7 +780,7 @@ pub fn run(ctx: &Loaded, args: &ArgMatches) -> Result<()> {
         return apply(ctx, a);
     }
     if stale(ctx)? {
-        eprintln!("Git profile files are stale; run forgemap profile apply");
+        Mark::Warning.say(STALE);
     }
     let path = if let Some(s) = strarg(a, "slug") {
         if sub == "show" {

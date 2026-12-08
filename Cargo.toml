@@ -17,6 +17,8 @@ include = [
 license = "MIT"
 
 [dependencies]
+anstyle = "1"
+anstyle-query = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }

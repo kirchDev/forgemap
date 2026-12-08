@@ -156,9 +156,12 @@ forgemap list                       # every repo as a pretty tree
 forgemap list forgemap              # pretty tree (one line per match)
 forgemap list forgemap | fzf        # pipe-friendly path output
 forgemap ls                         # `ls` is an alias for `list`
+forgemap list --worktrees           # with every linked worktree below its project
 forgemap pick                       # interactive picker
 forgemap pick kirch                 # picker pre-filtered by fuzzy query
 ```
+
+`list` and `status` show a project once, and the tree says how many linked worktrees it has, for example `+3 worktrees`. A query shows a worktree only if its project does not match, or if you type the exact folder name: `list duxt` prints the project, `list duxt-docs` the worktree. A worktree is also listed if its main checkout is outside the layout or Git cannot use it. `cd`, `path`, `open` and `pick` still find a worktree in the layout by its folder name. See the [collection guide](docs/2.guides/2.manage-a-repository-collection.md#use-linked-worktrees).
 
 ### Coding agents
 
@@ -199,7 +202,9 @@ forgemap sync --pull                 # git pull --ff-only (skips dirty trees)
 forgemap sync --forge work --query api  # restrict scope
 
 forgemap status                      # tree: branch / dirty / ahead↑ / behind↓ / last commit
+forgemap status --worktrees          # with the status of every linked worktree
 forgemap status --strict             # exit 1 if any selected checkout is dirty
+forgemap status --strict --worktrees # check the linked worktrees as well
 forgemap status --format json        # structured for jq + scripts
 
 # --filter keeps only matching owners/forges. Repeatable, OR-combined.
@@ -218,7 +223,7 @@ forgemap grep --regex --ignore-case 'todo|fixme' --filter kirchDev
 
 `status`, `sync`, `exec`, `grep` and `cleanup` read a cached repo tree so repeated runs stay fast. Pass `--no-cache` to skip it and walk the disk again — the cache refreshes on its own, so you only need this right after cloning or moving repos by hand.
 
-All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
+All tree output (`status`, `stats`, `list`, `import`) groups as `forge → owner → repo`. On a terminal it is colored. `--color auto|always|never` works on every command and wins over `NO_COLOR`, `CLICOLOR_FORCE` and `TERM=dumb`. Network operations (`sync`, `import`, `cleanup`) run with a hard timeout and non-interactive SSH, so an unreachable host can never wedge a run.
 
 ### Tag and freeze repos
 

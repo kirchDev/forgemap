@@ -67,6 +67,11 @@ pub fn current_dir() -> io::Result<PathBuf> {
     env::current_dir()
 }
 
+/// Make a terminal understand escape codes, and tell whether it does.
+pub fn enable_escapes<T>(_stream: &T) -> bool {
+    true
+}
+
 /// Whether the current directory `cwd` is `dir` or below it.
 pub fn is_within(cwd: &Path, dir: &Path) -> bool {
     cwd.starts_with(dir)

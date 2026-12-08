@@ -1,8 +1,9 @@
 use crate::{
+    color::{self, Mark},
     config::Loaded,
     git,
     layout::Repo,
-    output::{report, structured},
+    output::{printable, report, structured},
     platform,
 };
 use anyhow::{Context, Result, ensure};
@@ -100,7 +101,7 @@ fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, OsString)]) -> Resul
 
 fn print_stdout(run: &Run) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "==> {} <==", run.repo.qualified())?;
+    writeln!(stdout, "{}", color::heading(&run.repo.qualified()))?;
     if let Ok(out) = &run.outcome {
         stdout.write_all(&out.stdout)?;
         if !out.stdout.is_empty() && !out.stdout.ends_with(b"\n") {
@@ -112,6 +113,7 @@ fn print_stdout(run: &Run) -> io::Result<()> {
 
 /// Put a label in front of every line and end the last one.
 pub fn labelled(label: &str, text: &[u8]) -> Vec<u8> {
+    let label = printable(label);
     let mut lines = Vec::new();
     for line in text.split_inclusive(|byte| *byte == b'\n') {
         lines.extend_from_slice(label.as_bytes());
@@ -132,10 +134,13 @@ fn print_stderr(run: &Run) -> io::Result<()> {
         Ok(out) => labelled(&slug, &out.stderr),
         Err(_) => Vec::new(),
     };
+    let label = printable(&slug);
     if let Some(error) = run.error() {
-        writeln!(lines, "{slug}: {error}")?;
+        let line = format!("{label}: {}", printable(&error));
+        writeln!(lines, "{}", Mark::Error.err(line))?;
     } else if let Some(code) = run.exit_code().filter(|code| *code != 0) {
-        writeln!(lines, "{slug}: Exited with code {code}")?;
+        let line = format!("{label}: Exited with code {code}");
+        writeln!(lines, "{}", Mark::Error.err(line))?;
     }
     io::stderr().write_all(&lines)
 }
@@ -181,7 +186,7 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             .collect();
         printed = report(a, json!(rows));
     } else if runs.is_empty() {
-        eprintln!("No repos selected.");
+        Mark::Info.say("No repos selected.");
     }
     let failed = runs.iter().filter(|run| run.exit_code() != Some(0)).count();
     ensure!(

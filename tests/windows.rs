@@ -777,8 +777,9 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:team/${4##*[/\
         clone.env("TEMP", &temp).env("TMP", &temp);
         clone.env("PROTOCOL", protocol).envs(env.iter().copied());
         let slugs = ["a", "b"].map(|name| format!("team/{name}{number}"));
-        let (_, error) = text(clone.arg("clone").args(slugs), 0);
-        error.matches("have no connect timeout").count()
+        let (_, error) = text(clone.args(["--color=always", "clone"]).args(slugs), 0);
+        let warning = "⚠ Warning:\x1b[0m parallel SSH clones have no connect timeout";
+        error.matches(warning).count()
     };
     let ssh = r#","protocol":"ssh""#;
     let https = r#","protocol":"https""#;
