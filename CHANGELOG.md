@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.19.1](https://github.com/kirchDev/forgemap/compare/v0.19.0...v0.19.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **clone:** refuse repository names that Git reserves ([#217](https://github.com/kirchDev/forgemap/issues/217)) ([939f47a](https://github.com/kirchDev/forgemap/commit/939f47a82d634114fd5a3d0b3517e8eb942adcad))
+* **clone:** remove empty parent folders after a failed clone ([939f47a](https://github.com/kirchDev/forgemap/commit/939f47a82d634114fd5a3d0b3517e8eb942adcad))
+* **validate:** report Git data in a forge directory ([939f47a](https://github.com/kirchDev/forgemap/commit/939f47a82d634114fd5a3d0b3517e8eb942adcad))
+
 ## [0.19.0](https://github.com/kirchDev/forgemap/compare/v0.18.1...v0.19.0) (2026-12-08)
 
 
