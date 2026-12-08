@@ -48,7 +48,7 @@ fn run() -> Result<()> {
         .unwrap_or_else(|error| color::exit(&error, &args));
     color::choose(strarg(&m, "color"));
     let (cmd, a) = m.subcommand().unwrap();
-    if let Some(parent) = m.get_one("parent") {
+    if let Ok(Some(parent)) = a.try_get_one("parent") {
         platform::end_with(*parent);
     }
     match cmd {

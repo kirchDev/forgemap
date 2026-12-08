@@ -41,12 +41,6 @@ pub fn command() -> Command {
             .hide_possible_values(true)
             .value_parser(["auto", "always", "never"]),
         )
-        .arg(
-            option("parent", "End with this process, which started this one")
-                .global(true)
-                .hide(true)
-                .value_parser(value_parser!(u32)),
-        )
         .styles(crate::color::HELP)
         .subcommand(worktree())
         .subcommand(backup())
@@ -59,21 +53,21 @@ pub fn command() -> Command {
         .subcommand(exec())
         .subcommand(fork())
         .subcommand(freeze())
-        .subcommand(grep())
+        .subcommand(grep().arg(parent()))
         .subcommand(import())
         .subcommand(info())
-        .subcommand(list())
+        .subcommand(list().arg(parent()))
         .subcommand(mcp())
         .subcommand(move_command())
         .subcommand(open())
-        .subcommand(path())
+        .subcommand(path().arg(parent()))
         .subcommand(pick())
         .subcommand(profile())
         .subcommand(restore())
         .subcommand(self_update())
         .subcommand(shell_init())
-        .subcommand(stats())
-        .subcommand(status())
+        .subcommand(stats().arg(parent()))
+        .subcommand(status().arg(parent()))
         .subcommand(sync())
         .subcommand(tag())
         .subcommand(unfreeze())
@@ -126,6 +120,13 @@ fn restore() -> Command {
             )
             .value_parser(value_parser!(PathBuf)),
         )
+}
+
+/// Lets the MCP server end a command. Only for commands that change nothing.
+fn parent() -> Arg {
+    option("parent", "End with this process, which started this one")
+        .hide(true)
+        .value_parser(value_parser!(u32))
 }
 
 fn worktree() -> Command {
