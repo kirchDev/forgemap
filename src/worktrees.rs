@@ -183,7 +183,11 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
     };
     let files = run(&["ls-files", "--stage"])?;
     // Where links are not enabled, Git writes a committed one as a file.
-    let complete = !files.is_empty() && !files.lines().any(|file| file.starts_with("120000 "));
+    // Of a submodule, it does not record the files.
+    let complete = !files.is_empty()
+        && !files
+            .lines()
+            .any(|file| file.starts_with("120000 ") || file.starts_with("160000 "));
     Ok(complete
         && run(&[
             "status",

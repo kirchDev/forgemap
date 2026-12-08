@@ -647,3 +647,374 @@ fn an_unreadable_folder_blocks_deletion_and_cleanup() {
     }
     shim::set_listable(&private, true);
 }
+
+const REMOVALS: [&[&str]; 2] = [
+    &["delete", "github:tools/parent", "--yes"],
+    &["cleanup", "--no-cache", "--yes"],
+];
+
+/// What can happen in the checkout `$R` while the forge answers, why that keeps it, and the
+/// option that allows it.
+const CHANGES: [(&str, &str, Option<&str>); 9] = [
+    (
+        r#"echo work > "$R/work""#,
+        "uncommitted changes in",
+        Some("--include-dirty"),
+    ),
+    (
+        r#"commit --allow-empty -qm Work"#,
+        "unpushed commits",
+        Some("--include-unpushed"),
+    ),
+    (
+        r#"echo work > "$R/work"; commit --allow-empty -qm Base; git -C "$R" update-ref refs/remotes/origin/x HEAD
+run stash push -qu"#,
+        "stashed work (1 stash)",
+        Some("--include-stashed"),
+    ),
+    (
+        r#"M=$(git -C "$R" rev-parse --path-format=absolute --git-path modules)
+mkdir -p "$M/lib"; echo work > "$M/lib/HEAD""#,
+        "submodule data in",
+        None,
+    ),
+    (
+        r#"git init -q "$R/ignored/tool""#,
+        "another repository or checkout",
+        None,
+    ),
+    (
+        r#"git init -q --bare "$R/ignored/tool""#,
+        "another repository or checkout",
+        None,
+    ),
+    (
+        r#"git -C "$R" worktree add -q --detach "$R/ignored/tree""#,
+        "ignored",
+        None,
+    ),
+    (
+        r#"git -C "$R" remote set-url origin git@github.com:tools/other.git"#,
+        "its origin changed",
+        None,
+    ),
+    ("replace", "another repository is there now", None),
+];
+
+impl Fixture {
+    /// Make `change` happen while the forge answers for the given time.
+    fn while_asked(&self, round: usize, checkout: &str, change: &str) {
+        let _ = fs::remove_file(self.dir.path().join("asked"));
+        self.tool(
+            "gh",
+            &format!(
+                r#"R="$HOME/{checkout}"
+run() {{ git -C "$R" -c user.name=Fixture -c user.email=fixture@example.invalid "$@"; }}
+commit() {{ run commit "$@"; }}
+replace() {{
+  if [ -d "$R/.git" ]; then
+    mv "$R" "$HOME/before" && cp -R "$HOME/before" "$R"
+  else
+    main="$HOME/comGithub/tools/parent"
+    git -C "$main" worktree remove "$R" && git -C "$main" worktree add -q "$R" topic
+  fi
+}}
+export GIT_AUTHOR_DATE=2018-01-02T03:04:05Z GIT_COMMITTER_DATE=2018-01-02T03:04:05Z
+echo asked >> "$HOME/asked"
+if [ "$(wc -l < "$HOME/asked")" -eq {round} ]; then
+{{ {change}
+}} >&2
+fi
+echo "${{2#repos/}}""#
+            ),
+        );
+    }
+
+    fn parent(&self) -> PathBuf {
+        let repo = self.repo("parent");
+        fs::write(repo.join(".gitignore"), "/ignored/\n").unwrap();
+        self.publish(&repo);
+        repo
+    }
+
+    /// The forge answers once for the report and once before the removal.
+    fn assert_asked_twice(&self) {
+        let asked = fs::read_to_string(self.dir.path().join("asked")).unwrap();
+        assert_eq!(asked.lines().count(), 2);
+    }
+}
+
+#[test]
+fn changes_while_the_forge_answers_keep_the_repository() {
+    for command in REMOVALS {
+        for (change, reason, option) in CHANGES {
+            let mut others = INCLUDE_ALL.to_vec();
+            others.retain(|other| Some(*other) != option);
+            for (round, flags) in [(1, &[][..]), (2, &[]), (2, &others)] {
+                let f = Fixture::new();
+                let repo = f.parent();
+                f.while_asked(round, "comGithub/tools/parent", change);
+                let out = f.cli(&[command, flags].concat());
+                let all = [out.stdout, out.stderr].concat();
+                let all = String::from_utf8_lossy(&all);
+                let case = format!("{command:?} {flags:?} {round} {change}: {all}");
+                assert!(all.contains(reason), "{case}");
+                assert!(repo.join(".gitignore").is_file(), "{case}");
+                // The report of a cleanup can already say why it keeps the repository.
+                if round == 2 {
+                    assert_eq!(out.status.code(), Some(1), "{case}");
+                    f.assert_asked_twice();
+                }
+            }
+            if let Some(option) = option {
+                let f = Fixture::new();
+                let repo = f.parent();
+                f.while_asked(2, "comGithub/tools/parent", change);
+                let out = f.cli(&[command, &[option]].concat());
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success() && !repo.exists(), "{change}: {err}");
+                f.assert_asked_twice();
+            }
+        }
+    }
+}
+
+#[test]
+fn changes_while_the_forge_answers_keep_the_worktree() {
+    let all = &INCLUDE_ALL[1..];
+    for (change, reason, option) in CHANGES {
+        // A new commit is another state than the one that the user selected.
+        let moved = change.contains("commit");
+        let option = option.filter(|_| !moved);
+        for flags in [&[][..], option.as_slice(), all] {
+            let f = Fixture::new();
+            let repo = f.parent();
+            let tree = f.dir.path().join("topic");
+            let path = tree.to_str().unwrap();
+            f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+            fs::write(f.dir.path().join("forgemap.config.json"), "{}").unwrap();
+            f.while_asked(2, "topic", change);
+            let remove = [&["worktree", "remove", "topic", "--yes"], flags].concat();
+            let mut command = f.command(env!("CARGO_BIN_EXE_forgemap"));
+            let out = command.current_dir(&repo).args(&remove).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            let allowed = option.is_some_and(|option| flags.contains(&option));
+            assert_eq!(out.status.success(), allowed, "{remove:?} {change}: {err}");
+            assert_eq!(tree.join(".gitignore").is_file(), !allowed, "{change}");
+            if !allowed {
+                let reason = if moved { "Worktree changed" } else { reason };
+                assert!(err.contains(reason), "{remove:?} {change}: {err}");
+            }
+            assert!(repo.is_dir());
+            f.assert_asked_twice();
+        }
+    }
+}
+
+#[test]
+fn late_changes_around_external_worktrees_keep_the_repository() {
+    for command in REMOVALS {
+        let run = |f: &Fixture, reason: &str| {
+            let out = f.cli(&[command, &["--include-worktrees"]].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{command:?}: {err}");
+            assert!(err.contains(reason), "{command:?}: {err}");
+        };
+        let add = |f: &Fixture, repo: &Path| {
+            let tree = f.dir.path().join("side");
+            let path = tree.to_str().unwrap();
+            f.git(repo, &["worktree", "add", "-q", "--detach", path]);
+            tree
+        };
+        // In the worktree.
+        let f = Fixture::new();
+        let repo = f.parent();
+        let tree = add(&f, &repo);
+        f.while_asked(2, "side", r#"echo work > "$R/work""#);
+        run(&f, "uncommitted changes in");
+        assert!(tree.join("work").is_file() && repo.is_dir());
+
+        // A worktree that was not there before.
+        let f = Fixture::new();
+        let repo = f.parent();
+        f.while_asked(
+            2,
+            "comGithub/tools/parent",
+            r#"git -C "$R" worktree add -q --detach "$HOME/side""#,
+        );
+        run(&f, "its worktrees changed");
+        assert!(f.dir.path().join("side").is_dir() && repo.is_dir());
+
+        // In the repository, while Git removes the worktree.
+        let f = Fixture::new();
+        let repo = f.parent();
+        let tree = add(&f, &repo);
+        f.tool(
+            "git",
+            r#"[ "$1 $2" != "worktree remove" ] || echo work > "$HOME/comGithub/tools/parent/work"
+PATH=${PATH#*:} exec git "$@""#,
+        );
+        run(&f, "uncommitted changes in");
+        assert!(!tree.exists() && repo.join("work").is_file());
+    }
+}
+
+#[test]
+fn only_the_worktrees_of_the_report_are_removed() {
+    for command in REMOVALS {
+        for change in [
+            r#"git -C "$R" worktree add -q "$HOME/new" other"#,
+            r#"git -C "$R" worktree move "$HOME/side" "$HOME/new"; git -C "$R" worktree add -q "$HOME/side" other"#,
+            r#"git -C "$R" worktree remove "$HOME/side"; git -C "$R" worktree add -q "$HOME/side" topic"#,
+            r#"git -C "$HOME/side" checkout -q other"#,
+            r#"git -C "$HOME/side" checkout -q --detach"#,
+        ] {
+            // The first answer comes after the local part of the report.
+            for round in [1, 2] {
+                let f = Fixture::new();
+                let repo = f.parent();
+                f.git(&repo, &["branch", "other"]);
+                let side = f.dir.path().join("side");
+                let path = side.to_str().unwrap();
+                f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+                f.while_asked(round, "comGithub/tools/parent", change);
+                let out = f.cli(&[command, &INCLUDE_ALL].concat());
+                let err = String::from_utf8_lossy(&out.stderr);
+                let case = format!("{command:?} {round} {change}: {err}");
+                assert_eq!(out.status.code(), Some(1), "{case}");
+                assert!(err.contains("its worktrees changed"), "{case}");
+                assert!(repo.is_dir() && side.is_dir(), "{case}");
+                assert_eq!(f.dir.path().join("new").is_dir(), change.contains("/new"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_removal_that_stops_names_the_worktrees_that_are_gone() {
+    for (command, change, reason) in [
+        (REMOVALS[0], "echo work > work", "uncommitted changes in"),
+        (REMOVALS[1], "echo work > work", "uncommitted changes in"),
+        (REMOVALS[1], "git config forgemap.frozen true", "frozen"),
+        // Git removes the worktree and fails then.
+        (REMOVALS[0], r#"git "$@"; exit 1"#, "git worktree failed"),
+    ] {
+        for json in [false, true] {
+            let f = Fixture::new();
+            let repo = f.parent();
+            let trees = ["one", "two"].map(|name| native(f.dir.path().join(name)));
+            for tree in &trees {
+                let path = tree.to_str().unwrap();
+                f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+            }
+            f.tool(
+                "git",
+                &format!(
+                    r#"PATH=${{PATH#*:}}
+[ "$1 $2" != "worktree remove" ] || {{ {change}; }}
+exec git "$@""#
+                ),
+            );
+            let format: &[&str] = if json { &["--format=json"] } else { &[] };
+            let out = f.cli(&[command, &["--include-worktrees"], format].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{command:?} {change}: {err}");
+            assert!(repo.is_dir() && !trees[0].exists() && trees[1].is_dir());
+            let gone = format!("Already removed: {}\n", trees[0].display());
+            assert!(err.contains(reason) && err.contains(&gone), "{err}");
+            if json {
+                let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                let gone = serde_json::json!([trees[0].to_str().unwrap()]);
+                assert_eq!(report["removedWorktrees"], gone);
+                let error = match command[0] {
+                    "delete" => {
+                        assert_eq!(report["deleted"], false);
+                        &report["error"]
+                    }
+                    _ => {
+                        assert_eq!(report["deleted"], serde_json::json!([]));
+                        &report["errors"][0]["error"]
+                    }
+                };
+                assert!(error.as_str().unwrap().contains(reason), "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn files_in_the_folder_of_an_unused_submodule_count_as_changes() {
+    let setup = |content: &str| {
+        let f = Fixture::new();
+        let repo = f.parent();
+        let id = "1111111111111111111111111111111111111111";
+        let link = format!("160000,{id},lib ä/tool");
+        f.git(&repo, &["update-index", "--add", "--cacheinfo", &link]);
+        f.git(&repo, &["commit", "-qm", "Submodule"]);
+        f.git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fs::write(f.dir.path().join("forgemap.config.json"), "{}").unwrap();
+        let topic = native(f.dir.path().join("topic"));
+        let path = topic.to_str().unwrap();
+        if content == "worktree" {
+            f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+        }
+        for tree in [&repo, &topic] {
+            if tree.is_dir() {
+                let lib = tree.join("lib ä/tool");
+                fs::create_dir_all(lib.join("empty")).unwrap();
+                match content {
+                    "nothing" => {}
+                    "bare" => f.git(&lib, &["init", "-q", "--bare", "."]),
+                    "nested bare" => f.git(&lib, &["init", "-q", "--bare", "tool"]),
+                    "nested" => f.local_checkout(&lib.join("tool")),
+                    _ => fs::write(lib.join("notes"), "work").unwrap(),
+                }
+            }
+        }
+        (f, repo, topic)
+    };
+    let reason = |tree: &Path| {
+        let lib = native(tree.join("lib ä/tool"));
+        let lib = lib.display();
+        format!("uncommitted changes in {lib} (a submodule that is not checked out)")
+    };
+    let (f, repo, _) = setup("notes");
+    f.assert_kept(&reason(&repo), &[]);
+    f.assert_kept(
+        &reason(&repo),
+        &[
+            "--include-unpushed",
+            "--include-stashed",
+            "--include-worktrees",
+        ],
+    );
+    for command in REMOVALS {
+        for (content, option) in [("nothing", &[][..]), ("notes", &["--include-dirty"])] {
+            let (f, repo, _) = setup(content);
+            let out = f.cli(&[command, option].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && !repo.exists(), "{content}: {err}");
+        }
+    }
+    for content in ["bare", "nested bare", "nested"] {
+        let (f, repo, _) = setup(content);
+        let dir = repo.join("lib ä/tool");
+        let dir = if content == "bare" {
+            dir
+        } else {
+            dir.join("tool")
+        };
+        f.assert_kept(&nested(&repo, &native(dir)), &INCLUDE_ALL);
+    }
+
+    let (f, repo, topic) = setup("worktree");
+    for (option, code) in [(&[][..], 1), (&["--include-dirty"], 0)] {
+        let mut remove = f.command(env!("CARGO_BIN_EXE_forgemap"));
+        remove.args(["worktree", "remove", "topic", "--yes"]);
+        let out = remove.args(option).current_dir(&repo).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        assert_eq!(topic.is_dir(), code == 1);
+        assert_eq!(err.contains(&reason(&topic)), code == 1, "{err}");
+    }
+}
