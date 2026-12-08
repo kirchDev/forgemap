@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::{OsStr, OsString, c_void},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, PipeReader, PipeWriter, Read, Write},
+    io::{self, Read},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
@@ -15,13 +15,12 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
     process::{Child, Command, ExitStatus, Output, Stdio},
     ptr::{null, null_mut},
-    sync::OnceLock,
     time::Duration,
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_BROKEN_PIPE, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
-        LocalFree, SetHandleInformation,
+        ERROR_BROKEN_PIPE, GENERIC_ALL, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, LocalFree,
+        SetHandleInformation,
     },
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
@@ -32,16 +31,15 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_DELETE_CHILD,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
         FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
         READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::{
         Com::CoTaskMemFree,
         Console::{
-            CTRL_BREAK_EVENT, CTRL_C_EVENT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-            SetConsoleCtrlHandler, SetConsoleMode,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
         },
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -540,32 +538,6 @@ pub fn wait_for_editor(editor: &mut Command) -> io::Result<ExitStatus> {
     status
 }
 
-static INTERRUPT: OnceLock<PipeWriter> = OnceLock::new();
-
-/// Windows calls this on a thread of its own.
-unsafe extern "system" fn interrupted(event: u32) -> i32 {
-    if let Some(mut pipe) = INTERRUPT.get() {
-        let _ = pipe.write(&[0]);
-    }
-    if !matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
-        // The console closes or the user logs off. Windows ends the process when this
-        // returns, or after a few seconds.
-        loop {
-            std::thread::park();
-        }
-    }
-    1
-}
-
-/// Stop Ctrl+C and a closed console from ending this process. The pipe gets a byte instead.
-pub fn catch_interrupt() -> io::Result<PipeReader> {
-    let (reader, writer) = io::pipe()?;
-    let _ = INTERRUPT.set(writer);
-    // SAFETY: the handler has the right signature and lives as long as the process.
-    check(unsafe { SetConsoleCtrlHandler(Some(interrupted), 1) })?;
-    Ok(reader)
-}
-
 /// Split the command in VISUAL or EDITOR into words. A backslash separates folders here.
 pub fn split_command(value: &str) -> Result<Vec<String>> {
     let mut words = Vec::new();
@@ -751,12 +723,6 @@ fn open_dir(path: &Path, access: u32) -> io::Result<File> {
 /// Whether other users can change an open file.
 pub fn file_exposed(file: &File) -> io::Result<bool> {
     others_have(file, CHANGE, true)
-}
-
-/// Whether only this user can read and change an open file.
-pub fn file_private(file: &File) -> io::Result<bool> {
-    let rights = CHANGE | FILE_READ_DATA | GENERIC_READ;
-    Ok(!others_have(file, rights, false)?)
 }
 
 /// Whether other users can change a directory or the files that will be created in it.

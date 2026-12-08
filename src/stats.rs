@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 /// The allocated space below a checkout. One unreadable entry makes the whole size unknown.
-pub fn disk_usage(root: &Path) -> Result<u64> {
+fn disk_usage(root: &Path) -> Result<u64> {
     let unreadable = |path: &Path| format!("Cannot read {}", path.display());
     let (mut bytes, _) = root
         .symlink_metadata()
@@ -125,18 +125,7 @@ struct ForgeStats {
     namespaces: IndexMap<String, Namespace>,
 }
 
-struct Stats {
-    total: Total,
-    forges: IndexMap<String, ForgeStats>,
-    unreadable: Vec<layout::Unreadable>,
-}
-
-/// The report of `stats --format json`.
-pub fn measure(ctx: &Loaded, a: &ArgMatches) -> Result<Value> {
-    Ok(report(&collect(ctx, a)?))
-}
-
-fn collect(ctx: &Loaded, a: &ArgMatches) -> Result<Stats> {
+pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     // Reports unreadable folders itself, including the root of a forge.
     let mut scan = layout::scan_quietly(ctx)?;
     scan.unreadable.retain(|folder| folder.may_match(a));
@@ -157,6 +146,8 @@ fn collect(ctx: &Loaded, a: &ArgMatches) -> Result<Stats> {
         namespace.repos.push((repo, size));
     }
     for folder in &scan.unreadable {
+        let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
+        Mark::Error.say(printable(&line));
         total.incomplete = true;
         let forge = forges.entry(folder.forge.clone()).or_default();
         forge.total.incomplete = true;
@@ -173,26 +164,13 @@ fn collect(ctx: &Loaded, a: &ArgMatches) -> Result<Stats> {
             .namespaces
             .sort_by(|_, a, _, b| b.total.known.cmp(&a.total.known));
     }
-    Ok(Stats {
-        total,
-        forges,
-        unreadable: scan.unreadable,
-    })
-}
 
-pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let stats = collect(ctx, a)?;
-    for folder in &stats.unreadable {
-        let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
-        Mark::Error.say(printable(&line));
-    }
-    let Stats { total, forges, .. } = &stats;
     if output::structured(a) {
-        output::report(a, report(&stats))?;
+        output::report(a, report(&total, &forges, &scan.unreadable))?;
     } else if total.repositories == 0 && !total.incomplete {
         Mark::Info.say("No repos to report on.");
     } else {
-        print(total, forges);
+        print(&total, &forges);
     }
     ensure!(
         !total.incomplete,
@@ -201,10 +179,13 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     Ok(())
 }
 
-fn report(stats: &Stats) -> Value {
-    let mut out = stats.total.report();
-    out["forges"] = stats
-        .forges
+fn report(
+    total: &Total,
+    forges: &IndexMap<String, ForgeStats>,
+    unreadable: &[layout::Unreadable],
+) -> Value {
+    let mut out = total.report();
+    out["forges"] = forges
         .iter()
         .map(|(alias, forge)| {
             let mut row = forge.total.report();
@@ -231,8 +212,7 @@ fn report(stats: &Stats) -> Value {
             row
         })
         .collect();
-    out["unreadable"] = stats
-        .unreadable
+    out["unreadable"] = unreadable
         .iter()
         .map(|f| json!({"forge": f.forge, "localPath": f.path.to_str(), "error": f.error}))
         .collect();

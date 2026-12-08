@@ -772,61 +772,6 @@ fn print_tree(lines: Vec<(&Entry, String)>) {
     tree::print(&rows);
 }
 
-fn states(entries: &[Entry]) -> Vec<Result<serde_json::Value>> {
-    pool(entries, 16, |entry| match &entry.tree {
-        Ok((tree, common)) => {
-            ensure!(tree.accessible(common), "Worktree is inaccessible");
-            crate::git::status(&Repo {
-                path: tree.path.clone(),
-                ..entry.repo.clone()
-            })
-        }
-        Err(error) => bail!("{error}"),
-    })
-}
-
-fn state_report(entry: &Entry, state: Result<serde_json::Value>) -> serde_json::Value {
-    let mut row = match &entry.tree {
-        Ok((tree, _)) => tree.report(entry.repo),
-        Err(_) => entry.repo.report(&entry.repo.path),
-    };
-    row["error"] = serde_json::json!(state.as_ref().err().map(ToString::to_string));
-    row["status"] = serde_json::json!(state.ok());
-    row
-}
-
-/// One row of `status --worktrees`.
-pub struct State {
-    /// The project, with the path of this checkout.
-    pub repo: Repo,
-    pub main: bool,
-    pub report: serde_json::Value,
-}
-
-/// The state of every checkout of these repositories, each project before its worktrees.
-pub fn overview(repos: Vec<Repo>) -> Vec<State> {
-    let projects = Projects::read(&repos);
-    let heads = projects.heads(repos, None);
-    let entries = entries(&projects, &heads);
-    let states = states(&entries);
-    let row = |(entry, state): (&Entry, _)| {
-        let path = match &entry.tree {
-            // Git names the Git directory if it is not in the checkout.
-            Ok((tree, _)) if !entry.main || projects.is_linked(entry.repo) => &tree.path,
-            _ => &entry.repo.path,
-        };
-        State {
-            repo: Repo {
-                path: path.clone(),
-                ..entry.repo.clone()
-            },
-            main: entry.main,
-            report: state_report(entry, state),
-        }
-    };
-    entries.iter().zip(states).map(row).collect()
-}
-
 pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     use serde_json::json;
     let query = strarg(a, "query");
@@ -915,12 +860,29 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         matches!(format, "pretty" | "json" | "yaml"),
         "Invalid status format"
     );
-    let states = states(&entries);
+    let states = pool(&entries, 16, |entry| match &entry.tree {
+        Ok((tree, common)) => {
+            ensure!(tree.accessible(common), "Worktree is inaccessible");
+            crate::git::status(&Repo {
+                path: tree.path.clone(),
+                ..entry.repo.clone()
+            })
+        }
+        Err(error) => bail!("{error}"),
+    });
     let dirty = states.iter().flatten().any(|s| s["dirty"] == true);
     let failed = states.iter().any(Result::is_err);
     if crate::output::structured(a) {
-        let rows = entries.iter().zip(states);
-        let rows: Vec<_> = rows.map(|(e, state)| state_report(e, state)).collect();
+        let report = |(entry, state): (&Entry, Result<serde_json::Value>)| {
+            let mut row = match &entry.tree {
+                Ok((tree, _)) => tree.report(entry.repo),
+                Err(_) => entry.repo.report(&entry.repo.path),
+            };
+            row["error"] = json!(state.as_ref().err().map(ToString::to_string));
+            row["status"] = json!(state.ok());
+            row
+        };
+        let rows: Vec<_> = entries.iter().zip(states).map(report).collect();
         crate::output::report(a, json!(rows))?;
     } else if entries.is_empty() {
         Mark::Info.say("No repos to report on.");

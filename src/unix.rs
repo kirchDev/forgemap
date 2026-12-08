@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, PipeReader, PipeWriter, Read, Write},
+    io::{self, Read},
     os::{
         fd::AsRawFd,
         unix::{
@@ -16,7 +16,6 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::OnceLock,
 };
 
 pub const NO_HOME: &str = "HOME is unset or not an absolute path";
@@ -241,27 +240,6 @@ pub fn wait_for_editor(editor: &mut Command) -> io::Result<ExitStatus> {
     status
 }
 
-static INTERRUPT: OnceLock<PipeWriter> = OnceLock::new();
-
-extern "C" fn interrupted(_signal: libc::c_int) {
-    // Only a load and a `write`, which are allowed in a signal handler.
-    if let Some(mut pipe) = INTERRUPT.get() {
-        let _ = pipe.write(&[0]);
-    }
-}
-
-/// Stop Ctrl-C, a closed terminal and `kill` from ending this process. The pipe gets a
-/// byte instead.
-pub fn catch_interrupt() -> io::Result<PipeReader> {
-    let (reader, writer) = io::pipe()?;
-    let _ = INTERRUPT.set(writer);
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler has the right signature and is safe in a signal.
-        unsafe { libc::signal(signal, interrupted as *const () as libc::sighandler_t) };
-    }
-    Ok(reader)
-}
-
 /// Split the command in VISUAL or EDITOR into words.
 pub fn split_command(value: &str) -> Result<Vec<String>> {
     Ok(shell_words::split(value)?)
@@ -309,13 +287,6 @@ fn exposed(meta: &Metadata) -> bool {
 /// Whether other users can change an open file.
 pub fn file_exposed(file: &File) -> io::Result<bool> {
     Ok(exposed(&file.metadata()?))
-}
-
-/// Whether only this user can read and change an open file.
-pub fn file_private(file: &File) -> io::Result<bool> {
-    let meta = file.metadata()?;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    Ok(meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() })
 }
 
 /// Whether other users can change a directory.

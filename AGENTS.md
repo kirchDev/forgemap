@@ -12,7 +12,6 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
 
 - `src/cli.rs` is the command list. `list` is listing and search in one — don't add a `search` command. `move --agents` carries Claude Code / Codex session state via `src/agents.rs`.
 - `src/install.rs` identifies the install owner. `src/release.rs` provides the updater's network client. Only explicit `self-update` and the detached refresh worker fetch update metadata. Ordinary commands can read the cache and schedule a worker. Standalone updates verify the signed assets before replacement. See [the network decision](docs/99.adr/3.update-check.md).
-- `src/ui.rs` serves `forgemap ui` from the files in `src/ui/`, and `src/http.rs` reads its requests. It can delete, so every change keeps the rules in [the interface decision](docs/99.adr/7.local-web-interface.md). Views reuse the functions of the commands, never their rules or output.
 - Forges dispatch by type in `src/git.rs`.
   - `github` → `gh`; `gitlab` → `glab`, **required, never a silent git fallback**, every call sets `GITLAB_HOST=<forge.host>`.
   - `git` → plain `git clone`, ssh unless `protocol: 'https'`; the fallback for GitLab-shaped remotes without `glab`.

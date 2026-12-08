@@ -78,9 +78,7 @@ def find_shell(name):
     return BASH if name == "bash" else shutil.which(name)
 
 
-class Fixture(unittest.TestCase):
-    """A disposable home, its repositories and the doubles of other programs."""
-
+class Collection(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -159,8 +157,6 @@ class Fixture(unittest.TestCase):
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")
         return p
 
-
-class Collection(Fixture):
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
