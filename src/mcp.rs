@@ -302,7 +302,8 @@ static TOOLS: &[Tool] = &[
         about: "Run git fetch in cloned repositories. Without filters: in all of them. Files and \
                 local branches stay as they are. Remote-tracking branches move to the state of \
                 the remote, also after a force-push there. None is deleted. Skips repositories \
-                whose Git settings let a fetch change local branches.",
+                whose Git settings let a fetch change local branches. Replaces local tags if the \
+                repository is configured that way.",
         command: &["sync", "--no-prune", "--skip-mirrors"],
         effect: Effect::Change {
             destructive: true,
