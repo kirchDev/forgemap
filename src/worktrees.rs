@@ -377,7 +377,7 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if let Some(("add", args)) = a.subcommand() {
         let from = match strarg(args, "repo") {
-            Some(slug) => layout::locate_to_change(ctx, slug)?.path,
+            Some(slug) => layout::locate_to_extend(ctx, slug)?.path,
             None => current_root()?,
         };
         let repo = context(ctx, &from)?;

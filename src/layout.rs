@@ -867,11 +867,25 @@ fn repository_parts(path: &str) -> Result<(&str, &str)> {
     Ok((owner, name))
 }
 
+fn refused(path: &str) -> bool {
+    path.starts_with('-') || path.split('/').any(reserved_by_git)
+}
+
+/// Like `locate_to_change`, for a command that creates something below the name it finds.
+pub fn locate_to_extend(ctx: &Loaded, q: &str) -> Result<Repo> {
+    let repo = locate_to_change(ctx, q)?;
+    if refused(&repo.slug()) {
+        // Says why.
+        parse(&repo.qualified())?;
+    }
+    Ok(repo)
+}
+
 /// Find an existing checkout by its exact name if no new one could have that name.
 pub fn find_refused(ctx: &Loaded, input: &str) -> Result<Option<Repo>> {
     let input = input.trim();
     let (_, path) = input.split_once(':').unwrap_or(("", input));
-    if !path.starts_with('-') && !path.split('/').any(reserved_by_git) {
+    if !refused(path) {
         return Ok(None);
     }
     // A folder of the default forge can look like a qualified name.

@@ -475,6 +475,38 @@ cat > '{marker}/stdin'
         self.assertEqual(calls.read_text() if calls.exists() else "", "")
         self.assertFalse((self.root / "comGithub").exists())
 
+    def test_refused_names_reach_no_destination_and_no_forge_client(self):
+        self.config.write_text(json.dumps({"defaultForge": "hub", "forges": {
+            "hub": {"type": "github", "host": "github.com", "dir": "hub"},
+            "own": {"type": "git", "host": "git.example", "dir": "own"}}}))
+        for name in ("gh", "ssh"):
+            self.tool(name, f"echo {name} \"$@\" >> '{self.root.as_posix()}/calls'; exit 1")
+        repos = {f"{forge}:-team/app": self.repo(f"{forge}/-team/app") for forge in ("hub", "own")}
+        if not collection.WINDOWS:
+            repos["own:team/.git."] = self.repo("own/team/.git.")
+
+        def folders():
+            return sorted(p for forge in ("hub", "own") for p in (self.root / forge).rglob("*")
+                          if ".git/" not in p.as_posix())
+
+        before = folders()
+        client = self.client()
+        for slug, repo in repos.items():
+            with self.subTest(slug=slug):
+                for tool in ("clone_repository", "create_repository", "fork_repository"):
+                    self.assertIn("Invalid repository path", client.fail(tool, repository=slug))
+                text = client.fail("add_worktree", repository=slug, branch="topic")
+                self.assertIn("Invalid repository path", text)
+                self.assertEqual(self.git(repo, "branch", "--format=%(refname:short)"), "main")
+                # These stay inside the checkout.
+                self.assertEqual(client.report("get_repository_path", repository=slug), {"path": str(repo)})
+                tagged = client.report("tag_repository", action="add", tag="old", repository=slug)
+                self.assertEqual(tagged["tags"], ["old"])
+                client.report("tag_repository", action="remove", tag="old", repository=slug)
+        client.report("fetch_repositories")
+        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual(folders(), before)
+
     def test_create_and_fork_pass_their_arguments_on(self):
         self.tool("gh", f"""
 printf '%s\\n' "$*" >> '{self.root.as_posix()}/calls'
