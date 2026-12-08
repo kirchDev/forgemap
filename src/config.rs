@@ -166,24 +166,10 @@ impl Default for Config {
         }
     }
 }
-/// Resolve symbolic links in the part of a path that exists.
+/// Resolve symbolic links, also those that lead to a missing place.
 pub fn physical(path: &Path) -> PathBuf {
-    let path = &platform::without_parents(path);
-    for dir in path.ancestors() {
-        if let (Ok(mut real), Ok(rest)) = (platform::canonicalize(dir), path.strip_prefix(dir)) {
-            for part in rest.components() {
-                if part == Component::ParentDir {
-                    real.pop();
-                } else {
-                    real.push(part);
-                    // After `missing/..` the path can exist again and be a link.
-                    real = platform::canonicalize(&real).unwrap_or(real);
-                }
-            }
-            return real;
-        }
-    }
-    path.to_owned()
+    let plain = platform::without_parents(path);
+    platform::canonicalize(&plain).unwrap_or_else(|_| walk(path, &[], |_, _| ()))
 }
 
 /// Two forge keys with their directories.
@@ -331,16 +317,16 @@ pub fn global_dir() -> Result<PathBuf> {
 fn folded(path: &Path) -> PathBuf {
     PathBuf::from(physical(path).to_string_lossy().to_lowercase())
 }
-/// Every place that Git would pass on the way to `path`, including each symbolic link.
-/// The folder around each place has its real name, and a folder in `known` that name.
-fn steps(path: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
+/// Call `visit` with every place that Git would pass on the way to `path`, and whether the
+/// place is a link. The folder around each place has its real name, and a folder in `known`
+/// that name. Returns the place where the way ends.
+fn walk(path: &Path, known: &[PathBuf], mut visit: impl FnMut(&Path, bool)) -> PathBuf {
     let parts = |path: &Path| {
         let parts = path.components().rev();
         parts.map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>()
     };
     let mut pending = parts(&platform::without_parents(path));
     let mut real = PathBuf::new();
-    let mut seen = Vec::new();
     let mut links = 0;
     while let Some(part) = pending.pop() {
         if part == ".." {
@@ -355,19 +341,36 @@ fn steps(path: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
                 // Systems give up after at most 40 links.
                 Ok(target) if links < 40 => {
                     links += 1;
-                    seen.push(platform::folded(&real));
+                    visit(&real, true);
                     real.pop();
                     pending.extend(parts(&target));
                 }
                 _ => {
                     real = platform::canonicalize(&real).unwrap_or(real);
                     real = platform::known_name(real, known);
-                    seen.push(platform::folded(&real));
+                    visit(&real, false);
                 }
             }
         }
     }
+    real
+}
+fn steps(path: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    walk(path, known, |place, _| seen.push(platform::folded(place)));
     seen
+}
+/// The first link in `checkout` on the way to `path`, if the way ends outside.
+pub fn link_out_of(checkout: &Path, path: &Path) -> Option<PathBuf> {
+    let root = physical(checkout);
+    let inside = |place: &Path| platform::folded(place).starts_with(platform::folded(&root));
+    let mut link = None;
+    let end = walk(path, std::slice::from_ref(&root), |place, is_link| {
+        if is_link && link.is_none() && inside(place) {
+            link = Some(place.to_owned());
+        }
+    });
+    link.filter(|_| !inside(&end))
 }
 /// Whether the way to `path` enters a hidden folder of the home directory or a directory
 /// for user-level settings. Places below `from` and on the way to it are fine.
@@ -400,14 +403,19 @@ pub fn enters_settings(path: &Path, from: &Path) -> bool {
     // and the folders in it cover what is below them.
     let source = folded(from);
     let mut known: Vec<_> = homes.iter().chain(&configs).cloned().collect();
-    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
-    let covers = system.iter().any(|dir| source.starts_with(dir))
-        || known.iter().any(|dir| source.starts_with(dir))
-            // A config in Documents does not cover the settings there.
-            && (homes.contains(&source) || !around(&source))
+    let covers = known.iter().any(|dir| source.starts_with(dir))
         || !known.iter().any(|dir| dir.starts_with(&source));
+    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
+    // A config in Documents does not cover the folders for settings there.
+    let limited = !homes.contains(&source) && !system.iter().any(|dir| source.starts_with(dir));
     let base = platform::folded(&physical(from));
-    if covers && platform::folded(&physical(path)).starts_with(&base) {
+    let covered = |place: &Path| {
+        covers
+            && place.starts_with(&base)
+            && !(limited && system.iter().any(|dir| place.starts_with(dir)))
+    };
+    let target = platform::folded(&physical(path));
+    if covered(&target) && !(limited && around(&target)) {
         return false;
     }
     // The folder for settings may not exist yet, but the one around it can be recognised.
@@ -420,9 +428,9 @@ pub fn enters_settings(path: &Path, from: &Path) -> bool {
     let places = steps(path, &known);
     // A checkout in place of a missing Documents folder would supply the settings in it.
     places.last().is_some_and(|place| around(&folded(place)))
-        || places.iter().any(|place| {
-            settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
-        })
+        || places
+            .iter()
+            .any(|place| settings(place) && !way.contains(place) && !covered(place))
 }
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
