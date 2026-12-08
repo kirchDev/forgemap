@@ -78,7 +78,9 @@ def find_shell(name):
     return BASH if name == "bash" else shutil.which(name)
 
 
-class Collection(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A home, tools and a layout of its own for each test."""
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -157,6 +159,8 @@ class Collection(unittest.TestCase):
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")
         return p
 
+
+class Collection(Fixture):
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -191,6 +195,14 @@ class Collection(unittest.TestCase):
             json.loads(self.cli("cd", "team/project@topic", "--format=json").stdout),
             {"path": str(linked)},
         )
+        named = repo / ".worktrees" / "named"
+        # A Git hook runs with the folders of its own repository.
+        self.env["GIT_DIR"] = str(self.repo("elsewhere") / ".git")
+        self.assertEqual(
+            json.loads(self.cli("wt", "add", "named", "--repo=team/project", "--format=json").stdout),
+            {"branch": "named", "path": str(named)},
+        )
+        del self.env["GIT_DIR"]
         (self.root / "comGithub/team/occupied").mkdir()
         partial = self.cli("clone", "team/project", "team/occupied", "--format=json", code=1)
         batch = json.loads(partial.stdout)
@@ -198,8 +210,28 @@ class Collection(unittest.TestCase):
         self.assertIn("error", batch[1])
         self.assertNotIn("path", batch[1])
         records = json.loads(self.cli("ls", "--worktrees", "--format=json").stdout)
-        self.assertEqual({row["localPath"] for row in records}, {str(repo), str(linked)})
+        self.assertEqual({row["localPath"] for row in records}, {str(repo), str(linked), str(named)})
         self.assertIn("branch:", self.cli("status", "--worktrees", "--format=yaml").stdout)
+
+    def test_a_slug_cannot_become_an_option_of_a_forge_client(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", f"touch '{self.root.as_posix()}/started'")
+        for command, slug in (("clone", "-u/x"), ("create", "-s/x"), ("create", "github:-s/x"), ("fork", "-X/x")):
+            self.assertIn("Invalid repository path", self.cli(command, "--", slug, code=1).stderr)
+        self.assertFalse((self.root / "started").exists())
+
+    def test_commands_work_without_their_scan_cache(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        repo = self.repo("comGithub/team/project", "git@github.com:team/project.git")
+        (self.home / ".cache/forgemap/scan-native-v1.json/occupied").mkdir(parents=True)
+        rows = json.loads(self.cli("status", "--format=json").stdout)
+        self.assertEqual([row["localPath"] for row in rows], [str(repo)])
+
+        self.tool("gh", """git init -q "$4" && git -C "$4" remote add origin https://github.com/team/wrong.git""")
+        out = self.cli("clone", "team/new", code=1)
+        self.assertIn("Cannot refresh the list of repositories", out.stderr)
+        # The check after the download still runs.
+        self.assertIn("team/wrong", out.stderr)
 
     def test_reserved_repository_names_are_refused(self):
         config = self.root / "forgemap.config.json"
@@ -345,6 +377,18 @@ class Collection(unittest.TestCase):
         self.assertIn("own:-team/app: Invalid repository path: the namespace -team starts with a dash", out.stderr)
         self.assertFalse((self.root / "started").exists())
         self.assertTrue(repo.is_dir())
+
+    @unittest.skipIf(WINDOWS, "a Windows path cannot hold a colon")
+    def test_a_qualified_name_wins_over_a_folder_that_looks_like_one(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "hub", "forges": {
+            name: {"type": "github", "host": f"{name}.example", "dir": name} for name in ("hub", "own")}}))
+        self.tool("gh", 'echo "${2#repos/}"')
+        misleading = self.repo("hub/own:-a/app", "https://hub.example/a/app.git")
+        repo = self.repo("own/-a/app", "https://own.example/a/app.git")
+        for path in (misleading, repo):
+            self.git(path, "update-ref", "refs/remotes/origin/main", "HEAD")
+        out = self.cli("delete", "--dry-run", "--format=json", "--", "own:-a/app")
+        self.assertEqual(json.loads(out.stdout)["path"], str(repo))
 
     def test_validate_reports_git_data_in_a_forge_folder(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "own", "forges": {

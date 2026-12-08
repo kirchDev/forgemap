@@ -91,7 +91,7 @@ Already installed? `forgemap self-update` checks for a new version, tells you wh
 With the shell wrapper, cloning one slug changes into its checkout, including an existing clone whose origin matches. The binary prints the checkout path on stdout. Batch clones leave the shell in its starting directory.
 
 <details>
-<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, grep, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, self-update</summary>
+<summary><strong>All commands</strong> — create, fork, clone, cd, path, list, pick, open, sync/status, exec, grep, stats, import, backup/restore, cleanup, delete, move, validate, shell-init, config, forge, info, mcp, self-update</summary>
 
 ### Create a repository
 
@@ -175,6 +175,16 @@ The skill resolves local checkouts, lists remote clone candidates and reads stat
 
 Every command accepts `--format json` and `--format yaml`. For example, `forgemap list --worktrees --format json` reports registered checkouts, and `forgemap clone --list --forge github --format yaml` lists uncloned repositories. Existing scripts can keep using `forgemap path --cloned <slug>` for plain path output. Use stderr for diagnostics and check the exit code even when stdout contains a structured report.
 
+### Programs without a shell — `mcp`
+
+`forgemap mcp` serves a fixed set of these commands over the Model Context Protocol, for programs such as Claude Desktop. The program starts it itself:
+
+```json
+{ "mcpServers": { "forgemap": { "command": "/path/to/forgemap", "args": ["mcp", "--config", "/path/to/forgemap.config.yaml"] } } }
+```
+
+It can list, search, clone, create, fork, fetch and tag repositories and add worktrees. It cannot delete or move anything or run other programs, and no hooks run. Agents with a shell should use the skill above. [Setup and limits](docs/2.guides/3.connect-a-program-without-a-shell.md)
+
 ### Open a repository folder, web page or editor
 
 ```bash
@@ -196,6 +206,8 @@ forgemap open --print gitlab:org/app      # print the URL, even before cloning
 
 ```bash
 forgemap sync                        # git fetch --all --prune, 4 in parallel
+forgemap sync --no-prune             # keep remote-tracking branches that the remote deleted
+forgemap sync --skip-mirrors         # skip repositories where a fetch can change local branches
 forgemap sync --dry-run              # list the repositories that would be fetched
 forgemap sync --pull --dry-run       # preview pulls and dirty skips locally
 forgemap sync --pull                 # git pull --ff-only (skips dirty trees)

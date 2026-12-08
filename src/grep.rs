@@ -1,15 +1,16 @@
 use crate::{
     color::{self, Mark, out},
     config::flag,
-    exec::{self, Run},
+    exec::{self, Limit, Run},
     git, layout,
     output::{printable, report, structured},
     platform, profile,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use clap::ArgMatches;
-use serde_json::json;
+use serde::{Serialize, Serializer};
 use std::{
+    borrow::Cow,
     ffi::OsString,
     io::{self, Write},
 };
@@ -23,10 +24,11 @@ const ENV: [(&str, &str); 3] = [
     ("LANGUAGE", "en"),
 ];
 
-struct Match {
-    file: String,
+#[derive(Serialize)]
+struct Match<'a> {
+    file: Cow<'a, str>,
     line: u64,
-    text: String,
+    text: Cow<'a, str>,
 }
 
 /// Every option states a default that the user's or the repository's Git config
@@ -64,36 +66,59 @@ fn command(a: &ArgMatches) -> Result<Vec<OsString>> {
 }
 
 /// Take the text before a delimiter, and drop the delimiter.
-fn take(rest: &mut &[u8], end: u8) -> String {
+fn take<'a>(rest: &mut &'a [u8], end: u8) -> &'a [u8] {
     let len = rest.iter().position(|b| *b == end).unwrap_or(rest.len());
-    let text = String::from_utf8_lossy(&rest[..len]).into_owned();
+    let text = &rest[..len];
     *rest = rest.get(len + 1..).unwrap_or_default();
     text
 }
 
-fn parse(mut rest: &[u8]) -> Result<Vec<Match>> {
-    let mut matches = Vec::new();
-    while !rest.is_empty() {
-        let file = take(&mut rest, b'\0');
+/// The matches in the output of Git, read one at a time. The output is a fraction of the
+/// size of all matches in memory.
+fn matches(mut rest: &[u8]) -> impl Iterator<Item = Result<Match<'_>>> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let file = String::from_utf8_lossy(take(&mut rest, b'\0'));
         // The byte after the line number depends on the Git version.
         let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        let end = *rest.get(digits).context("Unexpected git grep output")?;
-        let line = take(&mut rest, end)
-            .parse()
-            .context("Unexpected git grep output")?;
-        let mut text = take(&mut rest, b'\n');
-        if text.ends_with('\r') {
-            text.pop();
-        }
-        matches.push(Match { file, line, text });
-    }
-    Ok(matches)
+        let line = rest.get(digits).and_then(|end| {
+            let line = take(&mut rest, *end);
+            std::str::from_utf8(line).ok()?.parse().ok()
+        });
+        let Some(line) = line else {
+            rest = &[];
+            return Some(Err(anyhow!("Unexpected git grep output")));
+        };
+        let text = take(&mut rest, b'\n');
+        let text = String::from_utf8_lossy(text.strip_suffix(b"\r").unwrap_or(text));
+        Some(Ok(Match { file, line, text }))
+    })
+}
+
+fn stdout(run: &Run) -> &[u8] {
+    run.outcome.as_ref().map_or(&[], |out| &out.stdout)
+}
+
+/// One repository in a structured report.
+#[derive(Serialize)]
+struct Row<'a> {
+    slug: String,
+    path: Option<&'a str>,
+    #[serde(serialize_with = "write_matches")]
+    matches: &'a [u8],
+}
+
+fn write_matches<S: Serializer>(stdout: &&[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(matches(stdout).map_while(Result::ok))
 }
 
 /// Report what went wrong in one repository. Returns whether its search failed.
-fn report_errors(run: &Run) -> bool {
+fn report_errors(run: &Run, limit: &Limit) -> bool {
     let slug = printable(&run.repo.qualified());
-    let mut failed = !matches!(run.exit_code(), Some(0 | 1));
+    let cut = run.outcome.as_ref().is_ok_and(|out| limit.cuts(out));
+    let mut failed = !cut && !matches!(run.exit_code(), Some(0 | 1));
     if let Ok(out) = &run.outcome {
         for line in String::from_utf8_lossy(&out.stderr).lines() {
             // Git skips a file it cannot read and still exits with 0 or 1.
@@ -101,7 +126,7 @@ fn report_errors(run: &Run) -> bool {
             eprintln!("{slug}: {}", printable(line));
         }
     }
-    if let Some(error) = run.error() {
+    if let Some(error) = run.error().filter(|_| !cut) {
         Mark::Error.say(format!("{slug}: {error}"));
     }
     failed
@@ -125,16 +150,16 @@ fn highlight(mut text: &str, literal: Option<(&str, bool)>) -> String {
     line + &printable(text)
 }
 
-fn print(slug: &str, matches: &[Match], literal: Option<(&str, bool)>) -> io::Result<()> {
+fn print(slug: &str, found: &[u8], literal: Option<(&str, bool)>) -> io::Result<()> {
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     writeln!(stdout, "{}", color::heading(slug))?;
-    for Match { file, line, text } in matches {
+    for Match { file, line, text } in matches(found).map_while(Result::ok) {
         writeln!(
             stdout,
             "{}:{}:{}",
             out(color::FILE, file),
             out(color::LINE, line),
-            highlight(text, literal)
+            highlight(&text, literal)
         )?;
     }
     stdout.flush()
@@ -150,41 +175,51 @@ fn search(a: &ArgMatches) -> Result<bool> {
         .map(|pattern| (pattern, flag(a, "ignore-case")));
     let workers = git::worker_limit(a)?;
     let repos = git::rows(&profile::load(a)?, a)?;
-    let mut rows = Vec::new();
+    let limit = Limit::new(*a.get_one("max-output").unwrap_or(&usize::MAX));
     let mut found = false;
     let mut failed = 0;
     let mut printed = Ok(());
     let mut env = ENV.map(|(key, value)| (key, value.into())).to_vec();
     env.push(("PATH", git::search_path()));
-    let runs = exec::run(&repos, workers, &command, &env, |run| {
-        let mut broken = report_errors(run);
+    let runs = exec::run(&repos, workers, &command, &env, &limit, |run| {
+        let mut broken = report_errors(run, &limit);
         let slug = run.repo.qualified();
-        let stdout = run.outcome.as_ref().map_or(&[][..], |out| &out.stdout);
-        let matches = parse(stdout).unwrap_or_else(|e| {
-            Mark::Error.say(format!("{}: {e:#}", printable(&slug)));
-            broken = true;
-            Vec::new()
-        });
-        failed += usize::from(broken);
-        if matches.is_empty() {
-            return;
+        let cut = run.outcome.as_ref().is_ok_and(|out| limit.cuts(out));
+        let mut any = false;
+        for found in matches(stdout(run)) {
+            match found {
+                Ok(_) => any = true,
+                // The last match can be incomplete then.
+                Err(_) if cut => {}
+                Err(e) => {
+                    Mark::Error.say(format!("{}: {e:#}", printable(&slug)));
+                    broken = true;
+                }
+            }
         }
-        found = true;
-        if structured(a) {
-            let matches: Vec<_> = matches
-                .iter()
-                .map(|m| json!({"file": m.file, "line": m.line, "text": m.text}))
-                .collect();
-            rows.push(json!({"slug": slug, "path": run.repo.path.to_str(), "matches": matches}));
-        } else if printed.is_ok() {
-            printed = print(&slug, &matches, literal);
+        failed += usize::from(broken);
+        found |= any;
+        if any && !structured(a) && printed.is_ok() {
+            printed = print(&slug, stdout(run), literal);
         }
     });
     printed?;
     if structured(a) {
-        report(a, json!(rows))?;
+        let rows = runs.iter().filter_map(|run| {
+            let matches_of = stdout(run);
+            matches(matches_of).next()?.ok()?;
+            Some(Row {
+                slug: run.repo.qualified(),
+                path: run.repo.path.to_str(),
+                matches: matches_of,
+            })
+        });
+        report(a, rows.collect::<Vec<_>>())?;
     } else if runs.is_empty() {
         Mark::Info.say("No repos selected.");
+    }
+    if limit.reached() {
+        Mark::Warning.say("The search stopped early. Narrow it to see all matches");
     }
     ensure!(
         failed == 0,

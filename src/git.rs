@@ -460,22 +460,53 @@ fn alias_clone_target(
 
 /// Let Git use `base` wherever an address starts with one of the sources.
 fn replace_urls(cmd: &mut Command, base: &str, sources: &[String]) -> Result<()> {
+    let key = format!("url.{base}.insteadOf");
+    let settings: Vec<_> = sources.iter().map(|s| (&*key, s.as_str())).collect();
+    add_settings(cmd, &settings)
+}
+
+/// Give Git settings that win over those of the user and of the repository.
+fn add_settings(cmd: &mut Command, settings: &[(&str, &str)]) -> Result<()> {
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
         .parse::<usize>()?;
     let total = count
-        .checked_add(sources.len())
+        .checked_add(settings.len())
         .context("Invalid Git configuration count")?;
     cmd.env("GIT_CONFIG_COUNT", total.to_string());
-    for (i, source) in sources.iter().enumerate() {
-        cmd.env(
-            format!("GIT_CONFIG_KEY_{}", count + i),
-            format!("url.{base}.insteadOf"),
-        )
-        .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
+    for (i, (key, value)) in settings.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", count + i), key)
+            .env(format!("GIT_CONFIG_VALUE_{}", count + i), value);
     }
     Ok(())
 }
+
+/// Prepare a forgemap process that nobody watches. Git asks nothing, runs no hooks of a
+/// repository and gives up on a dead connection, also if nobody can end it any more.
+pub fn unattended(cmd: &mut Command, ssh: &BatchSsh) -> Result<()> {
+    refuse_prompts(cmd, ssh.program());
+    let hooks = HOOK_EVENTS.map(|event| format!("hook.{event}.enabled"));
+    let mut settings = vec![
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        // It would go on in the background.
+        ("maintenance.auto", "false"),
+        ("http.lowSpeedLimit", "1"),
+        ("http.lowSpeedTime", "120"),
+    ];
+    settings.extend(hooks.iter().map(|key| (key.as_str(), "false")));
+    add_settings(cmd, &settings)
+}
+
+/// The events of `git clone`, `fetch`, `worktree add` and what they call. Hooks for them can
+/// also be in the Git config. Git 2.54 knows such hooks, but has no switch for an event yet.
+const HOOK_EVENTS: [&str; 5] = [
+    "post-checkout",
+    "post-index-change",
+    "post-merge",
+    "pre-auto-gc",
+    "reference-transaction",
+];
 
 /// Before origin gets the SSH alias: the client must have cloned the requested
 /// repository, from an address that Git replaced with the alias. Git sends the
@@ -594,10 +625,19 @@ pub struct BatchSsh {
 
 impl BatchSsh {
     fn new() -> Self {
+        Self::with(BATCH_SSH)
+    }
+
+    /// For `unattended`: also ends a connection that broke down later.
+    pub fn unattended() -> Self {
+        Self::with(&format!("{BATCH_SSH} -oServerAliveInterval=15"))
+    }
+
+    fn with(command: &str) -> Self {
         if std::env::var_os("GIT_SSH").is_some() {
             return Self::default();
         }
-        match platform::ssh_program(BATCH_SSH) {
+        match platform::ssh_program(command) {
             Ok(program) => Self {
                 program,
                 ..Self::default()
@@ -981,7 +1021,7 @@ pub fn clone_one(
         }
     }
     cloned?;
-    layout::invalidate()?;
+    layout::invalidate();
     let verify = || -> Result<()> {
         if let Some(url) = alias_url
             && url != target
@@ -1327,7 +1367,50 @@ enum Synced {
     Skipped(&'static str),
 }
 
-fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synced> {
+/// Why a fetch could write more than remote-tracking branches, tags and other refs of no branch.
+fn changes_branches(path: &Path) -> Result<Option<&'static str>> {
+    // Remotes from before Git kept them in its config. Most of them name a local branch.
+    let common = crate::worktrees::git_common(path)?;
+    for folder in ["remotes", "branches"] {
+        match fs::read_dir(common.join(folder)) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Ok(Some(
+                        "old files in .git/remotes or .git/branches can let a fetch change local \
+                         branches",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("Cannot read .git/{folder}")),
+        }
+    }
+    // --list succeeds without a match, so an error is always a broken config.
+    let config = checkout_bytes(path, &["config", "--list", "-z"])?;
+    let safe = config.split(|byte| *byte == 0).all(|entry| {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((key, refspec)) = entry.split_once('\n') else {
+            return true;
+        };
+        if !key.starts_with("remote.") || !key.ends_with(".fetch") {
+            return true;
+        }
+        let Some((_, to)) = refspec.split_once(':').filter(|(_, to)| !to.is_empty()) else {
+            return true;
+        };
+        // Git completes a short name to a branch. Some systems ignore the case.
+        let to = to.to_lowercase();
+        let kind = to.strip_prefix("refs/").and_then(|to| to.split_once('/'));
+        kind.is_some_and(|(kind, _)| {
+            !kind.contains('*')
+                && !["heads", "stash", "bisect", "rewritten", "worktree"].contains(&kind)
+        })
+    });
+    Ok((!safe).then_some("its Git settings let a fetch change local branches"))
+}
+
+fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
+    let pull = flag(a, "pull");
     if pull {
         // Read last, so that it is as close to the pull as possible.
         let dirty = dirty(&repo.path)?;
@@ -1339,12 +1422,22 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synce
         }
     }
 
-    let args: &[&str] = if pull {
-        &["pull", "--ff-only"]
+    let mut args = if pull {
+        vec!["pull", "--ff-only"]
+    } else if flag(a, "no-prune") {
+        // The option also overrules fetch.prune in the Git config.
+        vec!["fetch", "--all", "--no-prune"]
     } else {
-        &["fetch", "--all", "--prune"]
+        vec!["fetch", "--all", "--prune"]
     };
-    if dry_run {
+    if flag(a, "skip-mirrors") {
+        if let Some(reason) = changes_branches(&repo.path)? {
+            return Ok(Synced::Skipped(reason));
+        }
+        // A submodule has settings of its own.
+        args.push("--no-recurse-submodules");
+    }
+    if flag(a, "dry-run") {
         if !pull {
             checkout_command(&repo.path)?;
         }
@@ -1355,18 +1448,30 @@ fn sync_repo(repo: &Repo, slug: &str, pull: bool, dry_run: bool) -> Result<Synce
         checkout_command(&repo.path)?
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_SSH_COMMAND", BATCH_SSH)
-            .args(args),
+            // The hint below is recognized by the untranslated text.
+            .env("LANGUAGE", "en")
+            .args(&args),
     );
-    ensure!(
-        result.is_ok_and(|o| o.status.success()),
-        "Failed to sync {slug}"
-    );
+    if !result.as_ref().is_ok_and(|out| out.status.success()) {
+        // Git's own text can contain an address with a password, so only this case is named.
+        // The remote can write the same words, so the advice is a command that deletes nothing.
+        let blocked = result.is_ok_and(|out| {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let mut lines = text.lines().filter(|line| !line.starts_with("remote:"));
+            flag(a, "no-prune") && lines.any(|line| line.contains("git remote prune"))
+        });
+        ensure!(
+            !blocked,
+            "Failed to sync {slug}: the remote may have replaced a branch such as x by x/y. \
+             `git remote prune --dry-run <remote>` lists the old remote-tracking branches"
+        );
+        bail!("Failed to sync {slug}");
+    }
     Ok(Synced::Ran(args[0]))
 }
 
 pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let repos = rows(ctx, a)?;
-    let pull = flag(a, "pull");
     let dry_run = flag(a, "dry-run");
     let workers = worker_limit(a)?;
     let mut slug_counts = HashMap::new();
@@ -1381,7 +1486,7 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         } else {
             r.slug()
         };
-        let result = sync_repo(r, &slug, pull, dry_run);
+        let result = sync_repo(r, &slug, a);
         (slug, result)
     });
     let mut report = vec![];

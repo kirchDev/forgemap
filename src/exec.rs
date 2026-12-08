@@ -15,7 +15,10 @@ use std::{
     io::{self, Write},
     path::Path,
     process::{Command, Output},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 /// What a program did in one repository. `outcome` is an error if it never ran.
@@ -40,6 +43,33 @@ impl Run {
     }
 }
 
+/// How much all programs of one command may write to stdout together.
+pub struct Limit {
+    bytes: usize,
+    used: AtomicUsize,
+    reached: AtomicBool,
+}
+
+impl Limit {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            bytes,
+            used: AtomicUsize::new(0),
+            reached: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a program was ended early or never started.
+    pub fn reached(&self) -> bool {
+        self.reached.load(Ordering::Relaxed)
+    }
+
+    /// Whether this output was cut.
+    pub fn cuts(&self, out: &Output) -> bool {
+        out.stdout.len() > self.bytes
+    }
+}
+
 /// Run a program, given with its arguments, once in each main checkout. Linked
 /// worktrees are left out. `done` sees every result in the order of `repos`, as
 /// soon as the ones before it are finished.
@@ -48,12 +78,13 @@ pub fn run(
     workers: usize,
     command: &[OsString],
     env: &[(&str, OsString)],
+    limit: &Limit,
     done: impl FnMut(&Run) + Send,
 ) -> Vec<Run> {
     let indexes: Vec<_> = (0..repos.len()).collect();
     let progress = Mutex::new((0, BTreeMap::new(), Vec::new(), done));
     git::pool(&indexes, workers, |&i| {
-        let outcome = run_one(&repos[i], command, env).transpose();
+        let outcome = run_one(&repos[i], command, env, limit).transpose();
         let (next, waiting, runs, done) = &mut *progress.lock().unwrap();
         waiting.insert(i, outcome);
         while let Some(outcome) = waiting.remove(next) {
@@ -88,15 +119,29 @@ pub fn program(checkout: &Path, command: &[impl AsRef<OsStr>]) -> Command {
     program
 }
 
-fn run_one(repo: &Repo, command: &[OsString], env: &[(&str, OsString)]) -> Result<Option<Output>> {
+fn run_one(
+    repo: &Repo,
+    command: &[OsString],
+    env: &[(&str, OsString)],
+    limit: &Limit,
+) -> Result<Option<Output>> {
+    if limit.used.load(Ordering::Relaxed) > limit.bytes {
+        limit.reached.store(true, Ordering::Relaxed);
+        return Ok(None);
+    }
     if git::is_linked(&repo.path)? {
         return Ok(None);
     }
-    platform::collect(
+    let out = platform::collect(
         program(&repo.path, command).envs(env.iter().map(|(key, value)| (key, value))),
+        limit.bytes,
     )
-    .with_context(|| format!("Cannot run {}", command[0].display()))
-    .map(Some)
+    .with_context(|| format!("Cannot run {}", command[0].display()))?;
+    limit.used.fetch_add(out.stdout.len(), Ordering::Relaxed);
+    if limit.cuts(&out) {
+        limit.reached.store(true, Ordering::Relaxed);
+    }
+    Ok(Some(out))
 }
 
 fn print_stdout(run: &Run) -> io::Result<()> {
@@ -157,17 +202,24 @@ pub fn exec(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     // hide the failures.
     let mut printed = Ok(());
     let mut reported = Ok(());
-    let runs = run(&repos, workers, &command, &[], |run| {
-        if structured(a) {
-            return;
-        }
-        if printed.is_ok() {
-            printed = print_stdout(run).map_err(Into::into);
-        }
-        if reported.is_ok() {
-            reported = print_stderr(run);
-        }
-    });
+    let runs = run(
+        &repos,
+        workers,
+        &command,
+        &[],
+        &Limit::new(usize::MAX),
+        |run| {
+            if structured(a) {
+                return;
+            }
+            if printed.is_ok() {
+                printed = print_stdout(run).map_err(Into::into);
+            }
+            if reported.is_ok() {
+                reported = print_stderr(run);
+            }
+        },
+    );
     if structured(a) {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let rows: Vec<_> = runs

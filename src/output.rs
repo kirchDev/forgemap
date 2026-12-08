@@ -1,6 +1,7 @@
 //! Serialization shared by the public CLI reports.
 use anyhow::Result;
 use clap::ArgMatches;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::Path;
@@ -49,7 +50,7 @@ pub fn structured(args: &ArgMatches) -> bool {
     matches!(crate::config::strarg(args, "format"), Some("json" | "yaml"))
 }
 
-pub fn report(args: &ArgMatches, value: Value) -> Result<()> {
+pub fn report(args: &ArgMatches, value: impl Serialize) -> Result<()> {
     if crate::config::strarg(args, "format") == Some("yaml") {
         io::stdout()
             .lock()

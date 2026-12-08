@@ -630,10 +630,11 @@ fn expand(base: &Path, root: &Path) -> Result<PathBuf> {
     };
     Ok(platform::native(std::path::absolute(path)?))
 }
-pub fn print_json(value: Value) -> Result<()> {
-    let mut out = std::io::stdout().lock();
+pub fn print_json(value: impl Serialize) -> Result<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     serde_json::to_writer_pretty(&mut out, &value)?;
     writeln!(out)?;
+    out.flush()?;
     Ok(())
 }
 

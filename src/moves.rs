@@ -326,7 +326,7 @@ impl Plan {
             } else {
                 self.update_origin()?;
             }
-            layout::invalidate()?;
+            layout::invalidate();
         }
         if carry_agents && from != to {
             if dry {
