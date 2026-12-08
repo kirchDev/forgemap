@@ -16,7 +16,13 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
   - `github` → `gh`; `gitlab` → `glab`, **required, never a silent git fallback**, every call sets `GITLAB_HOST=<forge.host>`.
   - `git` → plain `git clone`, ssh unless `protocol: 'https'`; the fallback for GitLab-shaped remotes without `glab`.
   - `azure-devops` → plain `git clone`; its address rules live in `azure_parts` in `src/layout.rs`. No listing, no `create`.
-  - `gitea` / `codeberg` are typed but unimplemented — the adapter returns an error and points at `type: 'git'`.
+  - `gitea` → Gitea's `gt`, version 2 only, through `src/gitea.rs`: **required, never a silent git fallback**. It checks that `gt` is Gitea's CLI before the first call, and every call passes `--host <forge.host>`. Only `gt`'s own commands, no `gt api`. Git clones over SSH only from the announced address that forgemap checked.
+  - `codeberg` is typed but unimplemented — the adapter returns an error and points at `type: 'git'`, which also serves Forgejo and Gitea before 28.
+
+## Platforms
+
+- **Platform differences live in `src/unix.rs` and `src/windows.rs`**, which offer the same functions as `platform`. Use `platform::canonicalize`, never the one of `std`, or `\\?\` paths reach Git and the output.
+- Where Unix checks owner and mode, Windows checks the access list. A check that cannot be made refuses.
 
 ## Config
 
@@ -26,7 +32,7 @@ YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_
 
 ## Gate
 
-`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 88% Rust line coverage through `pnpm test:coverage`. `src/self_update_tests.rs` runs the updater from a temporary home against a loopback release server; its signing key and release version exist only under `cfg(test)`, never in a shipped build. Run the synthetic fixtures with disposable Git, shell and agent state.
+`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 88% Rust line coverage through `pnpm test:coverage`. `src/self_update_tests.rs` runs the updater from a temporary home against a loopback release server; its signing key and release version exist only under `cfg(test)`, never in a shipped build. The `Windows` CI job runs the same tests. `tests/shim` turns a fixture script into a program there. Run the synthetic fixtures with disposable Git, shell and agent state.
 
 ## House style
 

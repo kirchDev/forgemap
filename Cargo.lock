@@ -548,6 +548,8 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "forgemap"
 version = "0.18.1"
 dependencies = [
+ "anstyle",
+ "anstyle-query",
  "anyhow",
  "clap",
  "clap_complete",
@@ -571,6 +573,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
  "yaml-edit",
 ]
 

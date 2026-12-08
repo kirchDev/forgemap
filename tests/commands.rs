@@ -4,11 +4,15 @@ use std::{
     process::{Command, Output},
 };
 
+use forgemap::platform::native;
+
+mod shim;
+
 fn cli(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_forgemap"))
         .current_dir(dir)
         .env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
+        .envs(shim::environment())
         .env("HOME", dir)
         .env("PATH", std::env::var_os("PATH").unwrap())
         .args(args)
@@ -126,8 +130,8 @@ fn json_and_yaml_describe_the_same_results() {
 
 #[test]
 fn a_failed_lookup_names_the_searched_root_and_the_config() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path().canonicalize().unwrap();
+    let dir = shim::tempdir();
+    let dir = dir.path();
     let lookups = [
         vec!["path", "absent"],
         vec!["path", "--cloned", "absent"],
@@ -139,15 +143,15 @@ fn a_failed_lookup_names_the_searched_root_and_the_config() {
     ];
     let check = |expected: &str| {
         for args in &lookups {
-            let out = cli(&dir, args);
+            let out = cli(dir, args);
             assert_eq!(out.status.code(), Some(1), "{args:?}");
             assert!(out.stdout.is_empty(), "{args:?}");
             assert_eq!(String::from_utf8_lossy(&out.stderr), expected, "{args:?}");
         }
     };
-    let global = dir.join(".config/forgemap/forgemap.config.yaml");
+    let global = native(dir.join(".config/forgemap/forgemap.config.yaml"));
     check(&format!(
-        "No matching repos in {}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}\n",
+        "error: No matching repos in {}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}\n",
         dir.display(),
         global.display()
     ));
@@ -156,15 +160,15 @@ fn a_failed_lookup_names_the_searched_root_and_the_config() {
     fs::create_dir_all(global.parent().unwrap()).unwrap();
     fs::write(&global, "root: ~/projects\n").unwrap();
     check(&format!(
-        "No matching repos in {} (config: {})\n",
+        "error: No matching repos in {} (config: {})\n",
         root.display(),
         global.display()
     ));
 
     fs::create_dir_all(root.join("comGithub/team/tool/.git")).unwrap();
-    let found = cli(&dir, &["path", "tool"]);
+    let found = cli(dir, &["path", "tool"]);
     assert!(found.status.success());
-    let out = cli(&dir, &["list", "absent"]);
+    let out = cli(dir, &["list", "absent"]);
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
 }

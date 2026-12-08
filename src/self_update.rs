@@ -1,16 +1,18 @@
+use crate::color::{self, Mark};
+use crate::output::printable;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{
     VERSION,
-    install::{Install, Kind, private_dir, standalone_dir},
+    install::{Install, Kind, PROGRAM, standalone_dir},
+    platform::{self, private_dir},
     release, update_check,
     update_files::open_plain,
     version::is_outdated,
@@ -87,7 +89,8 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     if outdated != Some(true)
         && (args.get_flag("check") || !args.get_flag("force") || latest == VERSION)
     {
-        println!("forgemap v{VERSION} is up to date (latest: v{latest}).");
+        let line = format!("forgemap v{VERSION} is up to date (latest: v{latest}).");
+        println!("{}", Mark::Success.out(line));
         return Ok(0);
     }
     if install.kind == Kind::Homebrew && outdated != Some(true) {
@@ -105,6 +108,13 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     if let Some(reason) = blocker {
         bail!("{reason}");
     }
+    if !platform::REPLACES_RUNNING_PROGRAM
+        && let Some(manager) = install.manager()
+    {
+        bail!(
+            "{manager} cannot replace forgemap while it runs. Run the command above yourself. Nothing was changed."
+        );
+    }
     let yes = args.get_flag("yes");
     if !yes {
         ensure!(
@@ -117,7 +127,7 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
                 format!("Update with {}", install.manager().unwrap()),
                 "Cancel".into(),
             ];
-            match dialoguer::Select::new()
+            match dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("How do you want to update?")
                 .items(&options)
                 .default(2)
@@ -130,7 +140,7 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
                 Some(1) => {}
                 _ => return Ok(0),
             }
-        } else if !dialoguer::Confirm::new()
+        } else if !dialoguer::Confirm::with_theme(&*color::theme())
             .with_prompt("Install the update?")
             .default(false)
             .interact()?
@@ -144,7 +154,10 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     } else {
         return update_managed(&install, &latest);
     }
-    println!("Updated forgemap to v{latest}.");
+    println!(
+        "{}",
+        Mark::Success.out(format!("Updated forgemap to v{latest}."))
+    );
     Ok(0)
 }
 
@@ -161,7 +174,7 @@ fn reported_version(path: &Path) -> Result<String> {
 fn path_entries() -> impl Iterator<Item = PathBuf> {
     let entries = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&entries)
-        .map(|d| d.join("forgemap"))
+        .map(|d| d.join(PROGRAM))
         .collect::<Vec<_>>()
         .into_iter()
 }
@@ -203,7 +216,10 @@ fn update_managed(install: &Install, latest: &str) -> Result<i32> {
         "Expected forgemap {latest}, but {} reports {found}. {hint}",
         launcher.display()
     );
-    println!("Updated forgemap to v{found}.");
+    println!(
+        "{}",
+        Mark::Success.out(format!("Updated forgemap to v{found}."))
+    );
     Ok(0)
 }
 
@@ -231,10 +247,10 @@ fn identity(path: &Path) -> Result<Option<[u8; 32]>> {
 
 fn replace(path: &Path, latest: &str, before: Option<[u8; 32]>, switching: bool) -> Result<()> {
     let dir = private_dir(path.parent().context("missing install directory")?)?;
-    let target = dir.join("forgemap");
+    let target = dir.join(PROGRAM);
     let bytes = release::binary(latest)?;
     let hash: [u8; 32] = Sha256::digest(&bytes).into();
-    let lock = fs::File::open(&dir)?;
+    let lock = platform::lock_target(&dir)?;
     lock.lock()?;
     let found = identity(&target)?;
     if found == Some(hash) {
@@ -249,11 +265,11 @@ fn replace(path: &Path, latest: &str, before: Option<[u8; 32]>, switching: bool)
         "{} already contains a different binary. Nothing was replaced.",
         target.display()
     );
-    let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut staged = tempfile::Builder::new()
+        .suffix(std::env::consts::EXE_SUFFIX)
+        .tempfile_in(&dir)?;
     staged.write_all(&bytes)?;
-    staged
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    platform::make_executable(staged.as_file())?;
     staged.as_file().sync_all()?;
     let staged = staged.into_temp_path(); // close the writable fd before exec
     ensure!(
@@ -266,32 +282,28 @@ fn replace(path: &Path, latest: &str, before: Option<[u8; 32]>, switching: bool)
         fs::hard_link(&staged, &link)?;
         fs::rename(link, dir.join(crate::install::RECEIPT))?;
     }
-    staged.persist(&target)?;
-    Ok(())
-}
-
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    platform::replace_program(staged, &target)
 }
 
 fn switch(install: &Install, latest: &str) -> Result<()> {
     install.check_manager()?;
     let dir = standalone_dir().context("No absolute HOME for standalone installation")?;
     // A umask such as 002 would share the new directories, which private_dir refuses.
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(&dir)?;
+    platform::create_dir(&dir, 0o755)?;
     let dir = private_dir(&dir)?;
-    let target = dir.join("forgemap");
+    let target = dir.join(PROGRAM);
     let mut on_path = false;
     for entry in path_entries() {
-        if entry.parent().and_then(|p| p.canonicalize().ok()).as_ref() == Some(&dir) {
+        if entry
+            .parent()
+            .and_then(|p| platform::canonicalize(p).ok())
+            .as_ref()
+            == Some(&dir)
+        {
             on_path = true;
             break;
         }
-        if executable(&entry) && !install.owns_entry(&entry) {
+        if platform::is_executable(&entry) && !install.owns_entry(&entry) {
             bail!("{} would shadow the standalone binary", entry.display());
         }
     }
@@ -318,20 +330,19 @@ fn switch(install: &Install, latest: &str) -> Result<()> {
     );
     // A pnpm store can retain the package bytes after unlinking a global install.
     // Check the user-facing launchers, including a stale shim later on PATH.
-    let mut launchers = path_entries().filter(|p| executable(p));
+    let mut launchers = path_entries().filter(|p| platform::is_executable(p));
     ensure!(
         launchers
             .next()
-            .and_then(|p| p.canonicalize().ok())
+            .and_then(|p| platform::canonicalize(&p).ok())
             .as_ref()
             == Some(&target)
             && !launchers.any(|p| install.owns_entry(&p)),
         "Standalone forgemap {latest} is installed at {}. Check PATH: another launcher remains after {manager} removal.",
         target.display()
     );
-    println!(
-        "Installed standalone forgemap {latest} at {}.",
-        target.display()
-    );
+    let path = printable(&target.to_string_lossy());
+    let line = format!("Installed standalone forgemap {latest} at {path}.");
+    println!("{}", Mark::Success.out(line));
     Ok(())
 }

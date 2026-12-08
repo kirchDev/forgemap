@@ -1,16 +1,22 @@
 use crate::{
-    config::{Loaded, strarg},
-    git::{checkout_bytes, checkout_git, checkout_path, git},
+    color::{self, Mark, out},
+    config::{Loaded, link_out_of, physical, strarg},
+    git::{checkout_bytes, checkout_git, checkout_path, git, pool},
     layout::{self, Repo},
+    output::printable,
+    platform,
+    projects::{Head, Projects, line, same},
+    tree,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anstyle::Style;
+use anyhow::{Context, Error, Result, bail, ensure};
 use clap::ArgMatches;
 use std::{
+    collections::HashSet,
     env,
     ffi::OsStr,
     fs,
     io::IsTerminal,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -74,25 +80,27 @@ fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         // Only the .git directory of a known checkout gets here.
-        let metadata = dir.file_name().is_some_and(|name| name == ".git");
+        let metadata = dir.file_name().is_some_and(platform::is_git_marker);
         let mut bare_parts = 0;
         let entries = fs::read_dir(&dir)
             .with_context(|| format!("Cannot inspect {} for nested checkouts", dir.display()))?;
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            if name == ".git" {
+            let is = |other: &&str| {
+                name.to_str()
+                    .is_some_and(|name| platform::same_name(name, other))
+            };
+            if platform::is_git_marker(&name) {
                 ensure!(known(&dir), nested(&dir));
                 if !removal {
                     continue;
                 }
             }
-            if ["HEAD", "objects", "refs"].iter().any(|part| name == *part) {
+            if ["HEAD", "objects", "refs"].iter().any(is) {
                 bare_parts += 1;
             }
-            if entry.file_type()?.is_dir()
-                && !(metadata && GIT_DATA.iter().any(|data| name == *data))
-            {
+            if entry.file_type()?.is_dir() && !(metadata && GIT_DATA.iter().any(is)) {
                 pending.push(entry.path());
             }
         }
@@ -121,8 +129,28 @@ fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
 }
 
 /// Git may reach these folders through symbolic links.
-fn is_bare(dir: &Path) -> bool {
+pub fn is_bare(dir: &Path) -> bool {
     !dir.join("HEAD").is_dir() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Whether there is a link at `path` or below it. Git records a junction as a folder.
+fn has_links(path: &Path) -> Result<bool> {
+    let mut pending = vec![path.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            meta => meta?,
+        };
+        if meta.is_symlink() {
+            return Ok(true);
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a bare repository consists only of unchanged files of the current commit,
@@ -136,8 +164,16 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
     };
     let mut specs = vec![std::ffi::OsString::from("--")];
     for part in parts {
+        // A link can lead to data that is not committed.
+        if has_links(&dir.join(part))? {
+            return Ok(false);
+        }
         let mut spec = std::ffi::OsString::from(":(literal)");
-        spec.push(dir.strip_prefix(checkout)?.join(part));
+        let path = dir.strip_prefix(checkout)?.join(part);
+        match path.to_str() {
+            Some(text) => spec.push(platform::git_text(text)),
+            None => spec.push(path),
+        }
         specs.push(spec);
     }
     let run = |args: &[&str]| {
@@ -146,8 +182,12 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
         checkout_git(checkout, &args)
     };
     let files = run(&["ls-files", "--stage"])?;
-    // A symbolic link can lead to data that is not committed.
-    let complete = !files.is_empty() && !files.lines().any(|file| file.starts_with("120000 "));
+    // Where links are not enabled, Git writes a committed one as a file.
+    // Of a submodule, it does not record the files.
+    let complete = !files.is_empty()
+        && !files
+            .lines()
+            .any(|file| file.starts_with("120000 ") || file.starts_with("160000 "));
     Ok(complete
         && run(&[
             "status",
@@ -160,7 +200,7 @@ fn is_committed(checkout: &Path, dir: &Path) -> Result<bool> {
 
 /// Return the relative paths of this repository's nested worktrees that can move with it.
 pub fn nested_to_repair(root: &Path) -> Result<Vec<PathBuf>> {
-    let root = root.canonicalize()?;
+    let root = platform::canonicalize(root)?;
     let common = git_common(&root)?;
     let allowed = records(&root)?
         .into_iter()
@@ -187,7 +227,7 @@ pub fn records(repo: &Path) -> Result<Vec<Checkout>> {
             let path = record[0]
                 .strip_prefix(b"worktree ")
                 .context("Invalid worktree list")?;
-            let path = PathBuf::from(OsStr::from_bytes(path));
+            let path = platform::git_path(path);
             let mut tree = Checkout {
                 path,
                 branch: None,
@@ -234,7 +274,7 @@ pub fn layout_parent(ctx: &Loaded, trees: &[Checkout]) -> Result<Option<Repo>> {
     Ok(trees.iter().find_map(|tree| {
         repos
             .iter()
-            .find(|r| r.path.canonicalize().is_ok_and(|p| p == tree.path))
+            .find(|r| platform::canonicalize(&r.path).is_ok_and(|p| p == tree.path))
             .cloned()
     }))
 }
@@ -252,7 +292,7 @@ fn select<'a>(
         .collect();
     let mut matched = choices;
     if let Some(q) = filter.filter(|q| !q.is_empty()) {
-        let path = Path::new(q).canonicalize().ok();
+        let path = platform::canonicalize(Path::new(q)).ok();
         if let Some(t) = matched.iter().find(|t| {
             t.branch.as_deref() == Some(q)
                 || t.path == Path::new(q)
@@ -272,7 +312,7 @@ fn select<'a>(
         [one] => Ok(one),
         _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
             let names: Vec<_> = matched.iter().map(|t| t.description(repo)).collect();
-            let index = dialoguer::Select::new()
+            let index = dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("Select a worktree")
                 .items(&names)
                 .interact()?;
@@ -284,7 +324,7 @@ fn select<'a>(
 
 pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
     if Path::new(query).is_absolute() {
-        let path = Path::new(query).canonicalize()?;
+        let path = platform::canonicalize(Path::new(query))?;
         let layout = layout::scan_quietly(ctx)?;
         for repo in &layout.repos {
             if let Ok(trees) = records(&repo.path)
@@ -395,9 +435,11 @@ fn exclude_dir(repo: &Path, directory: &Path) -> Result<()> {
         !relative.as_os_str().is_empty(),
         "Worktree directory must differ from the main checkout"
     );
-    let name = relative
-        .to_str()
-        .context("Unsupported worktree directory")?;
+    let name = platform::git_text(
+        relative
+            .to_str()
+            .context("Unsupported worktree directory")?,
+    );
     ensure!(!name.contains(['\n', '\r']), "Invalid worktree directory");
     let mut pattern = String::from("/");
     for c in name.chars() {
@@ -432,6 +474,40 @@ fn exclude_dir(repo: &Path, directory: &Path) -> Result<()> {
         }
         writeln!(f, "{pattern}")?;
     }
+    Ok(())
+}
+
+/// A worktree leaves the repository only where the config says so.
+fn check_links(repo: &Path, dest: &Path) -> Result<()> {
+    if let Some(link) = link_out_of(repo, dest) {
+        bail!(
+            "Cannot create a worktree at {}: the link {} leads out of the repository. \
+             Remove the link, or set worktrees.dir to the folder that you want",
+            printable(&dest.to_string_lossy()),
+            printable(&link.to_string_lossy())
+        );
+    }
+    Ok(())
+}
+
+/// Git creates the branch first and keeps it if it cannot use the folder.
+fn check_free(dest: &Path) -> Result<()> {
+    let existing = dest
+        .ancestors()
+        .find(|path| path.symlink_metadata().is_ok())
+        .context("Worktree directory has no existing parent")?;
+    ensure!(
+        existing.is_dir(),
+        "Cannot create a worktree at {}: {} is not a folder",
+        printable(&dest.to_string_lossy()),
+        printable(&existing.to_string_lossy())
+    );
+    ensure!(
+        existing != dest || fs::read_dir(dest)?.next().is_none(),
+        "Cannot create a worktree at {}: the folder already exists and is not empty. \
+         Use another branch name, or change worktrees.dir",
+        printable(&dest.to_string_lossy())
+    );
     Ok(())
 }
 
@@ -476,32 +552,31 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         None
     };
     let directory = worktree_dir(ctx, repo)?;
-    ctx.check_placement(&directory.join(branch))?;
+    let configured = directory.join(branch);
+    ctx.check_placement(&configured)?;
+    check_links(&repo.path, &configured)?;
+    check_free(&physical(&configured))?;
     let metadata = git_common(&repo.path)?;
     let ancestor = directory
         .ancestors()
         .find(|p| p.exists())
         .context("Worktree directory has no existing parent")?;
     ensure!(
-        !ancestor.canonicalize()?.starts_with(&metadata),
+        !platform::canonicalize(ancestor)?.starts_with(&metadata),
         "Cannot create a worktree inside Git metadata"
     );
     std::fs::create_dir_all(&directory)?;
-    let directory = directory.canonicalize()?;
+    let directory = platform::canonicalize(&directory)?;
     ensure!(
         !directory.starts_with(&metadata),
         "Cannot create a worktree inside Git metadata"
     );
-    let dest = directory.join(branch);
-    let parent = dest
-        .ancestors()
-        .find(|p| p.exists())
-        .context("Missing checkout parent")?;
+    let dest = platform::native(directory.join(branch));
     ensure!(
-        parent.canonicalize()?.starts_with(&directory),
+        link_out_of(&directory, &dest).is_none(),
         "Branch path leaves the configured worktree directory"
     );
-    exclude_dir(&repo.path.canonicalize()?, &directory)?;
+    exclude_dir(&platform::canonicalize(&repo.path)?, &directory)?;
     let mut args = vec![OsStr::new("worktree"), OsStr::new("add")];
     if !existing {
         if !remote_refs.is_empty() {
@@ -514,8 +589,11 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         .or(start.as_ref())
         .map_or(branch, String::as_str);
     args.extend([OsStr::new("--"), dest.as_os_str(), OsStr::new(reference)]);
+    check_links(&repo.path, &configured)?;
+    check_free(&dest)?;
     checkout_git(&repo.path, &args)?;
-    eprintln!("Created worktree at {}", dest.display());
+    let path = printable(&dest.to_string_lossy());
+    Mark::Success.say(format!("Created worktree at {path}"));
     Ok(dest)
 }
 
@@ -527,6 +605,19 @@ impl Checkout {
         row["locked"] = serde_json::json!(self.locked);
         row["prunable"] = serde_json::json!(self.prunable);
         row
+    }
+
+    /// What to show after the path of a checkout.
+    pub fn details(&self) -> Vec<(Style, String)> {
+        let head = self.head.as_deref().unwrap_or("?");
+        let position = match &self.branch {
+            Some(branch) => branch.clone(),
+            None => format!("detached {}", head.get(..7).unwrap_or(head)),
+        };
+        let mut details = vec![(color::PLAIN, position)];
+        details.extend(self.locked.then(|| (color::WARN, "locked".into())));
+        details.extend(self.prunable.then(|| (color::WARN, "prunable".into())));
+        details
     }
 
     fn address(&self, repo: &Repo) -> String {
@@ -549,89 +640,243 @@ impl Checkout {
         if self.prunable {
             line.push_str("  prunable");
         }
-        line
+        printable(&line)
     }
+}
+
+/// A worktree that Git does not list, for example a copied one.
+fn unlisted(repo: &Repo) -> Result<Checkout> {
+    let branch = checkout_git(&repo.path, &["branch", "--show-current"])?;
+    Ok(Checkout {
+        path: repo.path.clone(),
+        detached: branch.is_empty(),
+        branch: (!branch.is_empty()).then_some(branch),
+        head: checkout_git(&repo.path, &["rev-parse", "HEAD"]).ok(),
+        locked: false,
+        prunable: false,
+    })
+}
+
+/// The shared Git directory of a project, its checkouts with the main one first, and the
+/// reason if Git cannot use that one and it is left out.
+type Registration = (PathBuf, Vec<Checkout>, Option<Error>);
+
+fn registration(projects: &Projects, head: &Repo) -> Result<Registration> {
+    if projects.is_unregistered(head) {
+        return Ok((git_common(&head.path)?, vec![unlisted(head)?], None));
+    }
+    let ask = |path: &Path| Ok((git_common(path)?, records(path)?));
+    let error = match ask(&head.path) {
+        Ok((common, trees)) => return Ok((common, trees, None)),
+        Err(error) => error,
+    };
+    // Every linked worktree knows the others, too.
+    let (dir, linked) = projects.registered(head).unwrap_or_default();
+    for path in linked {
+        let found: Result<(PathBuf, Vec<Checkout>)> = ask(&path);
+        if let Ok((common, mut trees)) = found
+            && same(&common, &dir)
+        {
+            if projects.is_linked(head) {
+                return Ok((common, trees, None));
+            }
+            trees.remove(0);
+            return Ok((common, trees, Some(error)));
+        }
+    }
+    Err(error)
+}
+
+/// A checkout of a selected project, or the reason why Git cannot use it.
+struct Entry<'a> {
+    repo: &'a Repo,
+    /// Whether the next entries of the same repository belong below this one.
+    main: bool,
+    tree: Result<(Checkout, PathBuf)>,
+}
+
+fn entries<'a>(projects: &Projects, heads: &'a [Head]) -> Vec<Entry<'a>> {
+    let own: Vec<_> = heads
+        .iter()
+        .filter(|head| projects.is_unregistered(&head.repo))
+        .map(|head| &head.repo.path)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut entries = vec![];
+    let registrations = pool(heads, 16, |head| registration(projects, &head.repo));
+    for (head, registration) in heads.iter().zip(registrations) {
+        let repo = &head.repo;
+        let failed = |repo: &'a Repo, error| Entry {
+            repo,
+            main: true,
+            tree: Err(error),
+        };
+        let (common, trees, broken) = match registration {
+            Ok(registration) => registration,
+            Err(error) => {
+                entries.push(failed(repo, error));
+                // What Git can still tell about each selected worktree itself.
+                let others = head.selected.iter().filter(|r| r.path != repo.path);
+                let (mut usable, mut unusable) = (vec![], vec![]);
+                for other in others {
+                    match git_common(&other.path).and_then(|dir| Ok((unlisted(other)?, dir))) {
+                        Ok(tree) => usable.push(Entry {
+                            repo,
+                            main: false,
+                            tree: Ok(tree),
+                        }),
+                        Err(error) => unusable.push(failed(other, error)),
+                    }
+                }
+                entries.extend(usable.into_iter().chain(unusable));
+                continue;
+            }
+        };
+        let copy = projects.is_unregistered(repo);
+        // Two forges can share a directory.
+        if !copy && !seen.insert(common.clone()) {
+            continue;
+        }
+        let mut main = broken.is_none();
+        entries.extend(broken.map(|error| failed(repo, error)));
+        for tree in trees {
+            if copy || !own.iter().any(|path| same(path, &tree.path)) {
+                entries.push(Entry {
+                    repo,
+                    main,
+                    tree: Ok((tree, common.clone())),
+                });
+            }
+            main = false;
+        }
+    }
+    entries
+}
+
+/// Put the lines of linked worktrees below the line of their main checkout, and then those
+/// of other repositories in its worktree folder.
+fn print_tree(projects: &Projects, lines: Vec<(&Entry, String)>) {
+    let mut rows: Vec<(Option<&Repo>, tree::Row)> = vec![];
+    for (entry, mut line) in lines {
+        match rows.last_mut() {
+            Some((Some(above), row)) if !entry.main && std::ptr::eq(*above, entry.repo) => {
+                row.nested.push(line);
+            }
+            _ => {
+                if !entry.main {
+                    let note = format!("worktree of {}", entry.repo.qualified());
+                    line += &format!("  {}", out(color::WORKTREE, note));
+                }
+                let above = entry.main.then_some(entry.repo);
+                rows.push((above, tree::Row::new(entry.repo, line)));
+            }
+        }
+    }
+    let shown: Vec<_> = rows.iter().map(|(repo, _)| *repo).collect();
+    let (mut kept, mut strays) = (vec![], vec![]);
+    for (i, (repo, row)) in rows.into_iter().enumerate() {
+        let is_project = |main: &Option<&Repo>| {
+            main.zip(repo)
+                .is_some_and(|(main, repo)| projects.is_stray_of(repo, main))
+        };
+        match shown.iter().position(is_project) {
+            Some(project) => strays.push((project, row)),
+            None => kept.push((i, row)),
+        }
+    }
+    for (project, row) in strays {
+        if let Some((_, main)) = kept.iter_mut().find(|(i, _)| *i == project) {
+            let note = out(color::DIM, "separate repository");
+            main.nested.push(format!("{}  {note}", row.line));
+            main.nested.extend(row.nested);
+        }
+    }
+    let rows: Vec<_> = kept.into_iter().map(|(_, row)| row).collect();
+    tree::print(&rows);
 }
 
 pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
     use serde_json::json;
-    use std::collections::{HashMap, HashSet};
     let query = strarg(a, "query");
+    let forge = strarg(a, "forge");
+    let layout = layout::scan_for(ctx, forge)?.repos;
+    let projects = Projects::read(&layout);
     let repos = if command == "pick" {
-        layout::candidates(ctx, query)?
+        layout::candidates_in(ctx, layout, query)
     } else {
-        crate::tags::select(layout::scan_for(ctx, strarg(a, "forge"))?.repos, a, query)?
+        crate::tags::select(layout, a, query)?
     };
-    let paths: HashMap<_, _> = repos
-        .iter()
-        .filter_map(|r| r.path.canonicalize().ok().map(|p| (p, r)))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut rows = vec![];
-    let mut discovery_errors = Vec::new();
-    for repo in &repos {
-        let registration = git_common(&repo.path).and_then(|common| {
-            if seen.contains(&common) {
-                return Ok(None);
-            }
-            let checkouts = records(&repo.path)?;
-            seen.insert(common.clone());
-            Ok(Some((common, checkouts)))
-        });
-        let (common, trees) = match registration {
-            Ok(Some(entry)) => entry,
-            Ok(None) => continue,
-            Err(_) if command == "pick" => continue,
-            Err(error) if command == "status" => {
-                discovery_errors.push((repo, error.to_string()));
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let parent = trees
-            .first()
-            .and_then(|t| paths.get(&t.path))
-            .copied()
-            .unwrap_or(repo);
-        rows.extend(trees.into_iter().map(|tree| (parent, tree, common.clone())));
-    }
-    if let Some(limit) = strarg(a, "limit") {
-        rows.truncate(limit.parse()?);
-    }
+    let heads = projects.heads(repos, forge);
+    let mut entries = entries(&projects, &heads);
     if command == "pick" {
-        rows.retain(|(_, tree, common)| tree.accessible(common));
+        let mut rows: Vec<_> = entries
+            .into_iter()
+            .filter_map(|entry| Some((entry.repo, entry.tree.ok()?)))
+            .collect();
+        rows.retain(|(_, (tree, common))| tree.accessible(common));
         let index = match rows.len() {
-            0 if repos.is_empty() => return Err(layout::no_match(ctx)?),
+            0 if heads.is_empty() => return Err(layout::no_match(ctx)?),
             0 => bail!("No matching worktrees"),
             1 => 0,
             _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
-                let names: Vec<_> = rows.iter().map(|(r, t, _)| t.description(r)).collect();
-                dialoguer::Select::new()
+                let names: Vec<_> = rows.iter().map(|(r, (t, _))| t.description(r)).collect();
+                dialoguer::Select::with_theme(&*color::theme())
                     .with_prompt("Select a checkout")
                     .items(&names)
                     .interact()?
             }
             _ => bail!("Multiple matching worktrees. Pass a worktree address."),
         };
-        return crate::output::path(a, &rows[index].1.path);
+        return crate::output::path(a, &rows[index].1.0.path);
     }
     if command == "list" {
-        if crate::output::structured(a) {
-            let records: Vec<_> = rows
-                .iter()
-                .map(|(repo, tree, _)| tree.report(repo))
-                .collect();
-            return crate::output::report(a, json!(records));
-        }
-        for (repo, tree, _) in rows {
-            match strarg(a, "format").unwrap_or("auto") {
-                "slug" => println!("{}", tree.address(repo)),
-                "path" => layout::write_path(&tree.path)?,
-                "auto" if !std::io::stdout().is_terminal() => layout::write_path(&tree.path)?,
-                "pretty" | "auto" => println!("{}", tree.description(repo)),
-                other => bail!("Invalid format {other}"),
+        let mut failed = false;
+        entries.retain(|entry| {
+            if let Err(error) = &entry.tree {
+                Mark::Error.say(printable(&error.to_string()));
+                failed = true;
             }
+            entry.tree.is_ok()
+        });
+        if let Some(limit) = strarg(a, "limit") {
+            entries.truncate(limit.parse()?);
         }
+        let rows = entries
+            .iter()
+            .filter_map(|entry| Some((entry, &entry.tree.as_ref().ok()?.0)));
+        match crate::projects::list_format(a)? {
+            "json" | "yaml" => {
+                let records: Vec<_> = rows.map(|(entry, tree)| tree.report(entry.repo)).collect();
+                crate::output::report(a, json!(records))?;
+            }
+            "slug" => rows.for_each(|(entry, tree)| println!("{}", tree.address(entry.repo))),
+            "path" => {
+                for (_, tree) in rows {
+                    layout::write_path(&tree.path)?;
+                }
+            }
+            _ => print_tree(
+                &projects,
+                rows.map(|(entry, tree)| {
+                    let Entry { repo, main, .. } = *entry;
+                    let (style, path) = match main {
+                        // Git names the Git directory if it is not in the checkout.
+                        true if !projects.is_linked(repo) => (color::NAME, &repo.path),
+                        true => (color::NAME, &tree.path),
+                        false => (color::WORKTREE, &tree.path),
+                    };
+                    let style = match projects.is_unregistered(repo) {
+                        true => color::WORKTREE,
+                        false => style,
+                    };
+                    let mut details = tree.details();
+                    details.extend(projects.copy_note(repo));
+                    (entry, line(style, path, details))
+                })
+                .collect(),
+            ),
+        }
+        ensure!(!failed, "Could not inspect every checkout");
         return Ok(());
     }
     let format = strarg(a, "format").unwrap_or("pretty");
@@ -639,57 +884,57 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         matches!(format, "pretty" | "json" | "yaml"),
         "Invalid status format"
     );
-    let mut result = vec![];
-    let mut failed = !discovery_errors.is_empty();
-    for (repo, error) in discovery_errors {
-        if format == "pretty" {
-            println!("{}  {}  {error}", repo.qualified(), repo.path.display());
-        } else {
-            let mut row = repo.report(&repo.path);
-            row["status"] = json!(null);
-            row["error"] = json!(error);
-            result.push(row);
+    let states = pool(&entries, 16, |entry| match &entry.tree {
+        Ok((tree, common)) => {
+            ensure!(tree.accessible(common), "Worktree is inaccessible");
+            crate::git::status(&Repo {
+                path: tree.path.clone(),
+                ..entry.repo.clone()
+            })
         }
-    }
-    let mut dirty = false;
-    for (parent, tree, common) in rows {
-        let repo = Repo {
-            path: tree.path.clone(),
-            ..parent.clone()
-        };
-        let state = if tree.accessible(&common) {
-            crate::git::status(&repo)
-        } else {
-            Err(anyhow::anyhow!("Worktree is inaccessible"))
-        };
-        let (status, error) = match state {
-            Ok(s) => {
-                dirty |= s["dirty"] == true;
-                (Some(s), None)
-            }
-            Err(e) => {
-                failed = true;
-                (None, Some(e.to_string()))
-            }
-        };
-        if format == "pretty" {
-            let state = error.as_deref().unwrap_or_else(|| {
-                if status.as_ref().is_some_and(|s| s["dirty"] == true) {
-                    "dirty"
-                } else {
-                    "clean"
-                }
-            });
-            println!("{}  {state}", tree.description(parent));
-        } else {
-            let mut row = tree.report(parent);
-            row["status"] = json!(status);
-            row["error"] = json!(error);
-            result.push(row);
-        }
-    }
+        Err(error) => bail!("{error}"),
+    });
+    let dirty = states.iter().flatten().any(|s| s["dirty"] == true);
+    let failed = states.iter().any(Result::is_err);
     if crate::output::structured(a) {
-        crate::output::report(a, json!(result))?;
+        let report = |(entry, state): (&Entry, Result<serde_json::Value>)| {
+            let mut row = match &entry.tree {
+                Ok((tree, _)) => tree.report(entry.repo),
+                Err(_) => entry.repo.report(&entry.repo.path),
+            };
+            row["error"] = json!(state.as_ref().err().map(ToString::to_string));
+            row["status"] = json!(state.ok());
+            row
+        };
+        let rows: Vec<_> = entries.iter().zip(states).map(report).collect();
+        crate::output::report(a, json!(rows))?;
+    } else if entries.is_empty() {
+        Mark::Info.say("No repos to report on.");
+    } else {
+        let mut lines = vec![];
+        for (entry, state) in entries.iter().zip(&states) {
+            let Entry { repo, main, tree } = entry;
+            let name = match *main && !projects.is_unregistered(repo) {
+                true => color::NAME,
+                false => color::WORKTREE,
+            };
+            let path = tree.as_ref().map_or(&repo.path, |(tree, _)| &tree.path);
+            let mut line = crate::git::summary(name, path, state);
+            let mut notes = vec![];
+            if let Ok((tree, _)) = tree {
+                // The status names the branch already.
+                notes.extend(tree.details().into_iter().skip(1));
+            }
+            notes.extend(projects.copy_note(repo));
+            if !main || !same(path, &repo.path) {
+                notes.push((color::DIM, path.display().to_string()));
+            }
+            for (style, note) in notes {
+                line += &format!("  {}", out(style, note));
+            }
+            lines.push((entry, line));
+        }
+        print_tree(&projects, lines);
     }
     ensure!(!failed, "Could not inspect every checkout");
     ensure!(

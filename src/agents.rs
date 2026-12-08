@@ -1,12 +1,31 @@
-use crate::config::home;
+use crate::{config::home, platform};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, is_separator},
 };
+
+/// What follows `prefix` in a path that another program has recorded.
+fn strip_name<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = path.split_at_checked(prefix.len())?;
+    platform::same_name(start, prefix).then_some(rest)
+}
+
+/// The path in a Codex project header. Windows paths are often in single quotes.
+fn project(line: &str) -> Option<(&str, String)> {
+    let key = line.trim().strip_prefix("[projects.")?.strip_suffix(']')?;
+    let literal = key
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .filter(|s| !s.contains('\''));
+    let path = literal
+        .map(String::from)
+        .or_else(|| serde_json::from_str(key).ok())?;
+    Some((key, path))
+}
 
 struct Migration<'a> {
     from: &'a str,
@@ -15,8 +34,13 @@ struct Migration<'a> {
 }
 impl Migration<'_> {
     fn relocate(&self, p: &str) -> Option<String> {
-        let suffix = p.strip_prefix(self.from)?;
-        (suffix.is_empty() || suffix.starts_with('/')).then(|| format!("{}{suffix}", self.to))
+        platform::spellings(self.from)
+            .iter()
+            .zip(platform::spellings(self.to))
+            .find_map(|(from, to)| {
+                let rest = strip_name(p, from)?;
+                (rest.is_empty() || rest.starts_with(is_separator)).then(|| to + rest)
+            })
     }
     fn deep(&self, v: &mut Value) -> bool {
         match v {
@@ -74,7 +98,7 @@ impl Migration<'_> {
         };
         for p in folders {
             let name = p.file_name().unwrap().to_string_lossy();
-            let Some(suffix) = name.strip_prefix(&prefix) else {
+            let Some(suffix) = strip_name(&name, &prefix) else {
                 continue;
             };
             if !suffix.is_empty() && !suffix.starts_with('-') || !p.symlink_metadata()?.is_dir() {
@@ -104,7 +128,7 @@ impl Migration<'_> {
                 continue;
             }
             let target = format!("{new}{suffix}");
-            if target == name {
+            if platform::same_name(&target, &name) {
                 continue;
             }
             if target.len() > MAX_ENCODED_LENGTH {
@@ -186,17 +210,14 @@ impl Migration<'_> {
             let mut new = String::new();
             for line in old.split_inclusive('\n') {
                 let mut updated = line.to_owned();
-                if let Some(key) = line
-                    .trim()
-                    .strip_prefix("[projects.")
-                    .and_then(|s| s.strip_suffix(']'))
-                    && let Ok(path) = serde_json::from_str::<String>(key)
+                if let Some((key, path)) = project(line)
                     && let Some(next) = self.relocate(&path)
                 {
                     let quoted = serde_json::to_string(&next)?;
                     if old
                         .lines()
-                        .any(|s| s.trim() == format!("[projects.{quoted}]"))
+                        .filter_map(project)
+                        .any(|(_, other)| platform::same_name(&other, &next) && other != path)
                     {
                         changes.push(format!(
                             "! kept config.toml [projects.{key}]: {quoted} exists too"
@@ -269,6 +290,7 @@ impl Migration<'_> {
                     .set_accessed(meta.accessed()?)
                     .set_modified(meta.modified()?),
             )?;
+            drop(input); // Windows does not replace an open file
             tmp.persist(&file)?;
         }
         if count > 0 {
@@ -319,22 +341,26 @@ impl Migration<'_> {
         }
         let policy = columns.iter().any(|v| v == "sandbox_policy");
         let select = format!(
-            "SELECT rowid, cwd, {} FROM threads WHERE cwd=?1 OR substr(cwd,1,length(?1)+1)=?1||'/'",
+            "SELECT rowid, cwd, {} FROM threads",
             if policy { "sandbox_policy" } else { "NULL" }
         );
-        let rows = tx
-            .prepare(&select)?
-            .query_map([self.from], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = vec![];
+        let mut statement = tx.prepare(&select)?;
+        let mut threads = statement.query([])?;
+        while let Some(thread) = threads.next()? {
+            let cwd = thread.get_ref(1)?.as_str().ok();
+            if let Some(new) = cwd.and_then(|cwd| self.relocate(cwd)) {
+                rows.push((
+                    thread.get::<_, i64>(0)?,
+                    new,
+                    thread.get::<_, Option<String>>(2)?,
+                ));
+            }
+        }
+        drop(threads);
+        drop(statement);
         if !self.dry {
-            for (id, p, text) in &rows {
-                let new = self.relocate(p).context("Thread path changed")?;
+            for (id, new, text) in &rows {
                 if policy {
                     let next = text.clone().map(|s| {
                         if let Ok(mut v) = serde_json::from_str::<Value>(&s)
@@ -409,7 +435,7 @@ pub fn migrate(from: &Path, to: &Path, dry: bool, out: &mut impl Write) -> Resul
             any = true;
             writeln!(out, "  {tool}")?;
             for c in changes {
-                writeln!(out, "    {c}")?;
+                writeln!(out, "    {}", crate::output::printable(&c))?;
             }
         }
     }

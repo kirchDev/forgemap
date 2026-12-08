@@ -5,7 +5,7 @@
 //! Adapted from kirchDev/gitignore-sync (MIT). The directory is trusted only when it is
 //! this user's alone ([`dir`]); a cache that is not is no cache.
 
-use crate::install::Install;
+use crate::{color, install::Install, platform};
 use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -47,38 +47,25 @@ fn base() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
-    var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
+    var("XDG_CACHE_HOME").or_else(|| platform::home().map(|h| h.join(".cache")))
 }
 
 /// The cache directory, if it is this user's alone: a real directory, not a
 /// link, owned by this user, writable by no one else, below no directory
 /// others could write through — as the path that was checked
-/// ([`crate::install::private_dir`]), which every later access goes through. Anyone who
+/// ([`platform::private_dir`]), which every later access goes through. Anyone who
 /// could write there could show a false version or hide a real one.
 /// `create` makes a missing one, private; reading never creates it.
 fn dir(create: bool) -> Option<PathBuf> {
     let dir = base()?.join("forgemap");
     if create && std::fs::symlink_metadata(&dir).is_err() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir).ok()?;
+        platform::create_dir(&dir, 0o700).ok()?;
     }
     let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.is_dir() {
+    if !meta.is_dir() || !platform::is_own_dir(&dir) {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let me = unsafe { libc::geteuid() };
-        if meta.uid() != me || meta.mode() & 0o022 != 0 {
-            return None;
-        }
-    }
-    crate::install::private_dir(&dir).ok()
+    platform::private_dir(&dir).ok()
 }
 
 pub fn now() -> u64 {
@@ -194,7 +181,14 @@ pub fn after_run() -> Option<()> {
     {
         return None;
     }
-    let cmd = args.first()?.as_str();
+    let mut words = args.iter().map(String::as_str);
+    let cmd = loop {
+        match words.next()? {
+            "--color" | "--format" => drop(words.next()),
+            word if word.starts_with("--") => {}
+            word => break word,
+        }
+    };
     if cmd == "self-update" {
         return None;
     }
@@ -217,7 +211,8 @@ pub fn after_run() -> Option<()> {
         write(&dir, &c)?;
         let _ = writeln!(
             std::io::stderr(),
-            "ℹ forgemap {} is available (you have {}). Run {cmd}",
+            "{} forgemap {} is available (you have {}). Run {cmd}",
+            color::err(color::INFO, "ℹ"),
             c.latest,
             crate::VERSION
         );
@@ -228,10 +223,10 @@ pub fn after_run() -> Option<()> {
     }
     let ticket = fresh_claim();
     replace(&dir.join(ATTEMPT), ticket.as_bytes())?;
-    use std::os::unix::process::CommandExt;
-    Command::new(std::env::current_exe().ok()?)
+    let mut worker = Command::new(std::env::current_exe().ok()?);
+    platform::detach(&mut worker);
+    worker
         .args([WORKER, &ticket])
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

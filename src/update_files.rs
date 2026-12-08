@@ -4,13 +4,7 @@ pub fn open_plain(path: &std::path::Path, write: bool) -> Option<std::fs::File> 
     if write {
         options.write(true).create(true);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .mode(0o600);
-    }
+    crate::platform::plain_options(&mut options);
     let file = options.open(path).ok()?;
     file.metadata().ok()?.is_file().then_some(file)
 }

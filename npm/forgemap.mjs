@@ -11,12 +11,18 @@ const platform = `${process.platform}-${process.arch}`;
 const name = `@kirchdev/forgemap-${platform}`;
 function fail(message) {
   console.error(
-    `${message}\nSee the install.sh instructions at https://github.com/kirchDev/forgemap/blob/HEAD/docs/distribution.md#installation`
+    `${message}\nSee the installation instructions at https://github.com/kirchDev/forgemap/blob/HEAD/docs/distribution.md#installation`
   );
   process.exit(1);
 }
 if (
-  !['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'].includes(platform)
+  ![
+    'linux-x64',
+    'linux-arm64',
+    'darwin-x64',
+    'darwin-arm64',
+    'win32-x64'
+  ].includes(platform)
 ) {
   fail(`No native forgemap package for ${platform}.`);
 }
@@ -24,6 +30,12 @@ let manifest;
 try {
   manifest = createRequire(import.meta.url).resolve(`${name}/package.json`);
 } catch {
+  // A release can go out without one platform. Installing it again changes nothing.
+  if (own.optionalDependencies && !own.optionalDependencies[name]) {
+    fail(
+      `forgemap ${own.version} has no npm package for ${platform}. Install it with \`cargo install --locked forgemap\` or from GitHub Releases.`
+    );
+  }
   fail(
     `Missing ${name}. Reinstall forgemap with optional dependencies enabled.`
   );
@@ -35,7 +47,11 @@ if (found.name !== name || found.version !== own.version) {
   );
 }
 const child = spawnSync(
-  join(dirname(manifest), 'bin', 'forgemap'),
+  join(
+    dirname(manifest),
+    'bin',
+    process.platform === 'win32' ? 'forgemap.exe' : 'forgemap'
+  ),
   process.argv.slice(2),
   {
     stdio: 'inherit',

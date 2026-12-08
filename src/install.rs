@@ -1,10 +1,13 @@
 //! Install ownership and manager commands, adapted from kirchDev/gitignore-sync (MIT).
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::update_files::read_plain;
+use crate::{
+    platform::{self, canonicalize, private_dir, writable},
+    update_files::read_plain,
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -39,25 +42,22 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn standalone_dir() -> Option<PathBuf> {
-    env_path("HOME").map(|h| h.join(".local/bin"))
+    platform::home().map(|h| h.join(".local").join("bin"))
 }
+
+/// The name of the installed program.
+pub const PROGRAM: &str = if cfg!(windows) {
+    "forgemap.exe"
+} else {
+    "forgemap"
+};
 
 pub const RECEIPT: &str = ".forgemap-standalone";
 
 pub fn has_receipt(binary: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Some(dir) = binary.parent() else {
-        return false;
-    };
-    match (
-        binary.symlink_metadata(),
-        dir.join(RECEIPT).symlink_metadata(),
-    ) {
-        (Ok(exe), Ok(receipt)) => {
-            receipt.is_file() && exe.dev() == receipt.dev() && exe.ino() == receipt.ino()
-        }
-        _ => false,
-    }
+    binary
+        .parent()
+        .is_some_and(|dir| platform::is_hard_link(binary, &dir.join(RECEIPT)))
 }
 
 /// The full name, so that `brew` never picks a formula of another tap.
@@ -75,13 +75,13 @@ fn generation(s: &str) -> bool {
 }
 
 fn managed_kind(shim: &Path, root: &Path) -> Kind {
-    let path = root.to_string_lossy();
+    let path = platform::git_text(&root.to_string_lossy());
     let parts: Vec<_> = path.split('/').collect();
     let under = |name| env_path(name).is_some_and(|p| shim.starts_with(&p) || root.starts_with(p));
     if [shim, root].iter().any(|p| {
         p.components()
             .any(|c| c.as_os_str() == "_npx" || c.as_os_str() == "dlx")
-            || p.to_string_lossy().contains("/install/cache/")
+            || platform::git_text(&p.to_string_lossy()).contains("/install/cache/")
     }) {
         return Kind::Ephemeral;
     }
@@ -95,7 +95,7 @@ fn managed_kind(shim: &Path, root: &Path) -> Kind {
         .windows(3)
         .any(|p| p[0] == "store" && generation(p[1]) && p[2] == "links");
     let is_global = |path: &Path| {
-        let path = path.to_string_lossy();
+        let path = platform::git_text(&path.to_string_lossy());
         path.split('/')
             .zip(path.split('/').skip(1))
             .any(|(parent, child)| parent == "global" && generation(child))
@@ -113,11 +113,11 @@ fn managed_kind(shim: &Path, root: &Path) -> Kind {
     if parts.contains(&"yarn") && parts.contains(&"global") {
         return Kind::YarnGlobal;
     }
-    if root
-        .parent()
-        .and_then(Path::parent)
-        .is_some_and(|p| p.ends_with("lib") && !p.join("package.json").exists())
-        || under("npm_config_prefix")
+    if root.parent().and_then(Path::parent).is_some_and(|p| {
+        // On Windows, npm puts its launchers next to node_modules.
+        (p.ends_with("lib") || cfg!(windows) && p.join("forgemap.cmd").is_file())
+            && !p.join("package.json").exists()
+    }) || under("npm_config_prefix")
     {
         return Kind::NpmGlobal;
     }
@@ -125,7 +125,7 @@ fn managed_kind(shim: &Path, root: &Path) -> Kind {
 }
 
 fn wrapper_root(shim: &Path, binary: &Path) -> Option<PathBuf> {
-    let real = shim.canonicalize().ok()?;
+    let real = canonicalize(shim).ok()?;
     let root = real.parent()?.parent()?;
     if !root.ends_with("node_modules/forgemap") || real != root.join("bin/forgemap.mjs") {
         return None;
@@ -136,6 +136,7 @@ fn wrapper_root(shim: &Path, binary: &Path) -> Option<PathBuf> {
         ("macos", "x86_64") => "darwin-x64",
         ("linux", "aarch64") => "linux-arm64",
         ("linux", "x86_64") => "linux-x64",
+        ("windows", "x86_64") => "win32-x64",
         _ => return None,
     };
     let package = format!("@kirchdev/forgemap-{platform}");
@@ -143,16 +144,16 @@ fn wrapper_root(shim: &Path, binary: &Path) -> Option<PathBuf> {
         .ancestors()
         .map(|dir| dir.join("node_modules").join(&package))
         .find(|p| p.join("package.json").is_file())?;
-    (platform.join("bin/forgemap").canonicalize().ok()? == binary).then(|| root.to_owned())
+    (canonicalize(&platform.join("bin").join(PROGRAM)).ok()? == binary).then(|| root.to_owned())
 }
 
 impl Install {
     pub fn current() -> Result<Self> {
-        let binary = env::current_exe()?.canonicalize()?;
+        let binary = canonicalize(&env::current_exe()?)?;
         let shim = env::var_os("FORGEMAP_NPM_BIN").map(PathBuf::from);
         let wrapper = shim.as_deref().and_then(|p| wrapper_root(p, &binary));
         let dir = binary.parent().context("missing binary directory")?;
-        let cargo = env_path("CARGO_HOME").or_else(|| env_path("HOME").map(|p| p.join(".cargo")));
+        let cargo = env_path("CARGO_HOME").or_else(|| platform::home().map(|p| p.join(".cargo")));
         let kind = if crate::VERSION.contains("-dev.") {
             Kind::Linked
         } else if let Some(shim) = &shim {
@@ -163,16 +164,16 @@ impl Install {
             Kind::Unknown
         } else if homebrew_rack(&binary).is_some() {
             Kind::Homebrew
-        } else if binary.ends_with("forgemap")
+        } else if binary.ends_with(PROGRAM)
             && cargo
-                .and_then(|p| p.join("bin").canonicalize().ok())
+                .and_then(|p| canonicalize(&p.join("bin")).ok())
                 .as_deref()
                 == Some(dir)
         {
             Kind::Cargo
-        } else if binary.ends_with("forgemap")
+        } else if binary.ends_with(PROGRAM)
             && (standalone_dir()
-                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| canonicalize(&p).ok())
                 .as_deref()
                 == Some(dir)
                 || has_receipt(&binary))
@@ -297,8 +298,14 @@ impl Install {
         }
         let manager = self.manager()?;
         // With no advertised version offline, delegate resolution to the same updater.
+        // Where it cannot run the manager, it names the command with the version.
+        let resolve = if platform::REPLACES_RUNNING_PROGRAM {
+            "forgemap self-update --yes"
+        } else {
+            "forgemap self-update --check"
+        };
         Some(version.map_or_else(
-            || "forgemap self-update --yes".into(),
+            || resolve.into(),
             |v| format!("{manager} {}", self.args(v).join(" ")),
         ))
     }
@@ -340,9 +347,9 @@ impl Install {
         } else if self.kind == Kind::BunGlobal {
             self.owns_entry(&target)
         } else if self.kind == Kind::Homebrew {
-            target.canonicalize().ok().as_ref() == Some(&self.binary)
+            canonicalize(&target).ok().as_ref() == Some(&self.binary)
         } else {
-            target.canonicalize().ok().as_ref() == self.wrapper.as_ref()
+            canonicalize(&target).ok().as_ref() == self.wrapper.as_ref()
         };
         ensure!(
             owned,
@@ -355,7 +362,7 @@ impl Install {
         let Some(wrapper) = &self.wrapper else {
             return false;
         };
-        let Ok(real) = entry.canonicalize() else {
+        let Ok(real) = canonicalize(entry) else {
             return false;
         };
         if real == wrapper.join("bin/forgemap.mjs") {
@@ -377,41 +384,7 @@ impl Install {
                     Some(PathBuf::from(s)).filter(|p| p.is_absolute())
                 }
             })
-            .filter_map(|p| p.canonicalize().ok())
+            .filter_map(|p| canonicalize(&p).ok())
             .any(|p| p == wrapper.join("bin/forgemap.mjs"))
-    }
-}
-
-pub fn private_dir(path: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let dir = path.canonicalize()?;
-    for (depth, ancestor) in dir.ancestors().enumerate() {
-        let meta = ancestor.metadata()?;
-        let sticky = depth > 0 && meta.mode() & 0o1000 != 0;
-        // SAFETY: geteuid has no preconditions.
-        if (meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() })
-            || (meta.mode() & 0o022 != 0 && !sticky)
-        {
-            bail!(
-                "Directory {} is writable by other users",
-                ancestor.display()
-            );
-        }
-    }
-    Ok(dir)
-}
-pub fn writable(dir: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: a valid NUL-terminated path; access only reads it.
-        unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::metadata(dir).is_ok_and(|m| !m.permissions().readonly())
     }
 }

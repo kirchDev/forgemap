@@ -1,15 +1,19 @@
 use crate::{
+    color::{self, Mark},
     config::{Loaded, flag, strarg},
-    git::{checkout_path, git, remote},
+    git::{checkout_bytes, checkout_path, git, look_up},
     layout::{self, Repo},
-    tags,
+    output::printable,
+    platform, tags,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use serde_json::json;
 use std::{
+    cell::Cell,
     ffi::OsStr,
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     time::SystemTime,
@@ -23,31 +27,82 @@ struct Tree {
     prunable: bool,
     inspection_failed: bool,
     dirty: bool,
+    /// A folder with files that `git status` does not show.
+    hidden: Option<PathBuf>,
     detached: bool,
     submodules: bool,
+    branch: Option<String>,
+    /// Only for a linked worktree of the repository.
+    git_dir: Option<Identity>,
 }
 struct Evaluation {
     repo: Repo,
     trees: Vec<Tree>,
     unpushed: bool,
     stashes: usize,
-    age: i64,
+    /// When the last commit was made, if that is known.
+    last: Option<i64>,
     origin: String,
+    /// The newest last commit that still counts as idle.
+    cutoff: Option<i64>,
+    git_dir: Identity,
+}
+
+/// Tells a folder from a later one at the same path. The number of a deleted folder can
+/// return, so the time of its creation counts too, where the file system has one.
+type Identity = (u64, Option<SystemTime>);
+
+/// A removal that ended after some worktrees were gone.
+#[derive(Debug)]
+struct Stopped {
+    reason: String,
+    worktrees: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let paths = self.worktrees.iter();
+        let paths: Vec<_> = paths.map(|p| printable(&p.to_string_lossy())).collect();
+        let reason = self.reason.trim_end_matches('.');
+        write!(f, "{reason}. Already removed: {}", paths.join(", "))
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+impl Stopped {
+    fn report(&self) -> serde_json::Value {
+        self.worktrees.iter().map(|path| path.to_str()).collect()
+    }
+}
+
+fn git_dir(checkout: &Path) -> Result<Identity> {
+    let dir = checkout_path(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    )?;
+    let mut number = DefaultHasher::new();
+    same_file::Handle::from_path(&dir)?.hash(&mut number);
+    Ok((number.finish(), fs::metadata(dir)?.created().ok()))
 }
 
 fn inspect(p: &Path) -> Result<Vec<Tree>> {
-    let root = p.canonicalize()?;
+    let root = platform::canonicalize(p)?;
     let mut records = crate::worktrees::records(p)?;
     if records.first().is_none_or(|t| t.path != root) {
         // A linked checkout owns only its own working directory.
         records.retain(|t| t.path == root);
     }
     let common = crate::worktrees::git_common(p).ok();
-    let out: Vec<_> = records
+    let mut out: Vec<_> = records
         .iter()
         .map(|record| inspect_one(record, !record.path.starts_with(&root), common.as_deref()))
         .collect();
     ensure!(!out.is_empty(), "Cannot inspect worktrees");
+    for tree in out.iter_mut().skip(1).filter(|tree| !tree.prunable) {
+        tree.git_dir = git_dir(&tree.path).ok();
+        tree.inspection_failed |= tree.git_dir.is_none();
+    }
     Ok(out)
 }
 fn inspect_one(record: &crate::worktrees::Checkout, external: bool, common: Option<&Path>) -> Tree {
@@ -56,6 +111,7 @@ fn inspect_one(record: &crate::worktrees::Checkout, external: bool, common: Opti
         external,
         locked: record.locked,
         prunable: record.prunable,
+        branch: record.branch.clone(),
         ..Tree::default()
     };
     if !tree.prunable {
@@ -73,7 +129,17 @@ impl Tree {
         let p = &self.path;
         ensure!(crate::worktrees::git_common(p)? == common.context("Unknown owner")?);
         ensure!(record.detached || record.branch.is_some());
-        self.dirty = !git(p, &["status", "--porcelain", "--untracked-files=all"])?.is_empty();
+        let status = [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ];
+        self.dirty = !git(p, &status)?.is_empty();
+        if !self.dirty {
+            self.hidden = files_in_unused_submodule(p)?;
+            self.dirty = self.hidden.is_some();
+        }
         self.detached = record.detached
             && !git(
                 p,
@@ -83,6 +149,34 @@ impl Tree {
         self.submodules = has_submodules(p)?;
         Ok(())
     }
+    fn changes(&self) -> String {
+        match &self.hidden {
+            Some(dir) => format!("{} (a submodule that is not checked out)", dir.display()),
+            None => self.path.display().to_string(),
+        }
+    }
+}
+
+/// Git does not look into the folder of a submodule that is not checked out.
+fn files_in_unused_submodule(checkout: &Path) -> Result<Option<PathBuf>> {
+    let entries = checkout_bytes(checkout, &["ls-files", "--stage", "-z"])?;
+    for entry in entries.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        if !entry.starts_with(b"160000 ") {
+            continue;
+        }
+        let dir = platform::native(checkout.join(platform::git_path(&entry[tab + 1..])));
+        // The other checks cover a checkout, and a file or a link in its place.
+        if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            && dir.join(".git").symlink_metadata().is_err()
+            && contains_file(&dir)?
+        {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether .git holds submodule data, also of a submodule that was deinitialized
@@ -144,13 +238,17 @@ fn evaluate(repo: Repo, cutoff: Option<i64>) -> Result<Option<Evaluation>> {
             ],
         )?
         .is_empty();
+    // Last, so that it belongs to the repository that stays there.
+    let git_dir = git_dir(p)?;
     Ok(Some(Evaluation {
         repo,
         trees,
         unpushed,
         stashes,
-        age: last.unwrap_or(0),
+        last,
         origin,
+        cutoff,
+        git_dir,
     }))
 }
 impl Evaluation {
@@ -170,7 +268,7 @@ impl Evaluation {
                 v.push(format!("external worktree {p}"))
             }
             if t.dirty {
-                v.push(format!("uncommitted changes in {p}"))
+                v.push(format!("uncommitted changes in {}", t.changes()))
             }
             if t.detached {
                 v.push(format!("unpushed detached HEAD in {p}"))
@@ -216,9 +314,10 @@ impl Evaluation {
             }
         }
         if !flag(a, "include-dirty") {
-            let dirty = paths(|t| t.dirty);
+            let dirty = self.trees.iter().filter(|t| t.dirty);
+            let dirty: Vec<_> = dirty.map(Tree::changes).collect();
             if !dirty.is_empty() {
-                return Some(format!("uncommitted changes in {dirty}"));
+                return Some(format!("uncommitted changes in {}", dirty.join(", ")));
             }
         }
         if self.unpushed && !flag(a, "include-unpushed") {
@@ -233,12 +332,30 @@ impl Evaluation {
         }
         None
     }
+    /// The user confirmed the repository that was there before.
+    fn replaced_by(&self, now: &Self) -> Option<String> {
+        (self.origin != now.origin || self.git_dir != now.git_dir)
+            .then(|| "another repository is there now, or its origin changed".into())
+    }
+    /// Whether the linked worktrees are still those of the report, except for the removed ones.
+    fn same_worktrees(&self, now: &Self, removed: &[&PathBuf]) -> bool {
+        let linked = |e: &Self| -> Vec<_> {
+            let trees = e.trees.iter().skip(1);
+            trees
+                .map(|t| (t.path.clone(), t.branch.clone(), t.git_dir))
+                .collect()
+        };
+        let mut shown = linked(self);
+        shown.retain(|(path, ..)| !removed.contains(&path));
+        let now = linked(now);
+        shown.len() == now.len() && now.iter().all(|tree| shown.contains(tree))
+    }
     /// Find checkouts that deletion would remove although none of the other checks
     /// looked at them. Walks every folder, so it runs after the cheaper checks.
     fn nested_gate(&self) -> Option<String> {
         let inspected: Vec<_> = self.trees.iter().map(|t| t.path.clone()).collect();
         let check = || -> Result<()> {
-            let root = self.repo.path.canonicalize()?;
+            let root = platform::canonicalize(&self.repo.path)?;
             let external = self.trees.iter().filter(|t| t.external).map(|t| &t.path);
             for dir in std::iter::once(&root).chain(external) {
                 crate::worktrees::ensure_removable(dir, &inspected)?;
@@ -254,11 +371,13 @@ impl Evaluation {
         let Some(f) = ctx.cfg.forges.get(&self.repo.forge) else {
             return Some("unknown forge".into());
         };
+        // Gitea and GitLab say below which SSH addresses they have.
+        let announces = matches!(f.kind.as_str(), "gitea" | "gitlab");
         if !slug
             .host
             .as_ref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&f.host))
-            && !(f.is_azure() && slug.matches_host(f))
+            && !((f.is_azure() || announces) && slug.matches_host(f))
             && !slug.on_bitbucket_ssh(f)
         {
             return Some("remote unreachable".into());
@@ -266,11 +385,37 @@ impl Evaluation {
         let Ok((owner, name)) = slug.address_for(f) else {
             return Some("remote unreachable".into());
         };
-        match remote(f, &format!("{owner}/{name}"), &self.origin) {
-            Ok(Some(_)) => None,
+        let slug = format!("{owner}/{name}");
+        match look_up(f, &slug, &self.origin) {
+            Ok(Some(found)) => found
+                .objection(f, &slug, &self.origin, || self.expanded())
+                .or_else(|| {
+                    (found.empty && self.has_commits())
+                        .then(|| format!("the repository on {} is empty", f.host))
+                }),
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),
         }
+    }
+    /// Why a repository that was idle no longer is.
+    fn revived(&self, now: &Self) -> Option<String> {
+        let cutoff = self.cutoff?;
+        now.last
+            .is_none_or(|last| last > cutoff)
+            .then(|| "no longer idle".into())
+    }
+    /// Whether Git reads the stored origin as another address.
+    fn expanded(&self) -> bool {
+        !git(
+            &self.repo.path,
+            &["config", "--get-all", "remote.origin.url"],
+        )
+        .is_ok_and(|stored| stored == self.origin)
+    }
+    /// Remote-tracking branches count too: they can outlive the content of the remote.
+    fn has_commits(&self) -> bool {
+        !git(&self.repo.path, &["rev-list", "--all", "--max-count=1"])
+            .is_ok_and(|commit| commit.is_empty())
     }
     /// Returns false if the repository stays because it is frozen. A `delete` names
     /// one repository and ignores that state.
@@ -286,36 +431,116 @@ impl Evaluation {
                     && r.name == self.repo.name
             })
             .context("Repository moved or left the configured layout")?;
-        let now = evaluate(current, None)?.context("Repository changed")?;
-        if let Some(reason) = now
-            .local_gate(a)
-            .or_else(|| now.check_remote(ctx))
-            .or_else(|| now.nested_gate())
+        let kept = |reason: String| anyhow!("Kept {}: {reason}", self.repo.path.display());
+        let recheck = |removed: &[&PathBuf]| -> Result<Self> {
+            let now = evaluate(current.clone(), None)?.context("Repository changed")?;
+            let changed = || {
+                (!self.same_worktrees(&now, removed)).then(|| "its worktrees changed".to_owned())
+            };
+            let reason = self.replaced_by(&now).or_else(|| now.local_gate(a));
+            let revived = || self.revived(&now);
+            match reason.or_else(changed).or_else(revived) {
+                Some(reason) => Err(kept(reason)),
+                None => Ok(now),
+            }
+        };
+        let now = recheck(&[])?;
+        if let Some(reason) = now.check_remote(ctx) {
+            return Err(kept(reason));
+        }
+        let mut targets: Vec<_> = now.trees.iter().filter(|t| t.external).collect();
+        // A worktree in another one goes first. Git may not find its registration after the
+        // folder around it is gone.
+        targets.sort_by_key(|t| std::cmp::Reverse(t.path.components().count()));
+        let mut targets: Vec<_> = targets.iter().map(|t| &t.path).collect();
+        if !targets.is_empty()
+            && let Some(reason) = now.nested_gate()
         {
-            bail!("Kept {}: {reason}", self.repo.path.display())
+            return Err(kept(reason));
         }
-        if keep_frozen && tags::frozen(&self.repo.path)? {
-            return Ok(false);
+        targets.push(&self.repo.path);
+        for path in &targets {
+            platform::ensure_unused(path)?;
         }
-        for t in now.trees.iter().filter(|t| t.external) {
-            remove_worktree(
-                &self.repo.path,
-                &t.path,
-                t.dirty && flag(a, "include-dirty"),
-            )?;
+        let inspected: Vec<_> = now.trees.iter().map(|t| t.path.clone()).collect();
+        let started = Cell::new(0);
+        let remove_next = |removed: usize| -> Result<bool> {
+            let path = targets[removed];
+            // The forge and the steps above take time, so check again directly before the
+            // removal. A short window remains. Git sees new files, so its part comes after
+            // the search for repositories in ignored folders.
+            crate::worktrees::ensure_removable(&platform::canonicalize(path)?, &inspected)
+                .map_err(|e| kept(e.to_string()))?;
+            if keep_frozen && tags::frozen(&self.repo.path)? {
+                ensure!(removed == 0, kept("frozen".into()));
+                return Ok(false);
+            }
+            let last = recheck(&targets[..removed])?;
+            if let Some(tree) = last.trees.iter().find(|t| t.external && t.path == *path) {
+                started.set(removed + 1);
+                remove_worktree(&self.repo.path, path, tree.dirty)?;
+                return Ok(true);
+            }
+            let deleted = platform::remove_tree(path);
+            // The cache expires by itself, and the repository is gone either way.
+            if let Err(error) = layout::invalidate() {
+                let line = format!("Cannot refresh the list of repositories: {error}");
+                let _ = writeln!(std::io::stderr(), "{}", Mark::Warning.err(line));
+            }
+            deleted.with_context(|| {
+                format!(
+                    "Cannot delete all of {}. Delete the rest of the folder yourself",
+                    path.display()
+                )
+            })?;
+            Ok(true)
+        };
+        for removed in 0..targets.len() {
+            let result = remove_next(removed);
+            // The last step can fail although its worktree is gone.
+            let worktrees = targets[..started.get()].iter().filter(|path| gone(path));
+            let worktrees: Vec<_> = worktrees.map(|path| path.to_path_buf()).collect();
+            match result {
+                Ok(true) => {}
+                Err(e) if !worktrees.is_empty() => bail!(Stopped {
+                    reason: format!("{e:#}"),
+                    worktrees,
+                }),
+                result => return result,
+            }
         }
-        fs::remove_dir_all(&self.repo.path)?;
-        layout::invalidate()?;
         Ok(true)
     }
 }
+fn gone(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Call this right after the checks. `force` is for changes that the user wants to lose.
 fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    if !platform::GIT_DELETES_LINKS {
+        // Git then finds no folder and only drops the registration. Git for Windows up to
+        // 2.45 needs the folder around it for that.
+        platform::remove_tree(path).with_context(|| {
+            format!(
+                "Cannot delete all of {}. Delete the rest of the folder yourself, then run \
+                 `git worktree prune` in {}",
+                path.display(),
+                repo.display()
+            )
+        })?;
+    }
     let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
     if force {
         args.push(OsStr::new("--force"));
     }
     args.extend([OsStr::new("--"), path.as_os_str()]);
     crate::git::checkout_git(repo, &args)?;
+    ensure!(
+        gone(path),
+        "Git no longer knows the worktree {}, but the folder still exists",
+        path.display()
+    );
     Ok(())
 }
 
@@ -326,7 +551,11 @@ pub fn remove_checkout(
     selected: &crate::worktrees::Checkout,
     a: &ArgMatches,
 ) -> Result<()> {
-    let evaluate_target = || -> Result<bool> {
+    let refuse = |reason: Option<String>| match reason {
+        Some(reason) => bail!("Refusing to remove worktree: {reason}"),
+        None => Ok(()),
+    };
+    let evaluate_target = || -> Result<Evaluation> {
         let records = crate::worktrees::records(&repo.path)?;
         let record = records
             .iter()
@@ -365,7 +594,6 @@ pub fn remove_checkout(
             "Cannot inspect worktree {}",
             record.path.display()
         );
-        let dirty = tree.dirty;
         let unpushed = !git(
             &record.path,
             &["log", "HEAD", "--not", "--remotes", "-1", "--format=%H"],
@@ -378,28 +606,32 @@ pub fn remove_checkout(
             stashes: git(&record.path, &["stash", "list", "--format=%gd"])?
                 .lines()
                 .count(),
-            age: 0,
+            last: None,
+            cutoff: None,
             origin: git(&repo.path, &["remote", "get-url", "origin"])
                 .context("Refusing to remove a worktree without an origin")?,
+            git_dir: git_dir(&record.path)?,
         };
-        if let Some(reason) = evaluation
-            .local_gate(a)
-            .or_else(|| evaluation.check_remote(ctx))
-        {
-            bail!("Refusing to remove worktree: {reason}");
-        }
-        Ok(dirty)
+        refuse(evaluation.local_gate(a))?;
+        Ok(evaluation)
     };
-    evaluate_target()?;
+    let first = evaluate_target()?;
+    refuse(first.check_remote(ctx))?;
     let mut removed = false;
     if flag(a, "dry-run") {
-        eprintln!("Would remove worktree {}", selected.path.display());
+        let path = printable(&selected.path.to_string_lossy());
+        Mark::Info.say(format!("Would remove worktree {path}"));
     } else if confirm(
         a,
         &format!("Type \"yes\" to remove {}", selected.path.display()),
     )? {
-        let dirty = evaluate_target()?;
-        remove_worktree(&repo.path, &selected.path, dirty)?;
+        let now = evaluate_target()?;
+        refuse(first.replaced_by(&now).or_else(|| now.check_remote(ctx)))?;
+        platform::ensure_unused(&selected.path)?;
+        // Once more after the slow steps. Only the removal may follow.
+        let last = evaluate_target()?;
+        refuse(first.replaced_by(&last))?;
+        remove_worktree(&repo.path, &selected.path, last.trees[0].dirty)?;
         layout::invalidate()?;
         removed = true;
     }
@@ -451,11 +683,11 @@ fn confirm(a: &ArgMatches, prompt: &str) -> Result<bool> {
         return Ok(true);
     }
     if !std::io::stdin().is_terminal() {
-        eprintln!("Aborted — nothing deleted.");
+        Mark::Info.say("Aborted — nothing deleted.");
         return Ok(false);
     }
-    let answer: String = dialoguer::Input::new()
-        .with_prompt(prompt)
+    let answer: String = dialoguer::Input::with_theme(&*color::theme())
+        .with_prompt(printable(prompt))
         .interact_text()?;
     Ok(answer.trim() == "yes")
 }
@@ -470,7 +702,8 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     );
     let e = evaluate(r, None)?.context("Refusing to delete a repository without an origin")?;
     let mut out = crate::output::progress(a);
-    writeln!(out, "{}  {}", e.repo.qualified(), e.repo.path.display())?;
+    let line = format!("{}  {}", e.repo.qualified(), e.repo.path.display());
+    writeln!(out, "{}", printable(&line))?;
     let mut details = e.details();
     if e.unpushed {
         let branches = git(
@@ -513,7 +746,8 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         })
     });
     if !details.is_empty() {
-        writeln!(out, "  worktree and local state: {}", details.join("; "))?;
+        let details = printable(&details.join("; "));
+        writeln!(out, "  worktree and local state: {details}")?;
     }
     writeln!(out)?;
     if let Some(r) = blocker {
@@ -521,12 +755,24 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let mut deleted = false;
     if flag(a, "dry-run") {
-        eprintln!("Dry run — nothing deleted.");
+        Mark::Info.say("Dry run — nothing deleted.");
     } else if confirm(
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        e.remove(ctx, a, false)?;
+        if let Err(error) = e.remove(ctx, a, false) {
+            if let Some(stopped) = error.downcast_ref::<Stopped>() {
+                let report = json!({
+                    "path": e.repo.path.to_str(),
+                    "details": details,
+                    "deleted": false,
+                    "error": stopped.reason,
+                    "removedWorktrees": stopped.report(),
+                });
+                crate::output::result(a, report)?;
+            }
+            return Err(error);
+        }
         prune(ctx)?;
         deleted = true;
     }
@@ -565,8 +811,8 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             Err(error) => failures.push((repo, error)),
         }
     }
-    candidates.sort_by_key(|e| e.age);
-    kept.sort_by_key(|(e, _)| e.age);
+    candidates.sort_by_key(|e| e.last);
+    kept.sort_by_key(|(e, _)| e.last);
     let mut out = crate::output::progress(a);
     let mut report = serde_json::json!({
         "candidates": candidates.iter().map(|e| e.repo.path.to_str()).collect::<Vec<_>>(),
@@ -591,14 +837,14 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             let flags = if details.is_empty() {
                 String::new()
             } else {
-                format!("  {}", details.join(" "))
+                format!("  {}", printable(&details.join(" ")))
             };
             writeln!(
                 out,
                 "  {}  {}d idle{flags}  {}",
-                e.repo.qualified(),
-                (now - e.age) / 86400,
-                e.repo.path.display()
+                color::progress(a, color::NAME, e.repo.qualified()),
+                (now - e.last.unwrap_or_default()) / 86400,
+                color::progress(a, color::DIM, e.repo.path.display())
             )?;
         }
         writeln!(out)?;
@@ -620,9 +866,10 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             writeln!(
                 out,
-                "  {}  {}d idle — {reason}",
-                e.repo.qualified(),
-                (now - e.age) / 86400
+                "  {}  {}d idle — {}",
+                color::progress(a, color::NAME, e.repo.qualified()),
+                (now - e.last.unwrap_or_default()) / 86400,
+                printable(&reason)
             )?;
         }
         writeln!(out)?;
@@ -630,7 +877,12 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !failures.is_empty() {
         writeln!(out, "{} repo(s) kept (evaluation failed):", failures.len())?;
         for (repo, error) in failures {
-            writeln!(out, "  {} — {error}", repo.qualified())?;
+            writeln!(
+                out,
+                "  {} — {}",
+                color::progress(a, color::NAME, repo.qualified()),
+                printable(&error.to_string())
+            )?;
         }
         writeln!(out)?;
     }
@@ -641,18 +893,15 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if !dirs.is_empty() {
             writeln!(out, "{} empty folder(s) would be removed:", dirs.len())?;
             for p in dirs {
-                writeln!(out, "  {}", p.display())?;
+                writeln!(out, "  {}", printable(&p.to_string_lossy()))?;
             }
             writeln!(out)?;
         }
-        eprintln!(
-            "{}",
-            if candidates.is_empty() {
-                "Nothing to delete."
-            } else {
-                "Dry run — nothing deleted."
-            }
-        );
+        Mark::Info.say(if candidates.is_empty() {
+            "Nothing to delete."
+        } else {
+            "Dry run — nothing deleted."
+        });
         return crate::output::result(a, report);
     }
     if !candidates.is_empty() && !confirm(a, "Type \"yes\" to delete these repositories locally")? {
@@ -661,10 +910,26 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut deleted = vec![];
     for e in candidates {
         let path = e.repo.path.to_str();
-        if e.remove(ctx, a, true)? {
+        let removed = e.remove(ctx, a, true);
+        if let Err(error) = &removed {
+            // Repositories before this one can be gone already.
+            let stopped = error.downcast_ref::<Stopped>();
+            let reason = stopped.map_or_else(|| format!("{error:#}"), |s| s.reason.clone());
+            let errors = report["errors"].as_array_mut().unwrap();
+            errors.push(json!({"path":path,"error":reason}));
+            report["deleted"] = json!(deleted);
+            if let Some(stopped) = stopped {
+                report["removedWorktrees"] = stopped.report();
+            }
+            crate::output::result(a, report)?;
+            return removed.map(|_| ());
+        }
+        if removed? {
             deleted.push(json!(path));
         } else {
-            writeln!(out, "Kept {}: frozen", e.repo.path.display())?;
+            let shown = printable(&e.repo.path.to_string_lossy());
+            let line = format!("Kept {shown}: frozen");
+            writeln!(out, "{}", Mark::Info.progress(a, line))?;
             let kept = report["kept"].as_array_mut().unwrap();
             kept.push(json!({"path":path,"reason":"frozen"}));
         }

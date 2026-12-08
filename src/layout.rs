@@ -1,14 +1,18 @@
-use crate::config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg};
+use crate::{
+    color::{self, Mark},
+    config::{BITBUCKET_SSH_HOST, Forge, Loaded, flag, global_dir, home, strarg},
+    output::printable,
+    platform,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
-use indexmap::IndexMap;
 use nucleo_matcher::{
     Config as MatcherConfig, Matcher, Utf32Str,
     pattern::{CaseMatching, Normalization, Pattern},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, VecDeque},
     env, fs,
     io::{ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -149,7 +153,8 @@ impl Unreadable {
                     .any(|f| self.forge.eq_ignore_ascii_case(f) || holds(f)))
     }
 }
-fn slashed(path: &Path) -> String {
+/// A relative folder as a namespace writes it.
+pub fn slashed(path: &Path) -> String {
     path.to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
@@ -163,7 +168,7 @@ impl Layout {
         let mut reported = REPORTED.lock().unwrap();
         for (forge, message) in &self.unavailable {
             if only.is_none_or(|key| key == forge) && reported.insert(message.clone()) {
-                eprintln!("{message}");
+                Mark::Error.say(printable(message));
             }
         }
     }
@@ -191,7 +196,11 @@ pub fn check_root(ctx: &Loaded, key: &str) -> Result<()> {
     let dir = ctx.forge_dir(forge)?;
     let result = match fs::read_dir(&dir) {
         Err(e) if e.kind() == ErrorKind::NotFound && !dangling(&dir) => {
-            fs::metadata(&root).map(drop)
+            match fs::metadata(&root) {
+                // Windows reports a folder below a file as missing.
+                Ok(meta) if !meta.is_dir() => Err(ErrorKind::NotADirectory.into()),
+                other => other.map(drop),
+            }
         }
         other => other.map(drop),
     };
@@ -328,6 +337,8 @@ fn walk(out: &mut Layout, alias: &str, base: &Path, target: Option<&Path>) {
 /// The scanner starts at the configured forge directory, skips symlink entries,
 /// and stops descending when it reaches a checkout.
 pub fn check_clone_destination(ctx: &Loaded, repo: &Repo) -> Result<()> {
+    // Windows would find another folder, or a device, under such a name.
+    platform::check_names(&repo.path)?;
     check_root(ctx, &repo.forge)?;
     let base = ctx.forge_dir(&ctx.cfg.forges[&repo.forge])?;
     for path in repo.path.ancestors().take_while(|p| p.starts_with(&base)) {
@@ -551,9 +562,11 @@ fn no_match_in<'a>(
 }
 /// Candidates for a read-only lookup of one repository. Exact names exclude fuzzy matches.
 pub fn candidates(ctx: &Loaded, query: Option<&str>) -> Result<Vec<Repo>> {
-    let repos = scan(ctx)?.repos;
+    Ok(candidates_in(ctx, scan(ctx)?.repos, query))
+}
+pub fn candidates_in(ctx: &Loaded, repos: Vec<Repo>, query: Option<&str>) -> Vec<Repo> {
     let Some(q) = query.filter(|s| !s.is_empty()) else {
-        return Ok(repos);
+        return repos;
     };
     let named: Vec<_> = repos
         .iter()
@@ -566,19 +579,19 @@ pub fn candidates(ctx: &Loaded, query: Option<&str>) -> Result<Vec<Repo>> {
         })
         .cloned()
         .collect();
-    Ok(if named.is_empty() {
+    if named.is_empty() {
         rank(repos, q)
     } else {
         named
-    })
+    }
 }
 pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
     match repos {
         [] => Err(no_match(ctx)?),
         [one] => Ok(one.clone()),
         many if std::io::stderr().is_terminal() && std::io::stdin().is_terminal() => {
-            let names: Vec<_> = many.iter().map(Repo::qualified).collect();
-            let i = dialoguer::Select::new()
+            let names: Vec<_> = many.iter().map(|r| printable(&r.qualified())).collect();
+            let i = dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("Select a repository")
                 .items(&names)
                 .interact()?;
@@ -588,7 +601,7 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
             const SHOWN: usize = 10;
             let mut message = String::from("Multiple matching repos. Pass a qualified slug.");
             for repo in many.iter().take(SHOWN) {
-                message.push_str(&format!("\n  {}", repo.qualified()));
+                message.push_str(&format!("\n  {}", printable(&repo.qualified())));
             }
             if many.len() > SHOWN {
                 message.push_str(&format!("\n  and {} more", many.len() - SHOWN));
@@ -596,85 +609,6 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
             bail!(message)
         }
     }
-}
-pub fn tree(items: &[(Repo, String)]) {
-    let mut groups = IndexMap::<&str, IndexMap<&str, Vec<&str>>>::new();
-    for (r, label) in items {
-        groups
-            .entry(&r.forge)
-            .or_default()
-            .entry(&r.owner)
-            .or_default()
-            .push(label);
-    }
-    fn arms(last: bool) -> (&'static str, &'static str) {
-        if last {
-            ("└─", "  ")
-        } else {
-            ("├─", "│  ")
-        }
-    }
-    for (i, (f, owners)) in groups.iter().enumerate() {
-        let (a, p) = arms(i + 1 == groups.len());
-        println!("  {a}{f}");
-        for (j, (owner, rows)) in owners.iter().enumerate() {
-            let (b, q) = arms(j + 1 == owners.len());
-            println!("  {p}{b}{owner}");
-            for (k, line) in rows.iter().enumerate() {
-                println!("  {p}{q}{}{line}", arms(k + 1 == rows.len()).0)
-            }
-        }
-    }
-    println!();
-}
-pub fn list(mut rows: Vec<Repo>, a: &ArgMatches) -> Result<()> {
-    let mut slugs = HashMap::new();
-    for repo in &rows {
-        *slugs.entry(repo.slug()).or_insert(0) += 1;
-    }
-    if let Some(n) = strarg(a, "limit") {
-        rows.truncate(n.parse()?);
-    }
-    match strarg(a, "format").unwrap_or("auto") {
-        "json" | "yaml" => {
-            let entries: Vec<_> = rows.iter().map(|repo| repo.report(&repo.path)).collect();
-            crate::output::report(a, serde_json::json!(entries))?;
-        }
-        "slug" => {
-            for r in rows {
-                if slugs[&r.slug()] > 1 {
-                    println!("{}", r.qualified());
-                } else {
-                    println!("{}", r.slug());
-                }
-            }
-        }
-        "path" => {
-            for r in rows {
-                write_path(&r.path)?;
-            }
-        }
-        "auto" if !std::io::stdout().is_terminal() => {
-            for r in rows {
-                write_path(&r.path)?;
-            }
-        }
-        "pretty" | "auto" => {
-            if !rows.is_empty() {
-                tree(
-                    &rows
-                        .into_iter()
-                        .map(|r| {
-                            let line = format!("{}  {}", r.name, r.path.display());
-                            (r, line)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            }
-        }
-        v => bail!("Invalid format {v}"),
-    }
-    Ok(())
 }
 pub fn write_path(p: &Path) -> Result<()> {
     let mut out = std::io::stdout().lock();
@@ -993,7 +927,7 @@ impl Slug {
             forge: alias.to_owned(),
             owner: owner.into(),
             name: name.into(),
-            path: ctx.forge_dir(f)?.join(owner).join(name),
+            path: platform::native(ctx.forge_dir(f)?.join(owner).join(name)),
         })
     }
 }

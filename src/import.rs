@@ -1,7 +1,11 @@
 use crate::{
+    color::{self, Mark, out},
     config::{self, AZURE_HOST, AZURE_SSH_HOST, Config, Forge, bitbucket_host, flag, strarg},
     git::{checkout_git, remote},
     layout::{self, Repo},
+    output::printable,
+    platform, tree,
+    worktrees::is_bare,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
@@ -34,7 +38,7 @@ fn discover(server: &Path, p: &Path, out: &mut Vec<Repo>) -> Result<()> {
     if depth >= 2 && (marker || children.is_empty()) {
         out.push(Repo {
             forge: server.file_name().unwrap().to_string_lossy().into(),
-            owner: rel.parent().unwrap().to_string_lossy().into(),
+            owner: layout::slashed(rel.parent().unwrap()),
             name: p.file_name().unwrap().to_string_lossy().into(),
             path: p.into(),
         });
@@ -101,6 +105,11 @@ fn local(r: &Repo) -> (Value, Option<layout::Slug>) {
         parsed,
     )
 }
+fn is_repository(dir: &Path) -> bool {
+    let has = |name| dir.join(name).symlink_metadata().is_ok();
+    // A namespace can hold repositories named objects and refs.
+    has(".git") || has("HEAD") && is_bare(dir)
+}
 enum Fix<'a> {
     Move(&'a Path, PathBuf),
     SetOrigin(&'a Path, String),
@@ -125,13 +134,26 @@ impl Fix<'_> {
                     return Ok(false);
                 }
                 config::check_placement(to)?;
+                // A link in the collection can lead into a repository as well.
+                for (to, root) in [(to, root), (&config::physical(to), &config::physical(root))] {
+                    let parents = to.ancestors().skip(1);
+                    for dir in parents.take_while(|dir| !root.starts_with(dir)) {
+                        ensure!(
+                            !is_repository(dir),
+                            "Cannot put a checkout at {}: {} is a repository",
+                            printable(&to.to_string_lossy()),
+                            printable(&dir.to_string_lossy())
+                        );
+                    }
+                }
                 // The imported directory decides the place, not a config.
                 ensure!(
                     !config::enters_settings(to, root),
                     "Cannot put a checkout at {}: the path leaves {} for a hidden folder of your home directory \
-                     or your config directory. Move the repository yourself, or import without --fix",
+                     or your config directory{}. Move the repository yourself, or import without --fix",
                     to.display(),
-                    root.display()
+                    root.display(),
+                    platform::MORE_SETTINGS
                 );
                 fs::create_dir_all(to.parent().context("missing parent")?)?;
                 fs::rename(from, to)?;
@@ -154,7 +176,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         matches!(format, "json" | "yaml" | "pretty"),
         "Invalid format"
     );
-    let root = std::path::absolute(a.get_one::<PathBuf>("path").unwrap())?;
+    let root = platform::native(std::path::absolute(a.get_one::<PathBuf>("path").unwrap())?);
     let configured = if config::discover(&root)?.is_some() {
         config::Loaded::load_from(a, &root)?
     } else {
@@ -265,7 +287,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
                 .map(|(owner, name)| format!("{owner}/{name}"));
             match &slug {
                 Some(slug) if *slug != r.slug() => {
-                    let fix = Fix::Move(&r.path, root.join(&r.forge).join(slug));
+                    let fix = Fix::Move(&r.path, platform::native(root.join(&r.forge).join(slug)));
                     let mut msg = finding(
                         "origin-mismatch",
                         format!("folder {} != origin {slug}", r.slug()),
@@ -321,12 +343,13 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         if !warnings.is_empty() {
             issues += 1;
         }
-        pretty.push((
-            r.clone(),
+        pretty.push(tree::Row::new(
+            r,
             if warnings.is_empty() {
-                format!("✓ {}", r.name)
+                format!("{} {}", out(color::GOOD, "✓"), out(color::NAME, &r.name))
             } else {
-                format!("! {}  {warnings}", r.name)
+                let (mark, name) = (out(color::WARN, "!"), out(color::NAME, &r.name));
+                format!("{mark} {name}  {}", printable(&warnings))
             },
         ));
         reports.push(report);
@@ -350,9 +373,9 @@ pub fn run(a: &ArgMatches) -> Result<()> {
     } else {
         println!("Scanned {} (forgemap)\n", root.display());
         if pretty.is_empty() {
-            eprintln!("No repos found.");
+            Mark::Info.say("No repos found.");
         } else {
-            layout::tree(&pretty);
+            tree::print(&pretty);
             println!();
         }
         println!("Derived config");

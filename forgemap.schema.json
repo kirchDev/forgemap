@@ -90,7 +90,8 @@
             "azure-devops",
             "gitea",
             "codeberg"
-          ]
+          ],
+          "description": "gitea needs Gitea 28 or newer and its CLI gt. codeberg is reserved: use git for Codeberg, Forgejo and older Gitea servers."
         },
         "host": { "type": "string" },
         "webBase": {

@@ -16,7 +16,7 @@ concurrency:
 # for the one before:
 #
 #   1. preflight  signing key and matching versions
-#   2. binaries   the four archives, built from the tag
+#   2. binaries   the five archives, built from the tag
 #   3. assets     sign, checksum, attest, attach to the draft, publish it
 #   4. crate, npm publish to crates.io and npm
 #      homebrew   commit the new version to kirchDev/homebrew-tap
@@ -258,7 +258,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y minisign
           minisign -V -q -p ../../minisign.pub -m SHA256SUMS -x SHA256SUMS.sig
-          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin \
+                        x86_64-pc-windows-msvc; do
             f="forgemap-${target}.tar.gz"
             test "$(awk -v f="$f" '$2 == f' SHA256SUMS | wc -l)" -eq 1
             have="$(sha256sum "$f" | cut -d ' ' -f 1)"
@@ -275,14 +276,16 @@ jobs:
           common=$(jq '{version, license, repository, homepage, description}' package.json)
           deps='{}'
           for pair in linux-x64:x86_64-unknown-linux-musl linux-arm64:aarch64-unknown-linux-musl \
-                      darwin-x64:x86_64-apple-darwin darwin-arm64:aarch64-apple-darwin; do
-            platform="${pair%%:*}" target="${pair#*:}"
+                      darwin-x64:x86_64-apple-darwin darwin-arm64:aarch64-apple-darwin \
+                      win32-x64:x86_64-pc-windows-msvc; do
+            platform="${pair%%:*}" target="${pair#*:}" bin=forgemap
+            if [ "$platform" = win32-x64 ]; then bin=forgemap.exe; fi
             name="@kirchdev/forgemap-${platform}"
             dir="dist/npm/forgemap-${platform}"
             mkdir -p "$dir/bin"
-            tar -xzf "dist/release/forgemap-${target}.tar.gz" -C "$dir/bin" forgemap
-            test "$(ls "$dir/bin")" = forgemap
-            chmod 755 "$dir/bin/forgemap"
+            tar -xzf "dist/release/forgemap-${target}.tar.gz" -C "$dir/bin" "$bin"
+            test "$(ls "$dir/bin")" = "$bin"
+            chmod 755 "$dir/bin/$bin"
             cp LICENSE "$dir/"
             jq -n --argjson c "$common" --arg n "$name" --arg os "${platform%-*}" --arg cpu "${platform#*-}" \
               '$c + {name: $n, os: [$os], cpu: [$cpu], preferUnplugged: true, files: ["bin"]}' > "$dir/package.json"
@@ -296,6 +299,10 @@ jobs:
       # Platform packages first: the launcher's optional dependencies must
       # exist by the time anyone can install it. A version already on the
       # registry (a re-run) is skipped.
+      #
+      # The Windows package came later and needs a setup of its own on npm. If it
+      # cannot be published, the launcher goes out without it, so that the other
+      # platforms still get their release.
       - name: Publish
         run: |
           set -euo pipefail
@@ -308,7 +315,13 @@ jobs:
             fi
             npm publish --provenance --access public --ignore-scripts "./$1"
           }
-          for dir in dist/npm/forgemap-*/; do publish "${dir%/}"; done
+          windows=forgemap-win32-x64
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do publish "dist/npm/forgemap-$platform"; done
+          if ! { publish "dist/npm/$windows" || { sleep 30; publish "dist/npm/$windows"; }; }; then
+            echo "::warning::@kirchdev/$windows was not published, so npm has no Windows version of $TAG. See the maintainer prerequisites in docs/distribution.md."
+            manifest=$(jq --arg n "@kirchdev/$windows" 'del(.optionalDependencies[$n])' dist/npm/forgemap/package.json)
+            printf '%s\n' "$manifest" > dist/npm/forgemap/package.json
+          fi
           publish dist/npm/forgemap
 
   # Homebrew checks the SHA-256 in the formula and nothing else, so the

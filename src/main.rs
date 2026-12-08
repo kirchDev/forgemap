@@ -3,21 +3,23 @@ mod backup;
 mod cli;
 mod completion;
 mod create;
-use forgemap::config;
+use forgemap::{address, color, config};
 mod delete;
 mod discovery;
 mod exec;
 mod fork;
 mod git;
+mod gitea;
 mod grep;
 mod hooks;
 mod import;
 mod inspect;
 mod install;
-use forgemap::{layout, output};
+use forgemap::{layout, output, platform};
 mod moves;
 mod open;
 mod profile;
+mod projects;
 mod release;
 mod self_update;
 #[cfg(test)]
@@ -25,6 +27,7 @@ mod self_update_tests;
 mod shell;
 mod stats;
 mod tags;
+mod tree;
 mod update_check;
 mod update_files;
 mod version;
@@ -35,9 +38,14 @@ const VERSION: &str = env!("FORGEMAP_VERSION");
 #[cfg(test)]
 const VERSION: &str = "1.0.0";
 use anyhow::{Result, bail};
+use color::Mark;
 use config::{Loaded, flag, strarg};
 fn run() -> Result<()> {
-    let m = cli::command().get_matches_from(std::env::args_os());
+    let args: Vec<_> = std::env::args_os().collect();
+    let m = cli::command()
+        .try_get_matches_from(&args)
+        .unwrap_or_else(|error| color::exit(&error, &args));
+    color::choose(strarg(&m, "color"));
     let (cmd, a) = m.subcommand().unwrap();
     match cmd {
         "profile" => profile::run(&Loaded::load(a)?, a),
@@ -87,11 +95,7 @@ fn run() -> Result<()> {
         "open" => open::run(&profile::load(a)?, a),
         "completion" | "shell-init" => shell::run(cmd, a),
         "self-update" => std::process::exit(self_update::run(a)?),
-        "list" if flag(a, "worktrees") => worktrees::collection(&profile::load(a)?, a, "list"),
-        "list" => {
-            let repos = layout::scan(&profile::load(a)?)?.repos;
-            layout::list(tags::select(repos, a, strarg(a, "query"))?, a)
-        }
+        "list" => projects::list(&profile::load(a)?, a),
         "path" if flag(a, "cloned") => output::path(
             a,
             &worktrees::path(&profile::load(a)?, strarg(a, "slug").unwrap())?,
@@ -122,7 +126,7 @@ fn main() {
     let result = run();
     update_check::after_run();
     if let Err(err) = result {
-        eprintln!("{err:#}");
+        Mark::Error.labelled("error:", format!("{err:#}"));
         std::process::exit(1)
     }
     if layout::incomplete() {

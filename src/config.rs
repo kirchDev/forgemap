@@ -1,3 +1,8 @@
+use crate::{
+    color::{self, Mark},
+    output::printable,
+    platform,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use indexmap::{IndexMap, IndexSet};
@@ -89,7 +94,10 @@ pub fn bitbucket_host(host: &str) -> &str {
 
 impl Forge {
     pub fn case_insensitive_slugs(&self) -> bool {
-        matches!(self.kind.as_str(), "github" | "gitlab" | "azure-devops")
+        matches!(
+            self.kind.as_str(),
+            "github" | "gitlab" | "gitea" | "azure-devops"
+        )
     }
     pub fn is_azure(&self) -> bool {
         self.kind == "azure-devops"
@@ -161,23 +169,10 @@ impl Default for Config {
         }
     }
 }
-/// Resolve symbolic links in the part of a path that exists.
+/// Resolve symbolic links, also those that lead to a missing place.
 pub fn physical(path: &Path) -> PathBuf {
-    for dir in path.ancestors() {
-        if let (Ok(mut real), Ok(rest)) = (dir.canonicalize(), path.strip_prefix(dir)) {
-            for part in rest.components() {
-                if part == Component::ParentDir {
-                    real.pop();
-                } else {
-                    real.push(part);
-                    // After `missing/..` the path can exist again and be a link.
-                    real = real.canonicalize().unwrap_or(real);
-                }
-            }
-            return real;
-        }
-    }
-    path.to_owned()
+    let plain = platform::without_parents(path);
+    platform::canonicalize(&plain).unwrap_or_else(|_| walk(path, &[], |_, _| ()))
 }
 
 /// Two forge keys with their directories.
@@ -196,7 +191,8 @@ impl std::fmt::Display for Overlap<'_> {
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    let (a, b) = (platform::folded(a), platform::folded(b));
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 impl Config {
@@ -261,6 +257,14 @@ impl Config {
                 !forge.is_azure() || forge.host.eq_ignore_ascii_case(AZURE_HOST),
                 "Forge {key} has the type azure-devops, which needs the host {AZURE_HOST}"
             );
+            ensure!(
+                forge.kind != "gitea"
+                    || forge.host.trim().is_empty()
+                    || crate::address::is_host(&forge.host),
+                "Forge {key} has the type gitea, which needs a host with an optional port. \
+                 A scheme or a path is not supported: {:?}",
+                forge.host
+            );
             if let Some(base) = &forge.web_base {
                 parse_web_base(base).with_context(|| format!("Invalid webBase on forge {key}"))?;
             }
@@ -305,12 +309,7 @@ pub struct Loaded {
 }
 /// The current directory must never stand in for the home directory.
 pub fn home() -> Result<PathBuf> {
-    let home = env::var_os("HOME");
-    #[cfg(windows)]
-    let home = home.or_else(|| env::var_os("USERPROFILE"));
-    home.map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("HOME is unset or not an absolute path")
+    platform::home().context(platform::NO_HOME)
 }
 /// An empty or relative `XDG_CONFIG_HOME` would let the current directory supply
 /// the global config, so it is ignored.
@@ -318,6 +317,7 @@ fn config_home() -> Result<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+        .map(platform::native)
         .map_or_else(|| Ok(home()?.join(".config")), Ok)
 }
 /// The user-level config directory. Fails without a home directory.
@@ -328,76 +328,125 @@ pub fn global_dir() -> Result<PathBuf> {
 fn folded(path: &Path) -> PathBuf {
     PathBuf::from(physical(path).to_string_lossy().to_lowercase())
 }
-/// Every place that Git would pass on the way to `path`, including each symbolic link.
-/// The folder around each place has its real name.
-fn steps(path: &Path) -> Vec<PathBuf> {
+/// Call `visit` with every place that Git would pass on the way to `path`, and whether the
+/// place is a link. The folder around each place has its real name, and a folder in `known`
+/// that name. Returns the place where the way ends.
+fn walk(path: &Path, known: &[PathBuf], mut visit: impl FnMut(&Path, bool)) -> PathBuf {
     let parts = |path: &Path| {
         let parts = path.components().rev();
         parts.map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>()
     };
-    let mut pending = parts(path);
+    let mut pending = parts(&platform::without_parents(path));
     let mut real = PathBuf::new();
-    let mut seen = Vec::new();
     let mut links = 0;
     while let Some(part) = pending.pop() {
         if part == ".." {
             real.pop();
         } else if part != "." {
-            real.push(part);
-            seen.push(real.clone());
+            real.push(&part);
+            // A drive without its root is the current directory on that drive.
+            if let Some(Component::Prefix(_)) = Path::new(&part).components().next() {
+                continue;
+            }
             match fs::read_link(&real) {
                 // Systems give up after at most 40 links.
                 Ok(target) if links < 40 => {
                     links += 1;
+                    visit(&real, true);
                     real.pop();
                     pending.extend(parts(&target));
                 }
-                _ => real = real.canonicalize().unwrap_or(real),
+                _ => {
+                    real = platform::canonicalize(&real).unwrap_or(real);
+                    real = platform::known_name(real, known);
+                    visit(&real, false);
+                }
             }
         }
     }
+    real
+}
+fn steps(path: &Path, known: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    walk(path, known, |place, _| seen.push(platform::folded(place)));
     seen
 }
-/// Whether the way to `path` enters a hidden folder of the home directory or the
-/// directory for user-level configs. Places below `from` and on the way to it are fine.
+/// The first link in `checkout` on the way to `path`, if the way ends outside.
+pub fn link_out_of(checkout: &Path, path: &Path) -> Option<PathBuf> {
+    let root = physical(checkout);
+    let inside = |place: &Path| platform::folded(place).starts_with(platform::folded(&root));
+    let mut link = None;
+    let end = walk(path, std::slice::from_ref(&root), |place, is_link| {
+        if is_link && link.is_none() && inside(place) {
+            link = Some(place.to_owned());
+        }
+    });
+    link.filter(|_| !inside(&end))
+}
+/// Whether the way to `path` enters a hidden folder of the home directory or a directory
+/// for user-level settings. Places below `from` and on the way to it are fine.
 pub fn enters_settings(path: &Path, from: &Path) -> bool {
-    let home = home().ok().map(|home| folded(&home));
-    let configs = config_home()
-        .ok()
-        .map(|dir| folded(&dir))
-        // A home directory inside it holds more than settings.
-        .filter(|dir| home.as_ref().is_none_or(|home| !home.starts_with(dir)));
+    let homes: Vec<_> = platform::homes().iter().map(|dir| folded(dir)).collect();
+    // A home directory inside it holds more than settings.
+    let only_settings = |dir: &PathBuf| homes.first().is_none_or(|home| !home.starts_with(dir));
+    let system: Vec<_> = platform::settings_dirs()
+        .iter()
+        .map(|dir| folded(dir))
+        .filter(only_settings)
+        .collect();
+    let configs: Vec<_> = config_home()
+        .iter()
+        .map(|dir| folded(dir))
+        .filter(only_settings)
+        .chain(system.iter().cloned())
+        .collect();
     let settings = |place: &Path| {
         let place = PathBuf::from(place.to_string_lossy().to_lowercase());
-        let hidden = home
-            .as_ref()
-            .and_then(|home| place.strip_prefix(home).ok()?.components().next())
+        let hidden = homes
+            .iter()
+            .filter_map(|home| place.strip_prefix(home).ok())
+            .min_by_key(|rest| rest.components().count())
+            .and_then(|rest| rest.components().next())
             .is_some_and(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."));
-        hidden || configs.as_ref().is_some_and(|dir| place.starts_with(dir))
+        hidden || configs.iter().any(|dir| place.starts_with(dir))
     };
-    // A `from` above one of the two directories does not cover it. The home directory
+    // A `from` above one of these directories does not cover it. The home directory
     // and the folders in it cover what is below them.
     let source = folded(from);
-    let covers = [&home, &configs]
-        .into_iter()
-        .flatten()
-        .any(|dir| source.starts_with(dir))
-        || ![&home, &configs]
-            .into_iter()
-            .flatten()
-            .any(|dir| dir.starts_with(&source));
-    let base = physical(from);
-    if covers && physical(path).starts_with(&base) {
+    let mut known: Vec<_> = homes.iter().chain(&configs).cloned().collect();
+    let covers = known.iter().any(|dir| source.starts_with(dir))
+        || !known.iter().any(|dir| dir.starts_with(&source));
+    let around = |place: &Path| system.iter().any(|d| d != place && d.starts_with(place));
+    // A config in Documents does not cover the folders for settings there.
+    let limited = !homes.contains(&source) && !system.iter().any(|dir| source.starts_with(dir));
+    let base = platform::folded(&physical(from));
+    let covered = |place: &Path| {
+        covers
+            && place.starts_with(&base)
+            && !(limited && system.iter().any(|dir| place.starts_with(dir)))
+    };
+    let target = platform::folded(&physical(path));
+    if covered(&target) && !(limited && around(&target)) {
         return false;
     }
-    let way = steps(from);
-    steps(path).iter().any(|place| {
-        settings(place) && !way.contains(place) && !(covers && place.starts_with(&base))
-    })
+    // The folder for settings may not exist yet, but the one around it can be recognised.
+    known.extend(
+        system
+            .iter()
+            .filter_map(|dir| Some(dir.parent()?.to_owned())),
+    );
+    let way = steps(from, &known);
+    let places = steps(path, &known);
+    // A checkout in place of a missing Documents folder would supply the settings in it.
+    places.last().is_some_and(|place| around(&folded(place)))
+        || places
+            .iter()
+            .any(|place| settings(place) && !way.contains(place) && !covered(place))
 }
 /// Call this before a checkout gets a new place. The user-level files of forgemap
 /// and Git decide which programs run, so no repository may supply them.
 pub fn check_placement(path: &Path) -> Result<()> {
+    platform::check_names(path)?;
     let Ok(base) = config_home() else {
         return Ok(());
     };
@@ -467,9 +516,9 @@ impl Loaded {
     fn find(explicit: Option<&Path>, start: &Path) -> Result<(Option<PathBuf>, &'static str)> {
         let cwd = env::current_dir()?;
         let (file, source) = if let Some(p) = explicit {
-            (Some(cwd.join(p)), "flag")
+            (Some(platform::native(cwd.join(p))), "flag")
         } else if let Some(p) = env::var_os("FORGEMAP_CONFIG") {
-            (Some(cwd.join(p)), "env")
+            (Some(platform::native(cwd.join(p))), "env")
         } else {
             let mut found = None;
             for d in start.ancestors() {
@@ -537,13 +586,14 @@ impl Loaded {
         ensure!(
             self.is_own() || !enters_settings(path, &self.dir),
             "Cannot put a checkout at {}: {} cannot use hidden folders of your home directory \
-             or your config directory. Use your user-level config, or name a config with \
+             or your config directory{}. Use your user-level config, or name a config with \
              --config or FORGEMAP_CONFIG",
             path.display(),
             self.file.as_ref().map_or_else(
                 || "the default config".into(),
                 |file| format!("the config {}", file.display())
-            )
+            ),
+            platform::MORE_SETTINGS
         );
         Ok(())
     }
@@ -556,7 +606,7 @@ impl Loaded {
     }
     /// The directory that holds the namespaces of a forge.
     pub fn forge_dir(&self, forge: &Forge) -> Result<PathBuf> {
-        Ok(self.forge_root(forge)?.join(&forge.dir))
+        Ok(platform::native(self.forge_root(forge)?.join(&forge.dir)))
     }
     pub fn overlaps(&self) -> Result<Vec<String>> {
         let found = self.cfg.overlaps(&self.dir)?;
@@ -577,7 +627,7 @@ fn expand(base: &Path, root: &Path) -> Result<PathBuf> {
     } else {
         base.join(root)
     };
-    Ok(std::path::absolute(path)?)
+    Ok(platform::native(std::path::absolute(path)?))
 }
 pub fn print_json(value: Value) -> Result<()> {
     let mut out = std::io::stdout().lock();
@@ -692,7 +742,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
     let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let key = match strarg(a, "key") {
         Some(v) => v.to_string(),
-        None if tty => dialoguer::Input::new()
+        None if tty => dialoguer::Input::with_theme(&*color::theme())
             .with_prompt("Forge key")
             .interact_text()?,
         None => bail!("Missing forge key"),
@@ -733,7 +783,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                         || forge["type"] == "azure-devops")
                 {
                     let current = forge[field].as_str().unwrap_or_default();
-                    let v: String = dialoguer::Input::new()
+                    let v: String = dialoguer::Input::with_theme(&*color::theme())
                         .with_prompt(field)
                         .default(current.into())
                         .interact_text()?;
@@ -777,7 +827,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
                     .is_none_or(|v| matches!(v, "ssh" | "https")),
                 "Unknown protocol"
             );
-            if matches!(f.kind.as_str(), "codeberg" | "gitea") {
+            if f.kind == "codeberg" {
                 forge.as_object_mut().unwrap().remove("protocol");
             }
             if creating || flag(a, "default") {
@@ -795,7 +845,7 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
     }
     if tty
         && !flag(a, "yes")
-        && !dialoguer::Confirm::new()
+        && !dialoguer::Confirm::with_theme(&*color::theme())
             .with_prompt("Apply this change?")
             .default(false)
             .interact()?
@@ -838,11 +888,12 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
                 let target = physical(&existing.forge_root(&base, f)?.join(&f.dir));
                 let other = taken.iter().find(|(_, dir)| overlap(dir, &target));
                 if let Some((key, dir)) = other.filter(|(key, dir)| key != k && *dir != target) {
-                    eprintln!(
+                    let line = format!(
                         "Not added to the config: {} overlaps forge {key} in {}",
                         target.display(),
                         dir.display()
                     );
+                    Mark::Warning.say(printable(&line));
                 }
                 if after["forges"].get(k).is_none() && other.is_none() {
                     after["forges"][k] = json!(f);

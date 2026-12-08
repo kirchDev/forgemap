@@ -1,9 +1,17 @@
 use crate::{
+    address::Address,
+    color::{self, Mark, out},
     config::{Forge, Loaded, flag, strarg},
+    gitea,
     hooks::Hooks,
     layout::{self, Repo},
+    output::printable,
+    platform,
+    projects::{Projects, folder},
+    tree,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anstyle::Style;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::{
@@ -67,7 +75,7 @@ pub fn worker_limit(a: &ArgMatches) -> Result<usize> {
 }
 
 pub fn current_checkout() -> Result<PathBuf> {
-    let mut path = std::env::current_dir()?;
+    let mut path = platform::current_dir()?;
     let ascent = git(&path, &["rev-parse", "--show-cdup"])?;
     // Git may step over a broken .git directory on its way to a valid parent.
     // Bind to the first marker within its discovery range, including gitfiles.
@@ -91,13 +99,14 @@ pub fn search_path() -> OsString {
     std::env::join_paths(entries)
         .ok()
         .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| "/usr/bin:/bin".into())
+        .unwrap_or_else(platform::fallback_path)
 }
 
 /// Keep a program that runs in a checkout from finding programs or the user's
 /// settings in there.
 pub fn own_environment(command: &mut Command) {
     command.env("PATH", search_path());
+    platform::protect_lookup(command);
     for name in ["HOME", "XDG_CONFIG_HOME"] {
         if std::env::var_os(name).is_some_and(|dir| !Path::new(&dir).is_absolute()) {
             command.env_remove(name);
@@ -107,25 +116,22 @@ pub fn own_environment(command: &mut Command) {
 
 /// Git or a forge client. All of them start here.
 pub fn tool(name: &str) -> Command {
-    let mut command = Command::new(name);
+    let mut command = Command::new(platform::tool(name, &search_path()));
     own_environment(&mut command);
+    // The forge clients would color the reports that forgemap reads.
+    command.env_remove("CLICOLOR_FORCE");
     command
 }
 
 /// Whether `tool` finds the program.
 pub fn installed(name: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::split_paths(&search_path()).any(|dir| {
-        dir.join(name)
-            .metadata()
-            .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
-    })
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&search_path()).any(|dir| platform::is_executable(&dir.join(&name)))
 }
 
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
 pub fn checkout_command(path: &Path) -> Result<Command> {
-    let root = path
-        .canonicalize()
+    let root = platform::canonicalize(path)
         .with_context(|| format!("Cannot resolve checkout {}", path.display()))?;
     let command = || {
         let mut git = tool("git");
@@ -139,7 +145,7 @@ pub fn checkout_command(path: &Path) -> Result<Command> {
     let top = git_stdout(&mut command(), path, &["rev-parse", "--show-toplevel"])?;
     let top = path_line(&top);
     ensure!(
-        top.is_absolute() && top.canonicalize()? == root,
+        top.is_absolute() && platform::canonicalize(&top)? == root,
         "Expected the root of a checkout: {}",
         path.display()
     );
@@ -171,15 +177,12 @@ pub fn checkout_bytes(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
 }
 
 pub fn checkout_path(path: &Path, args: &[&str]) -> Result<PathBuf> {
-    Ok(path_line(&checkout_bytes(path, args)?).to_owned())
+    Ok(path_line(&checkout_bytes(path, args)?))
 }
 
-fn path_line(bytes: &[u8]) -> &Path {
-    use std::os::unix::ffi::OsStrExt;
+fn path_line(bytes: &[u8]) -> PathBuf {
     // Remove only Git's terminating LF. A Unix path can contain arbitrary other bytes.
-    Path::new(OsStr::from_bytes(
-        bytes.strip_suffix(b"\n").unwrap_or(bytes),
-    ))
+    platform::git_path(bytes.strip_suffix(b"\n").unwrap_or(bytes))
 }
 
 pub fn git(p: &Path, args: &[&str]) -> Result<String> {
@@ -227,7 +230,11 @@ fn forge_command(f: &Forge) -> Result<Command> {
             cmd.env("GITLAB_HOST", &f.host);
             cmd
         }
+        "gitea" => gitea::command(f)?,
         "git" | "azure-devops" => tool("git"),
+        "codeberg" => {
+            bail!("Codeberg runs Forgejo, which Gitea's CLI does not support. Use type: git.")
+        }
         _ => bail!("Forge type {} has no adapter. Use type: git.", f.kind),
     })
 }
@@ -238,33 +245,32 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
-/// Network commands must finish even when an SSH helper is hung. Temporary
-/// output files also avoid a full pipe blocking the child before it exits.
+/// Network commands must finish even when an SSH helper is hung.
 pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
+    output_within(command, std::time::Duration::from_secs(30))
+}
+
+/// Temporary output files avoid a full pipe blocking the child before it exits.
+fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::Result<Output> {
     use std::{
         io::{Read, Seek},
-        os::unix::process::CommandExt,
         time::{Duration, Instant},
     };
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
-    let mut child = command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut group = platform::Group::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?),
+    )?;
+    let deadline = Instant::now() + limit;
     let status = loop {
-        if let Some(s) = child.try_wait()? {
+        if let Some(s) = group.0.try_wait()? {
             break s;
         }
         if Instant::now() >= deadline {
-            // The unreaped child owns this group, including any ssh/credential helper.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            child.wait()?;
+            group.kill()?;
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -281,7 +287,85 @@ pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
         stderr: err,
     })
 }
+/// What a forge says about a repository.
+pub struct Remote {
+    pub path: String,
+    /// The addresses it announces for Git, if its CLI returns them.
+    pub addresses: Option<Vec<String>>,
+    pub empty: bool,
+}
+
+/// The string values of these fields, without those the forge left out.
+fn announced(repo: &Value, fields: [&str; 2]) -> Vec<String> {
+    let url = |field| repo[field].as_str().map(str::to_owned);
+    fields.into_iter().filter_map(url).collect()
+}
+
+impl Remote {
+    /// Why Git does not reach this repository through the origin, whose path is `slug`.
+    /// `expanded` says that an insteadOf rule already changed it. Git applies only one.
+    pub fn objection(
+        &self,
+        f: &Forge,
+        slug: &str,
+        origin: &str,
+        expanded: impl Fn() -> bool,
+    ) -> Option<String> {
+        // A path that is not the name of the repository belongs to a server below a subpath.
+        let announced: Vec<_> = self
+            .addresses
+            .as_ref()?
+            .iter()
+            .filter_map(|address| Address::parse(address))
+            .filter(|address| address.path.eq_ignore_ascii_case(&self.path))
+            .collect();
+        let origin = Address::parse(origin).filter(|origin| origin.path == slug);
+        if let Some(origin) = &origin
+            && announced.iter().any(|address| address.same_server(origin))
+        {
+            return None;
+        }
+        let setting = origin.and_then(|origin| {
+            announced
+                .iter()
+                .find_map(|address| address.port_setting(&origin))
+        });
+        let hint = setting
+            .filter(|_| !expanded())
+            .map_or_else(String::new, |setting| {
+                format!(" (if ~/.ssh/config sets its SSH port, run {setting})")
+            });
+        Some(format!(
+            "origin is not an address that {} announces for the repository{hint}",
+            f.host
+        ))
+    }
+}
+
+/// Whether this is an address of the repository on a host of its forge.
+pub fn belongs_to(ctx: &Loaded, repo: &Repo, address: &Address) -> bool {
+    layout::resolve_remote(ctx, &address.to_string(), Some(&repo.forge))
+        .is_ok_and(|remote| remote.identity(ctx) == repo.identity(ctx))
+}
+
+/// The path of the repository on the forge, which differs from the slug after a rename.
 pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
+    Ok(look_up(f, slug, origin)?.map(|remote| remote.path))
+}
+
+pub fn look_up(f: &Forge, slug: &str, origin: &str) -> Result<Option<Remote>> {
+    if f.kind == "gitea" {
+        let Some(repo) = gitea::view(f, slug)? else {
+            return Ok(None);
+        };
+        let path = repo["full_name"].as_str().context("missing Gitea path")?;
+        gitea::check_slug(path)?;
+        return Ok(Some(Remote {
+            path: path.to_owned(),
+            addresses: Some(announced(&repo, ["clone_url", "ssh_url"])),
+            empty: repo["empty"].as_bool().context("missing Gitea state")?,
+        }));
+    }
     let mut cmd = adapter(f)?;
     match f.kind.as_str() {
         "github" => cmd.args(["api", &format!("repos/{slug}"), "--jq", ".full_name"]),
@@ -302,38 +386,43 @@ pub fn remote(f: &Forge, slug: &str, origin: &str) -> Result<Option<String>> {
         }
         bail!("remote unreachable")
     }
-    let canonical = match f.kind.as_str() {
+    let mut addresses = None;
+    let path = match f.kind.as_str() {
         "github" => String::from_utf8(out.stdout)?.trim().to_owned(),
-        "gitlab" => serde_json::from_slice::<Value>(&out.stdout)?["path_with_namespace"]
-            .as_str()
-            .context("missing GitLab project path")?
-            .to_owned(),
+        "gitlab" => {
+            let project = serde_json::from_slice::<Value>(&out.stdout)?;
+            let fields = ["http_url_to_repo", "ssh_url_to_repo"];
+            addresses = Some(announced(&project, fields));
+            project["path_with_namespace"]
+                .as_str()
+                .context("missing GitLab project path")?
+                .to_owned()
+        }
         _ => slug.to_owned(),
     };
-    layout::parse(&canonical)?;
-    Ok(Some(canonical))
+    layout::parse(&path)?;
+    Ok(Some(Remote {
+        path,
+        addresses,
+        empty: false,
+    }))
 }
-/// Verify a single clone before offering its path for navigation.
-pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
-    let path = &repo.path;
+fn is_checkout(path: &Path) -> bool {
     // From the checkout root, --show-prefix adds an empty line after "true".
     let location = checkout_git(
         path,
         &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
     );
-    ensure!(
-        path.join(".git").exists() && location.is_ok_and(|value| value == "true"),
-        "{} is not a checkout",
-        path.display()
-    );
+    path.join(".git").exists() && location.is_ok_and(|value| value == "true")
+}
+
+/// Verify a single clone before offering its path for navigation.
+pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
+    let path = &repo.path;
+    ensure!(is_checkout(path), "{} is not a checkout", path.display());
     let origin = checkout_git(path, &["remote", "get-url", "origin"])?;
     let remote = layout::resolve_remote(ctx, &origin, Some(&repo.forge))?;
-    ensure!(
-        remote.identity(ctx) == repo.identity(ctx),
-        "Origin at {} does not match {}",
-        path.display(),
-        repo.qualified()
-    );
+    ensure!(remote.identity(ctx) == repo.identity(ctx), mismatch(repo));
     Ok(())
 }
 
@@ -347,7 +436,7 @@ fn alias_clone_target(
 ) -> Result<(String, Vec<String>)> {
     let path = repo.remote_path(forge, true);
     let (endpoint, sources) = match forge.kind.as_str() {
-        "github" => {
+        "github" | "gitea" => {
             let web = url::Url::parse(&format!("https://{}", forge.host))?;
             let hostname = web.host_str().context("Missing forge hostname")?;
             (
@@ -365,6 +454,12 @@ fn alias_clone_target(
         }
         _ => return Ok((format!("{prefix}{path}"), Vec::new())),
     };
+    replace_urls(cmd, prefix, &sources)?;
+    Ok((format!("{endpoint}{path}"), sources))
+}
+
+/// Let Git use `base` wherever an address starts with one of the sources.
+fn replace_urls(cmd: &mut Command, base: &str, sources: &[String]) -> Result<()> {
     let count = std::env::var("GIT_CONFIG_COUNT")
         .unwrap_or_else(|_| "0".into())
         .parse::<usize>()?;
@@ -375,22 +470,18 @@ fn alias_clone_target(
     for (i, source) in sources.iter().enumerate() {
         cmd.env(
             format!("GIT_CONFIG_KEY_{}", count + i),
-            format!("url.{prefix}.insteadOf"),
+            format!("url.{base}.insteadOf"),
         )
         .env(format!("GIT_CONFIG_VALUE_{}", count + i), source);
     }
-    Ok((format!("{endpoint}{path}"), sources))
+    Ok(())
 }
 
 /// Before origin gets the SSH alias: the client must have cloned the requested
 /// repository, from an address that Git replaced with the alias. Git sends the
 /// path as it is written, so this compares the text and parses nothing.
 fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<()> {
-    // The stored value, since get-url expands insteadOf rules.
-    let origin = checkout_bytes(
-        &repo.path,
-        &["config", "--local", "--get-all", "remote.origin.url"],
-    )?;
+    let origin = stored_origin(repo)?;
     let forge = &ctx.cfg.forges[&repo.forge];
     let expected = repo.remote_path(forge, true);
     let bare = expected.strip_suffix(".git").unwrap_or(&expected);
@@ -406,14 +497,44 @@ fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<(
                 })
             })
     });
-    ensure!(
-        requested,
-        "Origin at {} does not match {}. The forge may have renamed the repository. \
-         The checkout stays there with the origin it was cloned from",
-        repo.path.display(),
-        repo.qualified()
-    );
+    ensure!(requested, mismatch(repo));
     Ok(())
+}
+
+fn mismatch(repo: &Repo) -> String {
+    let path = repo.path.display();
+    format!("Origin at {path} does not match {}", repo.qualified())
+}
+
+/// The error for a finished clone whose origin was refused.
+fn refused_clone(ctx: &Loaded, repo: &Repo, reason: anyhow::Error) -> anyhow::Error {
+    if !is_checkout(&repo.path) {
+        return reason;
+    }
+    let name = stored_origin(repo)
+        .ok()
+        .and_then(|origin| Address::parse(std::str::from_utf8(&origin).ok()?.trim_end()))
+        .and_then(|address| {
+            layout::resolve_remote(ctx, &address.to_string(), Some(&repo.forge)).ok()
+        })
+        .filter(|other| other.identity(ctx) != repo.identity(ctx))
+        .map(|other| {
+            let name = other.qualified();
+            format!(" The forge may have renamed the repository to {name}.")
+        });
+    anyhow!(
+        "{reason:#}.{} The checkout stays at {}",
+        name.unwrap_or_default(),
+        repo.path.display()
+    )
+}
+
+/// The value in the config, since get-url expands insteadOf rules.
+fn stored_origin(repo: &Repo) -> Result<Vec<u8>> {
+    checkout_bytes(
+        &repo.path,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+    )
 }
 
 pub fn alias_prefix(input: &str) -> Result<String> {
@@ -450,35 +571,133 @@ pub struct Checkout {
 }
 
 /// How a clone shares the terminal with the rest of its batch.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum CloneIo<'a> {
     /// The only clone running: progress and questions go to the terminal.
     Terminal,
     /// One of several: output is held until the clone ends, questions fail it.
     /// Carries the SSH program for users who configured none.
-    Captured(Option<&'a Path>),
+    Captured(&'a BatchSsh),
 }
 
 /// Git resolves GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH. Only Git can
 /// look up core.sshCommand, since an includeIf may match the new repository alone.
 /// So the non-interactive default takes the last place, which holds a program
 /// without options. The name tells Git that it accepts OpenSSH options.
-fn batch_ssh() -> Option<(tempfile::TempDir, PathBuf)> {
-    use std::os::unix::fs::PermissionsExt;
-    if std::env::var_os("GIT_SSH").is_some() {
-        return None;
+#[derive(Default)]
+pub struct BatchSsh {
+    program: Option<(tempfile::TempDir, PathBuf)>,
+    /// Why there is no program, until a clone has reported it.
+    problem: std::sync::Mutex<Option<anyhow::Error>>,
+}
+
+impl BatchSsh {
+    fn new() -> Self {
+        if std::env::var_os("GIT_SSH").is_some() {
+            return Self::default();
+        }
+        match platform::ssh_program(BATCH_SSH) {
+            Ok(program) => Self {
+                program,
+                ..Self::default()
+            },
+            Err(e) => Self {
+                problem: Some(e).into(),
+                ..Self::default()
+            },
+        }
     }
-    // Created private: with a permissive umask, others could replace the program.
-    let dir = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .ok()?;
-    let program = dir.path().join("ssh");
-    let script = format!("#!/bin/sh\n[ $# -gt 0 ] || exit 0\nexec {BATCH_SSH} \"$@\"\n");
-    fs::write(&program, script).ok()?;
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).ok()?;
-    // Temporary directories may forbid execution. Plain ssh still works then.
-    success(Command::new(&program).output()).then_some((dir, program))
+
+    fn program(&self) -> Option<&Path> {
+        self.program.as_ref().map(|(_, program)| program.as_path())
+    }
+
+    /// Say once that a clone has no timeout, if it depends on the missing program.
+    fn warn(&self, uses_ssh: impl Fn() -> bool) {
+        let mut problem = self.problem.lock().unwrap();
+        if problem.is_some()
+            && uses_ssh()
+            && !own_ssh_command()
+            && let Some(e) = problem.take()
+        {
+            let message = format!("parallel SSH clones have no connect timeout. {e:#}");
+            Mark::Warning.labelled("Warning:", message);
+        }
+    }
+}
+
+/// Git with the settings that a new repository gets, not those of the current one.
+fn outside_git(args: &[&str]) -> Option<String> {
+    let mut cmd = tool("git");
+    // Who can create this folder can also change the Git settings of the user. The folder
+    // around it has to exist, or Git fails on an includeIf.
+    let missing = crate::config::home().ok()?.join(".forgemap-no-repository");
+    cmd.env("GIT_DIR", missing);
+    let out = cmd.args(args).output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    out.status.success().then_some(text)
+}
+
+/// Whether Git connects through SSH for a clone target, which can be a plain slug.
+fn uses_ssh(f: &Forge, target: &str) -> bool {
+    let mut url = target.to_owned();
+    if !target.contains(':') {
+        let host = if f.kind == "gitlab" { "--host" } else { "-h" };
+        let asks_for_ssh = || {
+            let protocol = forge_command(f).and_then(|mut cmd| {
+                cmd.args(["config", "get", "git_protocol", host, &f.host]);
+                Ok(cmd.output()?)
+            });
+            protocol.is_ok_and(|out| out.stdout.trim_ascii() == b"ssh")
+        };
+        // A Gitea clone already asked gt, and gets a slug only for HTTPS.
+        url = if f.kind != "gitea" && asks_for_ssh() {
+            format!("git@{}:{target}.git", f.host)
+        } else {
+            format!("https://{}/{target}.git", f.host)
+        };
+    }
+    // `insteadOf` can turn the address into another one.
+    let url = outside_git(&["ls-remote", "--get-url", "--", &url]).unwrap_or(url);
+    match url.split_once("://") {
+        Some((scheme, _)) => scheme.contains("ssh"),
+        // One letter before the colon is a drive.
+        None => url
+            .split('/')
+            .next()
+            .and_then(|host| host.find(':'))
+            .is_some_and(|end| end > 1),
+    }
+}
+
+/// Whether the user has an SSH command, also one for some folders only.
+fn own_ssh_command() -> bool {
+    const KEY: &str = "core.sshCommand";
+    if std::env::var_os("GIT_SSH_COMMAND").is_some() || outside_git(&["config", KEY]).is_some() {
+        return true;
+    }
+    let conditional = [
+        "config",
+        "--includes",
+        "--show-origin",
+        "-z",
+        "--type=path",
+        "--get-regexp",
+        r"^includeif\..*\.path$",
+    ];
+    let found = outside_git(&conditional).unwrap_or_default();
+    let fields: Vec<_> = found.split('\0').collect();
+    fields.as_chunks::<2>().0.iter().any(|entry| {
+        let origin = Path::new(entry[0].trim_start_matches("file:"));
+        let file = entry[1].split_once('\n').map(|(_, path)| path);
+        // A relative path starts at the file that names it.
+        let file = file.map(|path| origin.with_file_name("").join(path));
+        file.is_some_and(|file| {
+            file.to_str().is_some_and(|file| {
+                outside_git(&["config", "--includes", "--file", file, KEY]).is_some()
+            })
+        })
+    })
 }
 
 /// Make every question fail. Parallel clones cannot share one terminal.
@@ -513,7 +732,7 @@ fn needed_prompt(output: &str) -> bool {
 }
 
 fn captured_clone(cmd: &mut Command, label: &str, ssh: Option<&Path>) -> Result<()> {
-    eprintln!("Cloning {label}");
+    Mark::Info.say(format!("Cloning {}", printable(label)));
     let (success, output) = captured(cmd, label, ssh)?;
     ensure!(
         success || !needed_prompt(&output),
@@ -584,7 +803,7 @@ fn terminal_clone(cmd: &mut Command, repo: &Repo, branch: Option<&str>) -> Resul
 /// `git clone --branch` also accepts a tag and detaches HEAD. Remove that fresh clone.
 fn require_branch(repo: &Repo, branch: &str) -> Result<()> {
     if checkout_git(&repo.path, &["rev-parse", "--symbolic-full-name", "HEAD"])? == "HEAD" {
-        fs::remove_dir_all(&repo.path)
+        platform::remove_tree(&repo.path)
             .with_context(|| format!("Cannot remove {}", repo.path.display()))?;
         bail!("{branch} is not a branch of {}", repo.qualified());
     }
@@ -604,14 +823,14 @@ fn fetch_submodules(repo: &Repo, io: CloneIo) -> Result<()> {
             .stdout(Stdio::from(std::io::stderr()))
             .status()?
             .success(),
-        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh)?.0,
+        CloneIo::Captured(ssh) => captured(&mut cmd, &label, ssh.program())?.0,
     };
     ensure!(
         fetched,
         "Cannot fetch the submodules of {label}. The checkout stays at {}. \
-         To retry, run: git -C '{}' {}",
+         To retry, run: git -C {} {}",
         repo.path.display(),
-        repo.path.display().to_string().replace('\'', r"'\''"),
+        platform::quoted(&repo.path),
         ARGS.join(" ")
     );
     Ok(())
@@ -658,15 +877,19 @@ pub fn clone_one(
         if verify_path {
             verify_clone_path(ctx, &r)?;
         }
-        eprintln!("Already cloned at {}", r.path.display());
+        let path = printable(&r.path.to_string_lossy());
+        Mark::Info.say(format!("Already cloned at {path}"));
         if let Some(branch) = branch {
-            eprintln!("The branch was not switched to {branch}");
+            Mark::Info.say(format!(
+                "The branch was not switched to {}",
+                printable(branch)
+            ));
         }
         if submodules {
-            eprintln!("The submodules were not fetched");
+            Mark::Info.say("The submodules were not fetched");
         }
         if let Some((name, _)) = size {
-            eprintln!("The existing clone was not made {name}");
+            Mark::Info.say(format!("The existing clone was not made {name}"));
         }
         return Ok(Checkout {
             repo: r,
@@ -683,14 +906,27 @@ pub fn clone_one(
         .map(|p| format!("{p}{}", r.remote_path(f, true)));
     let mut c = forge_command(f)?;
     let mut sources = Vec::new();
+    let mut announced = None;
+    let gitea = f.kind == "gitea";
     let target = if let Some(prefix) = &prefix {
         let target;
         (target, sources) = alias_clone_target(&mut c, f, prefix, &r)?;
         target
     } else {
+        let protocol = match protocol {
+            None if gitea && gitea::prefers_ssh(f)? => Some("ssh"),
+            protocol => protocol,
+        };
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
             None if !f.uses_git() => r.slug(),
+            Some("ssh") if gitea => {
+                // Given an SSH address, gt asks the server for it again and uses the second
+                // answer. So gt gets the web address, and Git the SSH address checked here.
+                let addresses = gitea::addresses(ctx, &r)?;
+                replace_urls(&mut c, &addresses.ssh, std::slice::from_ref(&addresses.web))?;
+                announced.insert(addresses).web.clone()
+            }
             Some("ssh") | None => format!("git@{}:{}", f.ssh_host(), r.remote_path(f, true)),
             _ => bail!("Invalid clone protocol"),
         }
@@ -700,7 +936,14 @@ pub fn clone_one(
         c.arg("repo");
     }
     c.arg("clone").arg(&target).arg(&r.path);
-    // gh and glab hand everything after -- to git clone.
+    if gitea {
+        // With a parent, gt would make the default branch of a fork track the parent.
+        c.arg("--no-upstream");
+        if matches!(io, CloneIo::Captured(_)) {
+            c.arg("--no-input");
+        }
+    }
+    // The forge CLIs hand everything after -- to git clone.
     if !f.uses_git() && (branch.is_some() || size.is_some()) {
         c.arg("--");
     }
@@ -713,7 +956,10 @@ pub fn clone_one(
     }
     let cloned = match io {
         CloneIo::Terminal => terminal_clone(&mut c, &r, branch),
-        CloneIo::Captured(ssh) => captured_clone(&mut c, &r.qualified(), ssh),
+        CloneIo::Captured(ssh) => {
+            ssh.warn(|| ssh_alias.is_some() || announced.is_some() || uses_ssh(f, &target));
+            captured_clone(&mut c, &r.qualified(), ssh.program())
+        }
     };
     // Other clones of a batch may need the same folders, but a branch is for one clone.
     if cloned.is_err() && branch.is_some() {
@@ -724,16 +970,36 @@ pub fn clone_one(
     }
     cloned?;
     layout::invalidate()?;
-    if let Some(url) = alias_url
-        && url != target
-    {
-        verify_alias_clone(ctx, &r, &sources)?;
-        checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
-    }
-    eprintln!("Cloned {}", r.qualified());
-    if verify_path || submodules {
-        verify_clone_path(ctx, &r)?;
-    }
+    let verify = || -> Result<()> {
+        if let Some(url) = alias_url
+            && url != target
+        {
+            verify_alias_clone(ctx, &r, &sources)?;
+            checkout_git(&r.path, &["remote", "set-url", "origin", &url])?;
+        } else if let Some(addresses) = announced {
+            ensure!(
+                stored_origin(&r)?.strip_suffix(b"\n") == Some(addresses.web.as_bytes()),
+                "{} changed the address of {} during the clone",
+                f.host,
+                r.qualified()
+            );
+            checkout_git(&r.path, &["remote", "set-url", "origin", &addresses.ssh])?;
+        } else if gitea {
+            // The server chose the address that gt cloned from.
+            let origin = String::from_utf8(stored_origin(&r)?)?;
+            let address = Address::parse(origin.trim_end_matches('\n'));
+            ensure!(
+                address.is_some_and(|address| belongs_to(ctx, &r, &address)),
+                mismatch(&r)
+            );
+        }
+        if verify_path || submodules || gitea {
+            verify_clone_path(ctx, &r)?;
+        }
+        Ok(())
+    };
+    verify().map_err(|reason| refused_clone(ctx, &r, reason))?;
+    Mark::Success.say(format!("Cloned {}", printable(&r.qualified())));
     if submodules {
         fetch_submodules(&r, io)?;
     }
@@ -827,8 +1093,8 @@ pub fn clone_batch(
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
-        ssh = batch_ssh();
-        CloneIo::Captured(ssh.as_ref().map(|(_, program)| program.as_path()))
+        ssh = BatchSsh::new();
+        CloneIo::Captured(&ssh)
     };
     let targets: Vec<_> = slugs
         .iter()
@@ -850,9 +1116,12 @@ pub fn clone_batch(
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
                     match &targets[i] {
-                        _ if mode == CloneMode::Single => eprintln!("{e}"),
-                        Some(repo) => eprintln!("{}: {e}", repo.qualified()),
-                        None => eprintln!("Repository argument {}: {e}", i + 1),
+                        _ if mode == CloneMode::Single => Mark::Error.say(e),
+                        Some(repo) => {
+                            let name = printable(&repo.qualified());
+                            Mark::Error.say(format!("{name}: {e}"));
+                        }
+                        None => Mark::Error.say(format!("Repository argument {}: {e}", i + 1)),
                     }
                 }
                 (i, result)
@@ -945,71 +1214,93 @@ pub fn status(r: &Repo) -> Result<Value> {
 pub fn rows(ctx: &Loaded, a: &ArgMatches) -> Result<Vec<Repo>> {
     crate::tags::select(layout::cached(ctx, a)?, a, strarg(a, "query"))
 }
-pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let mut results = vec![];
-    let mut pretty = vec![];
-    let mut has_dirty = false;
-    let mut inspection_failed = false;
-    let repos = rows(ctx, a)?;
-    let states = parallel(&repos, 16, status);
-    for (r, s) in repos.into_iter().zip(states) {
-        let s = match s {
-            Ok(state) => state,
-            Err(error) => {
-                inspection_failed = true;
-                let message = error.to_string();
-                let mut row = r.report(&r.path);
-                row["status"] = json!(null);
-                row["error"] = json!(message);
-                results.push(row);
-                let line = format!("{}  {message}", r.name);
-                pretty.push((r, line));
-                continue;
-            }
-        };
-        has_dirty |= s["dirty"] == true;
-        let mut line = vec![r.name.clone()];
-        let arrows = [("↑", "ahead"), ("↓", "behind")]
-            .into_iter()
-            .filter_map(|(arrow, k)| match s[k].as_u64() {
-                Some(0) => None,
-                Some(v) => Some(format!("{arrow}{v}")),
-                None => Some(format!("{arrow}?")),
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !arrows.is_empty() {
-            line.push(arrows)
+/// The status of a checkout in one line.
+pub fn summary(name: Style, path: &Path, state: &Result<Value>) -> String {
+    let mut line = vec![out(name, folder(path))];
+    let s = match state {
+        Ok(state) => state,
+        Err(error) => {
+            line.push(out(color::BAD, error));
+            return line.join("  ");
         }
-        line.push(if s["dirty"] == true { "●" } else { "✓" }.into());
-        if s["stashes"] != 0 {
-            line.push(format!("⚑{}", s["stashes"]));
-        }
-        line.push(s["branch"].as_str().unwrap().into());
-        if let Some(sha) = s["lastCommit"]["sha"].as_str() {
-            line.push(format!(
-                "{sha} {}",
-                s["lastCommit"]["relativeDate"].as_str().unwrap()
-            ));
-        }
-        let mut row = r.report(&r.path);
-        row["status"] = s;
-        row["error"] = json!(null);
-        results.push(row);
-        pretty.push((r, line.join("  ")));
+    };
+    let arrows = [("↑", "ahead"), ("↓", "behind")]
+        .into_iter()
+        .filter_map(|(arrow, k)| match s[k].as_u64() {
+            Some(0) => None,
+            Some(v) => Some(out(color::DIVERGED, format!("{arrow}{v}"))),
+            None => Some(out(color::DIM, format!("{arrow}?"))),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !arrows.is_empty() {
+        line.push(arrows)
     }
-    match strarg(a, "format").unwrap_or("pretty") {
-        "json" | "yaml" => crate::output::report(a, json!(results)),
-        "pretty" => {
-            if pretty.is_empty() {
-                eprintln!("No repos to report on.")
-            } else {
-                layout::tree(&pretty)
+    line.push(if s["dirty"] == true {
+        out(color::WARN, "●")
+    } else {
+        out(color::GOOD, "✓")
+    });
+    if s["stashes"] != 0 {
+        line.push(out(color::WARN, format!("⚑{}", s["stashes"])));
+    }
+    line.push(out(color::PLAIN, s["branch"].as_str().unwrap()));
+    if let Some(sha) = s["lastCommit"]["sha"].as_str() {
+        let date = s["lastCommit"]["relativeDate"].as_str().unwrap();
+        line.push(out(color::DIM, format!("{sha} {date}")));
+    }
+    line.join("  ")
+}
+
+pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let format = strarg(a, "format").unwrap_or("pretty");
+    ensure!(
+        matches!(format, "pretty" | "json" | "yaml"),
+        "Invalid status format"
+    );
+    let repos = layout::cached(ctx, a)?;
+    let projects = Projects::read(&repos);
+    let (mut repos, covered) = projects.select(repos, a, strarg(a, "query"))?;
+    let mut states = parallel(&repos, 16, status);
+    // A project that Git cannot use does not stand for its worktrees.
+    let failed = |worktree: &Repo| {
+        let main = projects.project(worktree);
+        let is_main =
+            |repo: &Repo| main.is_some_and(|m| m.forge == repo.forge && m.path == repo.path);
+        let mut rows = repos.iter().zip(&states);
+        rows.any(|(repo, state)| state.is_err() && is_main(repo))
+    };
+    let uncovered: Vec<_> = covered.into_iter().filter(failed).collect();
+    states.extend(parallel(&uncovered, 16, status));
+    repos.extend(uncovered);
+    let has_dirty = states.iter().flatten().any(|s| s["dirty"] == true);
+    let inspection_failed = states.iter().any(Result::is_err);
+    if format != "pretty" {
+        let row = |(r, s): (&Repo, Result<Value>)| {
+            let mut row = r.report(&r.path);
+            row["error"] = json!(s.as_ref().err().map(ToString::to_string));
+            row["status"] = json!(s.ok());
+            row
+        };
+        let rows: Vec<_> = repos.iter().zip(states).map(row).collect();
+        crate::output::report(a, json!(rows))?;
+    } else if repos.is_empty() {
+        Mark::Info.say("No repos to report on.");
+    } else {
+        let row = |(r, s): (&Repo, &Result<Value>)| {
+            let origin = projects.origin(r);
+            let name = match origin {
+                Some(_) => color::WORKTREE,
+                None => color::NAME,
+            };
+            let mut line = summary(name, &r.path, s);
+            if let Some(note) = origin.or_else(|| projects.hidden(r, &repos)) {
+                line += &format!("  {}", out(color::WORKTREE, note));
             }
-            Ok(())
-        }
-        _ => bail!("Invalid status format"),
-    }?;
+            tree::Row::new(r, line)
+        };
+        tree::print(&repos.iter().zip(&states).map(row).collect::<Vec<_>>());
+    }
     ensure!(
         !inspection_failed,
         "Unable to inspect all selected repositories"
@@ -1089,21 +1380,22 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                         json!({"slug":slug,"action":"skip","reason":reason,"dryRun":dry_run}),
                     );
                 } else if dry_run {
-                    println!("Would skip {slug} ({reason})");
+                    println!("Would skip {} ({reason})", printable(&slug));
                 } else {
-                    eprintln!("{slug} — skipped ({reason})");
+                    let name = printable(&slug);
+                    Mark::Warning.say(format!("{name} — skipped ({reason})"));
                 }
             }
             Ok(Synced::Ran(action)) => {
                 if crate::output::structured(a) {
                     report.push(json!({"slug":slug,"action":action,"dryRun":dry_run}));
                 } else if dry_run {
-                    println!("Would {action} {slug}");
+                    println!("Would {action} {}", printable(&slug));
                 }
             }
             Err(error) => {
                 failed = true;
-                eprintln!("{error}");
+                Mark::Error.say(printable(&error.to_string()));
                 report.push(json!({"slug":slug,"error":error.to_string()}));
             }
         }
@@ -1114,4 +1406,51 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
 }
 pub fn success(r: std::io::Result<Output>) -> bool {
     r.is_ok_and(|o| o.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_read_outside_of_every_repository() {
+        assert!(outside_git(&["rev-parse", "--git-dir"]).is_none());
+        let url = "https://git.example/team/api";
+        let found = outside_git(&["-c", "a.b=c", "ls-remote", "--get-url", "--", url]);
+        assert_eq!(found.unwrap().trim(), url);
+        let conditional = "includeIf.gitdir:/none/.path=/none/config";
+        let found = outside_git(&["-c", conditional, "ls-remote", "--get-url", "--", url]);
+        assert_eq!(found.unwrap().trim(), url);
+        assert_eq!(
+            outside_git(&["-c", "a.b=c", "config", "a.b"])
+                .unwrap()
+                .trim(),
+            "c"
+        );
+    }
+
+    #[test]
+    fn a_timeout_also_ends_the_programs_that_a_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = if cfg!(windows) {
+            "cmd /c \"echo.> started & ping -n 4 127.0.0.1 > nul & echo.> finished\""
+        } else {
+            "(touch started; sleep 3; touch finished) & wait"
+        };
+        let mut command = if cfg!(windows) {
+            let script_file = dir.path().join("run.cmd");
+            fs::write(&script_file, script).unwrap();
+            Command::new(script_file)
+        } else {
+            let mut shell = Command::new("sh");
+            shell.args(["-c", script]);
+            shell
+        };
+        let limit = std::time::Duration::from_millis(1500);
+        let error = output_within(command.current_dir(dir.path()), limit).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(dir.path().join("started").exists());
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!dir.path().join("finished").exists());
+    }
 }

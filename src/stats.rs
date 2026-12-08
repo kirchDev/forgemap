@@ -1,23 +1,24 @@
 use crate::{
+    color::{self, Mark, out},
     config::{Loaded, strarg},
     git,
     layout::{self, Repo},
-    output,
+    output::{self, printable},
+    platform, tree,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ArgMatches;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 /// The allocated space below a checkout. One unreadable entry makes the whole size unknown.
 fn disk_usage(root: &Path) -> Result<u64> {
     let unreadable = |path: &Path| format!("Cannot read {}", path.display());
-    // st_blocks counts 512-byte units whatever the block size of the filesystem.
-    let mut blocks = root
+    let (mut bytes, _) = root
         .symlink_metadata()
-        .with_context(|| unreadable(root))?
-        .blocks();
+        .and_then(|meta| platform::usage(root, &meta))
+        .with_context(|| unreadable(root))?;
     let mut links = HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -28,19 +29,23 @@ fn disk_usage(root: &Path) -> Result<u64> {
         };
         for entry in entries {
             let entry = entry.with_context(|| unreadable(&dir))?;
-            let meta = match entry.metadata() {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                meta => meta.with_context(|| unreadable(&entry.path()))?,
+            let usage = |meta: fs::Metadata| {
+                let (size, link) = platform::usage(&entry.path(), &meta)?;
+                Ok((meta.is_dir(), size, link))
             };
-            if meta.is_dir() {
+            let (is_dir, size, link) = match entry.metadata().and_then(usage) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                usage => usage.with_context(|| unreadable(&entry.path()))?,
+            };
+            if is_dir {
                 pending.push(entry.path());
-            } else if meta.nlink() > 1 && !links.insert((meta.dev(), meta.ino())) {
+            } else if link.is_some_and(|link| !links.insert(link)) {
                 continue;
             }
-            blocks += meta.blocks();
+            bytes += size;
         }
     }
-    Ok(blocks * 512)
+    Ok(bytes)
 }
 
 fn human(bytes: Option<u64>) -> String {
@@ -92,7 +97,11 @@ impl Total {
                 "repositories"
             },
             human(self.bytes()),
-            if self.incomplete { " (incomplete)" } else { "" }
+            if self.incomplete {
+                format!(" {}", out(color::WARN, "(incomplete)"))
+            } else {
+                String::new()
+            }
         )
     }
     fn report(&self) -> Value {
@@ -137,7 +146,8 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         namespace.repos.push((repo, size));
     }
     for folder in &scan.unreadable {
-        eprintln!("Cannot read {}: {}", folder.path.display(), folder.error);
+        let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
+        Mark::Error.say(printable(&line));
         total.incomplete = true;
         let forge = forges.entry(folder.forge.clone()).or_default();
         forge.total.incomplete = true;
@@ -158,9 +168,9 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if output::structured(a) {
         output::report(a, report(&total, &forges, &scan.unreadable))?;
     } else if total.repositories == 0 && !total.incomplete {
-        eprintln!("No repos to report on.");
+        Mark::Info.say("No repos to report on.");
     } else {
-        print(&total, forges);
+        print(&total, &forges);
     }
     ensure!(
         !total.incomplete,
@@ -209,24 +219,29 @@ fn report(
     out
 }
 
-fn print(total: &Total, forges: IndexMap<String, ForgeStats>) {
-    let mut lines = vec![];
-    for (alias, forge) in forges {
-        for (owner, namespace) in forge.namespaces {
-            for (mut repo, size) in namespace.repos {
-                let mut line = format!("{}  {}", repo.name, human(size.as_ref().ok().copied()));
+fn print(total: &Total, forges: &IndexMap<String, ForgeStats>) {
+    let mut rows = vec![];
+    for forge in forges.values() {
+        for namespace in forge.namespaces.values() {
+            for (repo, size) in &namespace.repos {
+                let mut line = format!(
+                    "{}  {}",
+                    out(color::NAME, &repo.name),
+                    human(size.as_ref().ok().copied())
+                );
                 if let Err(error) = size {
-                    line += &format!("  {error:#}");
+                    line += &format!("  {}", out(color::BAD, format!("{error:#}")));
                 }
-                // The tree prints its group names as they are, so they carry the totals.
-                repo.forge = format!("{alias}  {}", forge.total.label());
-                repo.owner = format!("{owner}  {}", namespace.total.label());
-                lines.push((repo, line));
+                let mut row = tree::Row::new(repo, line);
+                // Every row of a group carries the same totals, so they stay one group.
+                row.forge += &format!("  {}", forge.total.label());
+                row.owner += &format!("  {}", namespace.total.label());
+                rows.push(row);
             }
         }
     }
-    if !lines.is_empty() {
-        layout::tree(&lines);
+    if !rows.is_empty() {
+        tree::print(&rows);
     }
-    println!("  Total  {}", total.label());
+    println!("  {}  {}", out(color::NAME, "Total"), total.label());
 }
