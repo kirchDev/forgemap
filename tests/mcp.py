@@ -3,7 +3,9 @@
 import json
 import os
 import queue
+import shutil
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -27,10 +29,10 @@ def change(destructive, idempotent, open_world):
 class Client:
     """Reads everything the server writes, and fails on a line that is not a message."""
 
-    def __init__(self, test, *args, cwd=None):
+    def __init__(self, test, *args, cwd=None, program=None):
         self.test = test
         self.process = subprocess.Popen(
-            [os.environ["FORGEMAP_FIXTURE_BINARY"], "mcp", *args], env=test.env, cwd=cwd or test.root,
+            [program or os.environ["FORGEMAP_FIXTURE_BINARY"], "mcp", *args], env=test.env, cwd=cwd or test.root,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.messages = queue.Queue()
@@ -550,12 +552,23 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.assertEqual(self.started(), ["team/r0"])
 
     def test_a_started_change_is_finished_without_an_answer(self):
+        # Windows and Linux refuse to write to a program while one of its processes runs.
+        program = self.root / "forgemap-copy.exe"
+        shutil.copy(os.environ["FORGEMAP_FIXTURE_BINARY"], program)
+
+        def ended():
+            try:
+                program.open("r+b").close()
+            except OSError:
+                return False
+            return True
+
         for end in ("cancel", "close", "kill"):
             with self.subTest(end=end):
                 for name in ("started", "go"):
                     (self.root / name).unlink(missing_ok=True)
                 self.slow_clone()
-                client = self.client()
+                client = self.client(program=program)
                 call = client.start("clone_repository", repository=f"team/{end}")
                 client.start("clone_repository", repository="team/waiting")
                 self.wait_for(self.started)
@@ -570,6 +583,8 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
                 else:
                     client.process.kill()
                     client.process.wait()
+                if sys.platform != "darwin":
+                    self.assertFalse(ended())
                 (self.root / "go").touch()
                 path = self.root / "comGithub/team" / end
                 self.wait_for(lambda: (path / ".git/config").exists()
@@ -578,6 +593,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
                     client.silent()
                 if end != "kill":
                     client.close()
+                self.wait_for(ended)
                 self.assertEqual(self.started(), [f"team/{end}"])
 
     def test_a_cancelled_search_leaves_no_process(self):
