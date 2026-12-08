@@ -633,9 +633,53 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.git(repo, "fetch", "-q")
         self.git(origin, "branch", "-D", "x")
         self.git(origin, "branch", "x/y")
-        self.assertIn("Run sync without --no-prune", self.client().fail("fetch_repositories"))
+        self.assertIn("git remote prune --dry-run", self.client().fail("fetch_repositories"))
         self.cli("sync")
         self.assertIn("origin/x/y", self.git(repo, "branch", "-r"))
+
+    def test_words_of_a_remote_do_not_explain_a_fetch(self):
+        origin = self.repo("origin/team/app")
+        repo = self.repo("comGithub/team/app")
+        self.git(repo, "remote", "add", "origin", origin.as_uri())
+        for line, end in (("try running 'git remote prune origin'", '/usr/bin/git "$@"'),
+                          ("remote: try running 'git remote prune origin'", "exit 1")):
+            with self.subTest(end=end):
+                self.tool("git", f"""
+case " $* " in *" fetch "*) echo "{line}" >&2; {end}; exit;; esac
+exec /usr/bin/git "$@" """)
+                out = self.cli("sync", "--no-prune", code=int(end == "exit 1"))
+                self.assertNotIn("prune", out.stderr)
+        self.assertIn("origin/main", self.git(repo, "branch", "-r"))
+
+    def test_fetch_skips_repositories_with_old_remote_files(self):
+        self.env["FORGEMAP_CACHE_TTL_MS"] = "0"
+        origin = self.repo("origin/team/app")
+        client = self.client()
+        for folder, text in (("remotes", f"URL: {origin.as_uri()}\nPull: +refs/heads/main:refs/heads/topic\n"),
+                             ("branches", f"{origin.as_uri()}\n")):
+            with self.subTest(folder=folder):
+                repo = self.repo(f"comGithub/team/{folder}")
+                self.git(repo, "branch", "topic")
+                self.git(repo, "commit", "--allow-empty", "-qm", "local work")
+                # Not complete, so Git looks for the file.
+                self.git(repo, "config", "remote.topic.prune", "false")
+                old = repo / ".git" / folder
+                old.mkdir(exist_ok=True)
+                row, = json.loads(self.cli("sync", "--skip-mirrors", "--dry-run", "--no-cache", "--format=json",
+                                           f"--query={folder}").stdout)
+                self.assertEqual(row["action"], "fetch")
+                (old / "topic").write_text(text)
+                before = self.git(repo, "for-each-ref")
+                row, = client.report("fetch_repositories", query=f"team/{folder}")
+                self.assertEqual(row["action"], "skip")
+                self.assertIn(".git/remotes or .git/branches", row["reason"])
+                self.assertEqual(self.git(repo, "for-each-ref"), before)
+
+    def test_only_local_reads_can_end_with_the_server(self):
+        for command in (["sync"], ["clone", "team/app"], ["clone", "--list"], ["tag", "add", "x"], ["delete", "team/app"],
+                        ["worktree", "add", "x"], ["create", "team/app"], ["fork", "team/app"], ["move"], ["cleanup"]):
+            self.assertIn("--parent", self.cli(*command, "--parent=1", code=2).stderr)
+        self.cli("--parent=1", "list", code=2)
 
     def test_changes_run_one_after_the_other_next_to_reads(self):
         self.slow_clone()

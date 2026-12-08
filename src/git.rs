@@ -1367,11 +1367,27 @@ enum Synced {
     Skipped(&'static str),
 }
 
-/// Whether a fetch writes only remote-tracking branches, tags and other refs of no branch.
-fn keeps_branches(path: &Path) -> Result<bool> {
+/// Why a fetch could write more than remote-tracking branches, tags and other refs of no branch.
+fn changes_branches(path: &Path) -> Result<Option<&'static str>> {
+    // Remotes from before Git kept them in its config. Most of them name a local branch.
+    let common = crate::worktrees::git_common(path)?;
+    for folder in ["remotes", "branches"] {
+        match fs::read_dir(common.join(folder)) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Ok(Some(
+                        "old files in .git/remotes or .git/branches can let a fetch change local \
+                         branches",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("Cannot read .git/{folder}")),
+        }
+    }
     // --list succeeds without a match, so an error is always a broken config.
     let config = checkout_bytes(path, &["config", "--list", "-z"])?;
-    Ok(config.split(|byte| *byte == 0).all(|entry| {
+    let safe = config.split(|byte| *byte == 0).all(|entry| {
         let entry = String::from_utf8_lossy(entry);
         let Some((key, refspec)) = entry.split_once('\n') else {
             return true;
@@ -1389,7 +1405,8 @@ fn keeps_branches(path: &Path) -> Result<bool> {
             !kind.contains('*')
                 && !["heads", "stash", "bisect", "rewritten", "worktree"].contains(&kind)
         })
-    }))
+    });
+    Ok((!safe).then_some("its Git settings let a fetch change local branches"))
 }
 
 fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
@@ -1414,10 +1431,8 @@ fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
         vec!["fetch", "--all", "--prune"]
     };
     if flag(a, "skip-mirrors") {
-        if !keeps_branches(&repo.path)? {
-            return Ok(Synced::Skipped(
-                "its Git settings let a fetch change local branches",
-            ));
+        if let Some(reason) = changes_branches(&repo.path)? {
+            return Ok(Synced::Skipped(reason));
         }
         // A submodule has settings of its own.
         args.push("--no-recurse-submodules");
@@ -1437,20 +1452,21 @@ fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
             .env("LANGUAGE", "en")
             .args(&args),
     );
-    // Git's own text can contain an address with a password, so only this case is named.
-    let replaced = result.as_ref().is_ok_and(|out| {
-        let text = String::from_utf8_lossy(&out.stderr);
-        flag(a, "no-prune") && text.contains("git remote prune")
-    });
-    ensure!(
-        !replaced,
-        "Failed to sync {slug}: the remote replaced a branch such as x by x/y. Run sync without \
-         --no-prune, which removes the old remote-tracking branch"
-    );
-    ensure!(
-        result.is_ok_and(|o| o.status.success()),
-        "Failed to sync {slug}"
-    );
+    if !result.as_ref().is_ok_and(|out| out.status.success()) {
+        // Git's own text can contain an address with a password, so only this case is named.
+        // The remote can write the same words, so the advice is a command that deletes nothing.
+        let blocked = result.is_ok_and(|out| {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let mut lines = text.lines().filter(|line| !line.starts_with("remote:"));
+            flag(a, "no-prune") && lines.any(|line| line.contains("git remote prune"))
+        });
+        ensure!(
+            !blocked,
+            "Failed to sync {slug}: the remote may have replaced a branch such as x by x/y. \
+             `git remote prune --dry-run <remote>` lists the old remote-tracking branches"
+        );
+        bail!("Failed to sync {slug}");
+    }
     Ok(Synced::Ran(args[0]))
 }
 
