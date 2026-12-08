@@ -16,6 +16,7 @@ mod import;
 mod inspect;
 mod install;
 use forgemap::{layout, output, platform};
+mod mcp;
 mod moves;
 mod open;
 mod profile;
@@ -47,6 +48,9 @@ fn run() -> Result<()> {
         .unwrap_or_else(|error| color::exit(&error, &args));
     color::choose(strarg(&m, "color"));
     let (cmd, a) = m.subcommand().unwrap();
+    if let Ok(Some(parent)) = a.try_get_one("parent") {
+        platform::end_with(*parent);
+    }
     match cmd {
         "profile" => profile::run(&Loaded::load(a)?, a),
         "forge" => {
@@ -95,6 +99,7 @@ fn run() -> Result<()> {
         "open" => open::run(&profile::load(a)?, a),
         "completion" | "shell-init" => shell::run(cmd, a),
         "self-update" => std::process::exit(self_update::run(a)?),
+        "mcp" => mcp::run(a),
         "list" => projects::list(&profile::load(a)?, a),
         "path" if flag(a, "cloned") => output::path(
             a,

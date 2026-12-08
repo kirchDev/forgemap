@@ -53,20 +53,21 @@ pub fn command() -> Command {
         .subcommand(exec())
         .subcommand(fork())
         .subcommand(freeze())
-        .subcommand(grep())
+        .subcommand(grep().arg(parent()))
         .subcommand(import())
         .subcommand(info())
-        .subcommand(list())
+        .subcommand(list().arg(parent()))
+        .subcommand(mcp())
         .subcommand(move_command())
         .subcommand(open())
-        .subcommand(path())
+        .subcommand(path().arg(parent()))
         .subcommand(pick())
         .subcommand(profile())
         .subcommand(restore())
         .subcommand(self_update())
         .subcommand(shell_init())
-        .subcommand(stats())
-        .subcommand(status())
+        .subcommand(stats().arg(parent()))
+        .subcommand(status().arg(parent()))
         .subcommand(sync())
         .subcommand(tag())
         .subcommand(unfreeze())
@@ -121,6 +122,13 @@ fn restore() -> Command {
         )
 }
 
+/// Lets the MCP server end a command. Only for commands that change nothing.
+fn parent() -> Arg {
+    option("parent", "End with this process, which started this one")
+        .hide(true)
+        .value_parser(value_parser!(u32))
+}
+
 fn worktree() -> Command {
     Command::new("worktree")
         .visible_alias("wt")
@@ -133,6 +141,10 @@ fn worktree() -> Command {
                 .arg(option(
                     "base",
                     "Start a new branch at this revision (default HEAD)",
+                ))
+                .arg(option(
+                    "repo",
+                    "Use this cloned repository instead of the current one",
                 )),
         )
         .subcommand(
@@ -368,6 +380,20 @@ fn sync() -> Command {
             "pull",
             "Pull --ff-only instead of fetch. Dirty working trees are skipped.",
         ))
+        .arg(
+            flag(
+                "no-prune",
+                "Keep remote-tracking branches that the remote has deleted",
+            )
+            .conflicts_with("pull"),
+        )
+        .arg(
+            flag(
+                "skip-mirrors",
+                "Skip repositories whose Git settings let a fetch change local branches",
+            )
+            .conflicts_with("pull"),
+        )
         .arg(option(
             "concurrency",
             "Number of parallel workers (default: 4)",
@@ -458,6 +484,11 @@ fn grep() -> Command {
             "Read the pattern as an extended regular expression",
         ))
         .arg(flag("ignore-case", "Match upper and lower case alike"))
+        .arg(
+            option("max-output", "Stop after this many bytes of matches")
+                .hide(true)
+                .value_parser(value_parser!(usize)),
+        )
         .arg(option("concurrency", "Number of repos to search at once").default_value("16"))
         .arg(option("forge", "Restrict to a single forge alias"))
         .arg(
@@ -573,6 +604,24 @@ fn list() -> Command {
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
 }
 
+fn mcp() -> Command {
+    Command::new("mcp")
+        .about("Serve forgemap to a program without a shell, over MCP on stdin and stdout")
+        .long_about(
+            "Serve forgemap to a program without a shell, such as Claude Desktop, over the Model \
+             Context Protocol on stdin and stdout. The program starts this command itself. It can \
+             list, search, clone, create, fork, fetch and tag repositories and add worktrees. It \
+             cannot delete or move repositories, run other commands or change the config. An \
+             agent with a shell should use the CLI and the agent skill instead.",
+        )
+        .arg(
+            option(
+                "config",
+                "Path to the forgemap config (default: the user-level config)",
+            )
+            .value_parser(value_parser!(PathBuf)),
+        )
+}
 fn info() -> Command {
     Command::new("info")
         .about("Describe this installation: version, binary path, node, and resolved config")

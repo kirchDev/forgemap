@@ -153,8 +153,9 @@ fn read_available(pipe: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) -> io::R
 
 /// Collect everything a program writes until it exits. A background process can
 /// hold the pipes open and keep writing, so the end of the streams is not awaited.
+/// A program that writes more than `limit` bytes to stdout is ended.
 /// Files would not do: a program that opens /dev/stdout truncates them.
-pub fn collect(command: &mut Command) -> io::Result<Output> {
+pub fn collect(command: &mut Command, limit: usize) -> io::Result<Output> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -179,6 +180,12 @@ pub fn collect(command: &mut Command) -> io::Result<Output> {
             read_available(&mut out, &mut stdout)?,
             read_available(&mut err, &mut stderr)?,
         ];
+        let status = if status.is_none() && stdout.len() > limit {
+            child.kill()?;
+            Some(child.wait()?)
+        } else {
+            status
+        };
         if let Some(status) = status {
             return Ok(Output {
                 status,
@@ -211,6 +218,12 @@ impl Group {
         command.process_group(0).spawn().map(Self)
     }
 
+    /// For a server without a terminal. A forgemap process that should end with the server
+    /// calls `end_with`.
+    pub fn spawn_hidden(command: &mut Command, _end_with_server: bool) -> io::Result<Self> {
+        Self::spawn(command)
+    }
+
     pub fn kill(mut self) -> io::Result<()> {
         // The unreaped child owns this group, including any ssh/credential helper.
         unsafe {
@@ -219,6 +232,20 @@ impl Group {
         self.0.wait()?;
         Ok(())
     }
+}
+
+/// End this process and everything it started once its parent is gone.
+pub fn end_with(parent: u32) {
+    // Only in a group of its own, as `Group` makes one.
+    if unsafe { libc::getpgrp() } != std::process::id() as i32 {
+        return;
+    }
+    std::thread::spawn(move || {
+        while std::os::unix::process::parent_id() == parent {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        unsafe { libc::kill(0, libc::SIGKILL) };
+    });
 }
 
 /// Let a program outlive this process and its terminal.
