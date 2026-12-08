@@ -207,6 +207,7 @@ forgemap open --print gitlab:org/app      # print the URL, even before cloning
 ```bash
 forgemap sync                        # git fetch --all --prune, 4 in parallel
 forgemap sync --no-prune             # keep remote-tracking branches that the remote deleted
+forgemap sync --skip-mirrors         # skip repositories where a fetch can change local branches
 forgemap sync --dry-run              # list the repositories that would be fetched
 forgemap sync --pull --dry-run       # preview pulls and dirty skips locally
 forgemap sync --pull                 # git pull --ff-only (skips dirty trees)
