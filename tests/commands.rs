@@ -151,7 +151,7 @@ fn a_failed_lookup_names_the_searched_root_and_the_config() {
     };
     let global = native(dir.join(".config/forgemap/forgemap.config.yaml"));
     check(&format!(
-        "No matching repos in {}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}\n",
+        "error: No matching repos in {}\nNo config file was found, so only the current directory was searched. To search the same root from anywhere, set `root` in {}\n",
         dir.display(),
         global.display()
     ));
@@ -160,7 +160,7 @@ fn a_failed_lookup_names_the_searched_root_and_the_config() {
     fs::create_dir_all(global.parent().unwrap()).unwrap();
     fs::write(&global, "root: ~/projects\n").unwrap();
     check(&format!(
-        "No matching repos in {} (config: {})\n",
+        "error: No matching repos in {} (config: {})\n",
         root.display(),
         global.display()
     ));

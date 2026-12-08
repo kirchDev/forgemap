@@ -1,3 +1,5 @@
+use crate::color::{self, Mark};
+use crate::output::printable;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::json;
@@ -87,7 +89,8 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     if outdated != Some(true)
         && (args.get_flag("check") || !args.get_flag("force") || latest == VERSION)
     {
-        println!("forgemap v{VERSION} is up to date (latest: v{latest}).");
+        let line = format!("forgemap v{VERSION} is up to date (latest: v{latest}).");
+        println!("{}", Mark::Success.out(line));
         return Ok(0);
     }
     if install.kind == Kind::Homebrew && outdated != Some(true) {
@@ -124,7 +127,7 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
                 format!("Update with {}", install.manager().unwrap()),
                 "Cancel".into(),
             ];
-            match dialoguer::Select::new()
+            match dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("How do you want to update?")
                 .items(&options)
                 .default(2)
@@ -137,7 +140,7 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
                 Some(1) => {}
                 _ => return Ok(0),
             }
-        } else if !dialoguer::Confirm::new()
+        } else if !dialoguer::Confirm::with_theme(&*color::theme())
             .with_prompt("Install the update?")
             .default(false)
             .interact()?
@@ -151,7 +154,10 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     } else {
         return update_managed(&install, &latest);
     }
-    println!("Updated forgemap to v{latest}.");
+    println!(
+        "{}",
+        Mark::Success.out(format!("Updated forgemap to v{latest}."))
+    );
     Ok(0)
 }
 
@@ -210,7 +216,10 @@ fn update_managed(install: &Install, latest: &str) -> Result<i32> {
         "Expected forgemap {latest}, but {} reports {found}. {hint}",
         launcher.display()
     );
-    println!("Updated forgemap to v{found}.");
+    println!(
+        "{}",
+        Mark::Success.out(format!("Updated forgemap to v{found}."))
+    );
     Ok(0)
 }
 
@@ -332,9 +341,8 @@ fn switch(install: &Install, latest: &str) -> Result<()> {
         "Standalone forgemap {latest} is installed at {}. Check PATH: another launcher remains after {manager} removal.",
         target.display()
     );
-    println!(
-        "Installed standalone forgemap {latest} at {}.",
-        target.display()
-    );
+    let path = printable(&target.to_string_lossy());
+    let line = format!("Installed standalone forgemap {latest} at {path}.");
+    println!("{}", Mark::Success.out(line));
     Ok(())
 }

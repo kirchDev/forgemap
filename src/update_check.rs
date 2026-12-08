@@ -5,7 +5,7 @@
 //! Adapted from kirchDev/gitignore-sync (MIT). The directory is trusted only when it is
 //! this user's alone ([`dir`]); a cache that is not is no cache.
 
-use crate::{install::Install, platform};
+use crate::{color, install::Install, platform};
 use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -181,7 +181,14 @@ pub fn after_run() -> Option<()> {
     {
         return None;
     }
-    let cmd = args.first()?.as_str();
+    let mut words = args.iter().map(String::as_str);
+    let cmd = loop {
+        match words.next()? {
+            "--color" | "--format" => drop(words.next()),
+            word if word.starts_with("--") => {}
+            word => break word,
+        }
+    };
     if cmd == "self-update" {
         return None;
     }
@@ -204,7 +211,8 @@ pub fn after_run() -> Option<()> {
         write(&dir, &c)?;
         let _ = writeln!(
             std::io::stderr(),
-            "ℹ forgemap {} is available (you have {}). Run {cmd}",
+            "{} forgemap {} is available (you have {}). Run {cmd}",
+            color::err(color::INFO, "ℹ"),
             c.latest,
             crate::VERSION
         );

@@ -1,5 +1,6 @@
 //! What forgemap needs from Windows. `unix.rs` has the same functions.
 
+use crate::color::Mark;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
@@ -38,8 +39,8 @@ use windows_sys::Win32::{
     System::{
         Com::CoTaskMemFree,
         Console::{
-            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-            SetConsoleCtrlHandler,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
         },
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -210,6 +211,19 @@ pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
 /// A shell can pass on another case than the one on the disk, or a short name.
 pub fn current_dir() -> io::Result<PathBuf> {
     canonicalize(&env::current_dir()?)
+}
+
+/// Make a console understand escape codes, and tell whether it does. Each stream needs
+/// this on its own, because the other one can lead to a file.
+pub fn enable_escapes(stream: &impl AsRawHandle) -> bool {
+    let console = stream.as_raw_handle();
+    let mut mode = 0;
+    // SAFETY: the handle belongs to an open stream and the buffer has the expected type.
+    unsafe {
+        // The terminal of Git Bash is not a console, and it always understands them.
+        GetConsoleMode(console, &mut mode) == 0
+            || SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
 }
 
 /// Whether the current directory `cwd` is `dir` or below it.
@@ -962,7 +976,10 @@ pub fn ssh_program(command: &str) -> Option<(tempfile::TempDir, PathBuf)> {
         Ok((dir, program))
     };
     create()
-        .inspect_err(|e| eprintln!("Warning: parallel SSH clones have no connect timeout. {e:#}"))
+        .inspect_err(|e| {
+            let message = format!("parallel SSH clones have no connect timeout. {e:#}");
+            Mark::Warning.labelled("Warning:", message);
+        })
         .ok()
 }
 

@@ -5,6 +5,7 @@ use crate::{
     config::{Forge, Loaded},
     git,
     layout::{self, Repo},
+    output::printable,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
@@ -102,7 +103,7 @@ fn answer(out: std::io::Result<Output>) -> Result<Result<Value, Value>> {
 fn failure(error: &Value) -> anyhow::Error {
     anyhow!(
         "gt failed: {}",
-        error["message"].as_str().unwrap_or_default()
+        printable(error["message"].as_str().unwrap_or_default())
     )
 }
 
@@ -124,7 +125,8 @@ pub fn check_slug(slug: &str) -> Result<()> {
             .is_some_and(|(owner, name)| valid(owner) && valid(name))
             && !slug.starts_with('-')
             && !slug.ends_with(".git"),
-        "{slug} is not a Gitea repository. Expected owner/repo"
+        "{} is not a Gitea repository. Expected owner/repo",
+        printable(slug)
     );
     Ok(())
 }
@@ -216,9 +218,11 @@ pub fn login(forge: &Forge) -> Result<String> {
     ensure!(
         account["verified"] == true,
         "{}",
-        account["error"]
-            .as_str()
-            .unwrap_or("Credentials not verified")
+        printable(
+            account["error"]
+                .as_str()
+                .unwrap_or("Credentials not verified")
+        )
     );
     let user = account["user"].as_str().filter(|user| !user.is_empty());
     Ok(user.context("Missing account name")?.to_owned())

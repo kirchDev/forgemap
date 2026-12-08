@@ -1,7 +1,9 @@
 use crate::{
+    color::{self, Mark},
     config::{Loaded, flag, strarg},
     git::{checkout_path, git, look_up},
     layout::{self, Repo},
+    output::printable,
     platform, tags,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -476,7 +478,8 @@ pub fn remove_checkout(
     evaluate_target()?;
     let mut removed = false;
     if flag(a, "dry-run") {
-        eprintln!("Would remove worktree {}", selected.path.display());
+        let path = printable(&selected.path.to_string_lossy());
+        Mark::Info.say(format!("Would remove worktree {path}"));
     } else if confirm(
         a,
         &format!("Type \"yes\" to remove {}", selected.path.display()),
@@ -535,11 +538,11 @@ fn confirm(a: &ArgMatches, prompt: &str) -> Result<bool> {
         return Ok(true);
     }
     if !std::io::stdin().is_terminal() {
-        eprintln!("Aborted — nothing deleted.");
+        Mark::Info.say("Aborted — nothing deleted.");
         return Ok(false);
     }
-    let answer: String = dialoguer::Input::new()
-        .with_prompt(prompt)
+    let answer: String = dialoguer::Input::with_theme(&*color::theme())
+        .with_prompt(printable(prompt))
         .interact_text()?;
     Ok(answer.trim() == "yes")
 }
@@ -554,7 +557,8 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     );
     let e = evaluate(r, None)?.context("Refusing to delete a repository without an origin")?;
     let mut out = crate::output::progress(a);
-    writeln!(out, "{}  {}", e.repo.qualified(), e.repo.path.display())?;
+    let line = format!("{}  {}", e.repo.qualified(), e.repo.path.display());
+    writeln!(out, "{}", printable(&line))?;
     let mut details = e.details();
     if e.unpushed {
         let branches = git(
@@ -597,7 +601,8 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         })
     });
     if !details.is_empty() {
-        writeln!(out, "  worktree and local state: {}", details.join("; "))?;
+        let details = printable(&details.join("; "));
+        writeln!(out, "  worktree and local state: {details}")?;
     }
     writeln!(out)?;
     if let Some(r) = blocker {
@@ -605,7 +610,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let mut deleted = false;
     if flag(a, "dry-run") {
-        eprintln!("Dry run — nothing deleted.");
+        Mark::Info.say("Dry run — nothing deleted.");
     } else if confirm(
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
@@ -675,14 +680,14 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             let flags = if details.is_empty() {
                 String::new()
             } else {
-                format!("  {}", details.join(" "))
+                format!("  {}", printable(&details.join(" ")))
             };
             writeln!(
                 out,
                 "  {}  {}d idle{flags}  {}",
-                e.repo.qualified(),
+                color::progress(a, color::NAME, e.repo.qualified()),
                 (now - e.age) / 86400,
-                e.repo.path.display()
+                color::progress(a, color::DIM, e.repo.path.display())
             )?;
         }
         writeln!(out)?;
@@ -704,9 +709,10 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             }
             writeln!(
                 out,
-                "  {}  {}d idle — {reason}",
-                e.repo.qualified(),
-                (now - e.age) / 86400
+                "  {}  {}d idle — {}",
+                color::progress(a, color::NAME, e.repo.qualified()),
+                (now - e.age) / 86400,
+                printable(&reason)
             )?;
         }
         writeln!(out)?;
@@ -714,7 +720,12 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     if !failures.is_empty() {
         writeln!(out, "{} repo(s) kept (evaluation failed):", failures.len())?;
         for (repo, error) in failures {
-            writeln!(out, "  {} — {error}", repo.qualified())?;
+            writeln!(
+                out,
+                "  {} — {}",
+                color::progress(a, color::NAME, repo.qualified()),
+                printable(&error.to_string())
+            )?;
         }
         writeln!(out)?;
     }
@@ -725,18 +736,15 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if !dirs.is_empty() {
             writeln!(out, "{} empty folder(s) would be removed:", dirs.len())?;
             for p in dirs {
-                writeln!(out, "  {}", p.display())?;
+                writeln!(out, "  {}", printable(&p.to_string_lossy()))?;
             }
             writeln!(out)?;
         }
-        eprintln!(
-            "{}",
-            if candidates.is_empty() {
-                "Nothing to delete."
-            } else {
-                "Dry run — nothing deleted."
-            }
-        );
+        Mark::Info.say(if candidates.is_empty() {
+            "Nothing to delete."
+        } else {
+            "Dry run — nothing deleted."
+        });
         return crate::output::result(a, report);
     }
     if !candidates.is_empty() && !confirm(a, "Type \"yes\" to delete these repositories locally")? {
@@ -748,7 +756,9 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if e.remove(ctx, a, true)? {
             deleted.push(json!(path));
         } else {
-            writeln!(out, "Kept {}: frozen", e.repo.path.display())?;
+            let shown = printable(&e.repo.path.to_string_lossy());
+            let line = format!("Kept {shown}: frozen");
+            writeln!(out, "{}", Mark::Info.progress(a, line))?;
             let kept = report["kept"].as_array_mut().unwrap();
             kept.push(json!({"path":path,"reason":"frozen"}));
         }

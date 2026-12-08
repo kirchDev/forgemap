@@ -1,9 +1,11 @@
 use crate::{
+    color::Mark,
     config::{Forge, Loaded, strarg},
     create::{api, body, decode, encoded, response},
     git, gitea,
     hooks::Hooks,
     layout::{self, Repo},
+    output::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -313,12 +315,13 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     ensure!(
         !gitea || is_fork(&fork, source_id, user)?,
         "Gitea returned {}, which is not a fork of {} in your namespace",
-        remote_slug(&fork)?,
+        printable(remote_slug(&fork)?),
         original.qualified()
     );
     let slug = remote_slug(&fork)?;
     let fork = resolve(ctx, alias, slug)?;
-    eprintln!("Fork of {}: {}", original.qualified(), fork.qualified());
+    let line = format!("Fork of {}: {}", original.qualified(), fork.qualified());
+    Mark::Success.say(printable(&line));
 
     let retry = || {
         format!(

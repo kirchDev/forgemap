@@ -1,4 +1,5 @@
 use crate::{
+    color::Mark,
     config::{Forge, Loaded, bitbucket_host, flag},
     discovery, git,
     layout::{self, Repo},
@@ -137,7 +138,8 @@ fn scan(ctx: &Loaded) -> Result<Vec<Repo>> {
     }
     let layout = layout::scan(ctx)?;
     for folder in &layout.unreadable {
-        eprintln!("Cannot read {}: {}", folder.path.display(), folder.error);
+        let line = format!("Cannot read {}: {}", folder.path.display(), folder.error);
+        Mark::Error.say(printable(&line));
     }
     ensure!(
         layout.unreadable.is_empty(),
@@ -205,7 +207,7 @@ pub fn backup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 entries.entry(key).or_insert(entry);
             }
             Err(e) => {
-                eprintln!("{}: {e:#}", repo.qualified());
+                Mark::Error.say(printable(&format!("{}: {e:#}", repo.qualified())));
                 failed += 1;
             }
         }
@@ -223,7 +225,8 @@ pub fn backup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let text = format!("{}\n", serde_json::to_string_pretty(&backup)?);
     write(file, &text).with_context(|| format!("Cannot write {}", file.display()))?;
     let count = backup.repositories.len();
-    eprintln!("Recorded {count} repositories in {}", file.display());
+    let path = printable(&file.to_string_lossy());
+    Mark::Success.say(format!("Recorded {count} repositories in {path}"));
     crate::output::result(a, json!({"path":file.to_str(),"repositories":count}))
 }
 
@@ -258,13 +261,15 @@ pub fn restore(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 if !cloned.contains(&repo.identity(ctx))
                     && let Err(e) = entry.check_roots(ctx) =>
             {
-                eprintln!("{}/{}: {e:#}", entry.namespace, entry.name);
+                let name = printable(&format!("{}/{}", entry.namespace, entry.name));
+                Mark::Error.say(format!("{name}: {e:#}"));
                 undecided += 1;
             }
             Ok(repo) if seen.insert(repo.identity(ctx)) => repos.push(repo),
             Ok(_) => {}
             Err(e) => {
-                eprintln!("Repository {}: {}", i + 1, printable(&e.to_string()));
+                let error = printable(&e.to_string());
+                Mark::Error.say(format!("Repository {}: {error}", i + 1));
                 invalid += 1;
             }
         }

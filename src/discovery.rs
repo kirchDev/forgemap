@@ -1,6 +1,8 @@
 use crate::{
+    color::{self, Mark},
     config::{Forge, Loaded, flag, strarg},
     git, gitea, layout,
+    output::printable,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -186,7 +188,7 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
                 if selected.is_some() {
                     bail!(message)
                 }
-                eprintln!("Warning: {message}");
+                Mark::Warning.labelled("Warning:", message);
                 incomplete = true;
                 continue;
             }
@@ -203,10 +205,10 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
             let repo = match resolved {
                 Ok(repo) if repo.slug() == item.slug => repo,
                 _ => {
-                    eprintln!(
-                        "Warning: {key} returned an unsupported repository path: {:?}",
-                        item.slug
-                    );
+                    let path = &item.slug;
+                    let message =
+                        format!("{key} returned an unsupported repository path: {path:?}");
+                    Mark::Warning.labelled("Warning:", message);
                     incomplete = true;
                     continue;
                 }
@@ -235,7 +237,8 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
                 Ok(())
             });
             if let Err(error) = check {
-                eprintln!("Skipping {}: {error}", repo.qualified());
+                let name = printable(&repo.qualified());
+                Mark::Warning.say(format!("Skipping {name}: {error}"));
                 return false;
             }
             true
@@ -254,7 +257,7 @@ pub fn choose(
     all: bool,
     yes: bool,
 ) -> Result<Vec<String>> {
-    eprintln!("{} uncloned repositories", repos.len());
+    Mark::Info.say(format!("{} uncloned repositories", repos.len()));
     let slugs: Vec<_> = repos.iter().map(layout::Repo::qualified).collect();
     if slugs.is_empty() {
         return Ok(slugs);
@@ -271,17 +274,17 @@ pub fn choose(
         .collect();
     if all {
         for label in &labels {
-            eprintln!("  {label}");
+            eprintln!("  {}", printable(label));
         }
         let confirmed = yes
-            || dialoguer::Confirm::new()
+            || dialoguer::Confirm::with_theme(&*color::theme())
                 .with_prompt(format!("Clone {} repositories?", slugs.len()))
                 .default(false)
                 .interact()?;
         return Ok(if confirmed { slugs } else { Vec::new() });
     }
 
-    let picked = dialoguer::MultiSelect::new()
+    let picked = dialoguer::MultiSelect::with_theme(&*color::multi_select_theme())
         .with_prompt("Select repositories (Space to toggle, Enter to clone)")
         .items(&labels)
         .interact_opt()?
