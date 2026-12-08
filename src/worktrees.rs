@@ -1,6 +1,6 @@
 use crate::{
     color::{self, Mark, out},
-    config::{Loaded, strarg},
+    config::{Loaded, link_out_of, physical, strarg},
     git::{checkout_bytes, checkout_git, checkout_path, git, pool},
     layout::{self, Repo},
     output::printable,
@@ -129,7 +129,7 @@ fn walk_nested(root: &Path, allowed: &[PathBuf], removal: bool) -> Result<()> {
 }
 
 /// Git may reach these folders through symbolic links.
-fn is_bare(dir: &Path) -> bool {
+pub fn is_bare(dir: &Path) -> bool {
     !dir.join("HEAD").is_dir() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
@@ -473,6 +473,40 @@ fn exclude_dir(repo: &Path, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A worktree leaves the repository only where the config says so.
+fn check_links(repo: &Path, dest: &Path) -> Result<()> {
+    if let Some(link) = link_out_of(repo, dest) {
+        bail!(
+            "Cannot create a worktree at {}: the link {} leads out of the repository. \
+             Remove the link, or set worktrees.dir to the folder that you want",
+            printable(&dest.to_string_lossy()),
+            printable(&link.to_string_lossy())
+        );
+    }
+    Ok(())
+}
+
+/// Git creates the branch first and keeps it if it cannot use the folder.
+fn check_free(dest: &Path) -> Result<()> {
+    let existing = dest
+        .ancestors()
+        .find(|path| path.symlink_metadata().is_ok())
+        .context("Worktree directory has no existing parent")?;
+    ensure!(
+        existing.is_dir(),
+        "Cannot create a worktree at {}: {} is not a folder",
+        printable(&dest.to_string_lossy()),
+        printable(&existing.to_string_lossy())
+    );
+    ensure!(
+        existing != dest || fs::read_dir(dest)?.next().is_none(),
+        "Cannot create a worktree at {}: the folder already exists and is not empty. \
+         Use another branch name, or change worktrees.dir",
+        printable(&dest.to_string_lossy())
+    );
+    Ok(())
+}
+
 fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<PathBuf> {
     let cwd = env::current_dir()?;
     ensure!(
@@ -514,7 +548,10 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         None
     };
     let directory = worktree_dir(ctx, repo)?;
-    ctx.check_placement(&directory.join(branch))?;
+    let configured = directory.join(branch);
+    ctx.check_placement(&configured)?;
+    check_links(&repo.path, &configured)?;
+    check_free(&physical(&configured))?;
     let metadata = git_common(&repo.path)?;
     let ancestor = directory
         .ancestors()
@@ -531,12 +568,8 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         "Cannot create a worktree inside Git metadata"
     );
     let dest = platform::native(directory.join(branch));
-    let parent = dest
-        .ancestors()
-        .find(|p| p.exists())
-        .context("Missing checkout parent")?;
     ensure!(
-        platform::canonicalize(parent)?.starts_with(&directory),
+        link_out_of(&directory, &dest).is_none(),
         "Branch path leaves the configured worktree directory"
     );
     exclude_dir(&platform::canonicalize(&repo.path)?, &directory)?;
@@ -552,6 +585,8 @@ fn add(ctx: &Loaded, repo: &Repo, branch: &str, base: Option<&str>) -> Result<Pa
         .or(start.as_ref())
         .map_or(branch, String::as_str);
     args.extend([OsStr::new("--"), dest.as_os_str(), OsStr::new(reference)]);
+    check_links(&repo.path, &configured)?;
+    check_free(&dest)?;
     checkout_git(&repo.path, &args)?;
     let path = printable(&dest.to_string_lossy());
     Mark::Success.say(format!("Created worktree at {path}"));

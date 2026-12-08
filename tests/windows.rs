@@ -760,21 +760,101 @@ fn profiles_stay_as_they_are_if_a_junction_does_not_work() {
 }
 
 #[test]
-fn parallel_clones_warn_once_if_the_temporary_folder_is_not_private() {
+fn parallel_clones_warn_once_if_ssh_has_no_timeout() {
     let f = Fixture::new();
+    f.tool(
+        "gh",
+        r#"case "$1" in config) echo "$PROTOCOL"; exit ;; esac
+git init -q "$4" && git -C "$4" remote add origin "git@github.com:team/${4##*[/\\]}.git""#,
+    );
     let temp = f.dir.path().join("temp");
     fs::create_dir(&temp).unwrap();
-    for shared in [false, true] {
-        if shared {
-            share(&temp, true);
-        }
+    let mut number = 0;
+    let mut warnings = |protocol: &str, setting: &str, env: &[(&str, &str)]| {
+        number += 1;
+        f.config(&format!(r#"{{"root":"~/code"{setting}}}"#));
         let mut clone = f.forgemap();
         clone.env("TEMP", &temp).env("TMP", &temp);
-        let slugs = ["a", "b"].map(|name| format!("team/{name}{shared}"));
-        let (_, error) = text(clone.arg("clone").args(slugs), 0);
-        let warnings = error.matches("have no connect timeout").count();
-        assert_eq!(warnings, usize::from(shared), "{error}");
+        clone.env("PROTOCOL", protocol).envs(env.iter().copied());
+        let slugs = ["a", "b"].map(|name| format!("team/{name}{number}"));
+        let (_, error) = text(clone.args(["--color=always", "clone"]).args(slugs), 0);
+        let warning = "⚠ Warning:\x1b[0m parallel SSH clones have no connect timeout";
+        error.matches(warning).count()
+    };
+    let ssh = r#","protocol":"ssh""#;
+    let https = r#","protocol":"https""#;
+    assert_eq!(warnings("ssh", ssh, &[]), 0);
+    share(&temp, true);
+    assert_eq!(warnings("https", ssh, &[]), 1);
+    assert_eq!(warnings("ssh", "", &[]), 1);
+    assert_eq!(warnings("https", "", &[]), 0);
+    assert_eq!(warnings("ssh", https, &[]), 0);
+    for name in ["GIT_SSH_COMMAND", "GIT_SSH"] {
+        assert_eq!(warnings("ssh", ssh, &[(name, "ssh")]), 0, "{name}");
     }
+    // A repository in the temporary folder has no influence.
+    let other = temp.join("forgemap-no-repository");
+    f.git(&temp, &["init", "-q", "--bare", "forgemap-no-repository"]);
+    f.git(&other, &["config", "core.sshCommand", "ssh -4"]);
+    assert_eq!(warnings("https", ssh, &[]), 1);
+    // Git can replace the address.
+    let git_config = f.home.join(".gitconfig");
+    for (text, protocol, expected) in [
+        (
+            "[url \"git@github.com:\"]\ninsteadOf = https://github.com/\n",
+            https,
+            1,
+        ),
+        (
+            "[url \"https://github.com/\"]\ninsteadOf = git@github.com:\n",
+            ssh,
+            0,
+        ),
+        ("[core]\nsshCommand = ssh -4\n", ssh, 0),
+        ("[includeIf \"gitdir/i:~/code/\"]\npath = own\n", ssh, 0),
+    ] {
+        fs::write(f.home.join("own"), "[core]\nsshCommand = ssh -4\n").unwrap();
+        fs::write(&git_config, text).unwrap();
+        assert_eq!(warnings("https", protocol, &[]), expected, "{text}");
+    }
+}
+
+#[test]
+fn parallel_gitea_clones_warn_only_if_they_use_ssh() {
+    let f = Fixture::new();
+    f.tool(
+        "gt",
+        r#"case "$*" in
+--version) printf 'gt version 2.1.0\nbuilt with go1.27.4\n' ;;
+*"config get git_protocol"*) echo "{\"git_protocol\":\"$PROTOCOL\"}" ;;
+*"repo view"*) echo "{\"full_name\":\"$6\",\"clone_url\":\"https://git.example/$6.git\",\"ssh_url\":\"ssh://git@git.example:2222/$6.git\",\"empty\":false}" ;;
+*"repo clone"*) git init -q "$6" && git -C "$6" remote add origin "https://git.example/team/${6##*[/\\]}.git" ;;
+*) exit 9 ;;
+esac"#,
+    );
+    let temp = f.dir.path().join("temp");
+    fs::create_dir(&temp).unwrap();
+    share(&temp, true);
+    let mut number = 0;
+    let mut warnings = |protocol: &str, setting: &str| {
+        number += 1;
+        f.config(&format!(
+            r#"{{"root":"~/code"{setting},"defaultForge":"tea","forges":{{"tea":{{"type":"gitea","host":"git.example","dir":"tea","aliases":["work"]}}}}}}"#
+        ));
+        let mut clone = f.forgemap();
+        clone.env("TEMP", &temp).env("TMP", &temp);
+        clone.env("PROTOCOL", protocol);
+        let slugs = ["a", "b"].map(|name| format!("team/{name}{number}"));
+        let (_, error) = text(clone.arg("clone").args(slugs), 0);
+        error.matches("SSH clones have no connect timeout").count()
+    };
+    assert_eq!(warnings("ssh", ""), 1);
+    assert_eq!(warnings("https", ""), 0);
+    assert_eq!(warnings("https", r#","protocol":"ssh""#), 1);
+    assert_eq!(warnings("ssh", r#","protocol":"https""#), 0);
+    let replace = "[url \"git@work:\"]\ninsteadOf = https://git.example/\n";
+    fs::write(f.home.join(".gitconfig"), replace).unwrap();
+    assert_eq!(warnings("https", ""), 1);
 }
 
 #[test]
@@ -971,6 +1051,24 @@ fn project_configs_keep_checkouts_out_of_powershell_folders() {
     shim::link_dir(&dotfiles, &documents.join("PowerShell"));
     refused(&project, "~/Documents/PowerShell");
     refused(&project, "~/dotfiles");
+    // A hidden folder with its own config stays usable as the target.
+    shim::unlink_dir(&documents.join("PowerShell"));
+    let hidden = native(f.home.join(".src"));
+    let inner = hidden.join("shell");
+    fs::create_dir_all(&inner).unwrap();
+    for (target, place) in [(&hidden, "whole"), (&inner, "part")] {
+        shim::link_dir(target, &documents.join("PowerShell"));
+        project_config(&hidden, &format!("./{place}"));
+        clone(&hidden, 0);
+        assert!(hidden.join(place).join("hub/team/api/.git").is_dir());
+        refused(&project, "~/Documents/PowerShell");
+        shim::unlink_dir(&documents.join("PowerShell"));
+    }
+    // A link protects its target before that exists.
+    shim::link_dir(&dotfiles, &documents.join("PowerShell"));
+    fs::remove_dir(&dotfiles).unwrap();
+    refused(&project, "~/dotfiles");
+    assert!(!dotfiles.exists());
     shim::unlink_dir(&documents.join("PowerShell"));
     // So is the place of a missing Documents folder.
     fs::remove_dir(&documents).unwrap();
@@ -985,8 +1083,10 @@ fn project_configs_keep_checkouts_out_of_powershell_folders() {
     assert!(error.contains("the PowerShell folders"), "{error}");
     fs::create_dir(&documents).unwrap();
 
-    // This changes a setting of the user, so it runs only on a machine for tests.
-    if env::var_os("GITHUB_ACTIONS").is_some() {
+    // This changes a setting of the user, so it runs only on a machine that GitHub discards.
+    if env::var_os("GITHUB_ACTIONS").is_some()
+        && env::var_os("RUNNER_ENVIRONMENT").is_some_and(|kind| kind == "github-hosted")
+    {
         let _moved = MovedDocuments::new(&elsewhere);
         let share = through_share(&elsewhere);
         for name in ["PowerShell", "WindowsPowerShell"] {
