@@ -117,6 +117,14 @@ fn registered(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The project `app` for a path below a folder `app.worktrees` next to it.
+fn beside(path: &Path) -> impl Iterator<Item = PathBuf> {
+    path.ancestors().skip(1).filter_map(|folder| {
+        let name = folder.file_name()?.to_str()?.strip_suffix(".worktrees")?;
+        (!name.is_empty()).then(|| folder.with_file_name(name))
+    })
+}
+
 /// What stands for the worktrees of a project that are not shown.
 pub fn hidden(checkout: &Path, shown: usize) -> Option<String> {
     let count = git_dir(checkout).map_or(0, |dir| registered(&dir).len());
@@ -145,6 +153,8 @@ enum Main {
 /// The linked worktrees among the checkouts of a layout.
 pub struct Projects {
     linked: HashMap<Key, Main>,
+    /// Repositories of their own in the worktree folder of a project, with that project.
+    stray: HashMap<Key, Key>,
     /// Projects that cannot stand for their worktrees.
     unusable: HashSet<Key>,
 }
@@ -184,19 +194,32 @@ impl Projects {
             (key(repo), main)
         };
         let linked: HashMap<_, _> = linked.into_iter().map(owner).collect();
-        let projects: HashMap<_, _> = linked
+        let known: HashSet<_> = repos.iter().map(key).collect();
+        let stray: HashMap<_, _> = repos
+            .iter()
+            .filter(|repo| !linked.contains_key(&key(repo)))
+            .filter_map(|repo| {
+                let mut mains = beside(&repo.path).map(|path| (repo.forge.clone(), path));
+                Some((key(repo), mains.find(|main| known.contains(main))?))
+            })
+            .collect();
+        let projects: HashSet<_> = linked
             .values()
             .filter_map(|main| match main {
-                Main::Project(main) => Some((key(main), main)),
+                Main::Project(main) => Some(key(main)),
                 _ => None,
             })
+            .chain(stray.values().cloned())
             .collect();
         let unusable = projects
             .into_iter()
-            .filter(|(_, main)| !usable(&main.path))
-            .map(|(key, _)| key)
+            .filter(|(_, path)| !usable(path))
             .collect();
-        Self { linked, unusable }
+        Self {
+            linked,
+            stray,
+            unusable,
+        }
     }
 
     /// The project of a linked worktree, if its main checkout is in the layout.
@@ -233,8 +256,8 @@ impl Projects {
     }
 
     /// The selection of `list` and `status`, and the worktrees that it leaves out. A
-    /// selected project stands for its worktrees, except for one that the query names
-    /// exactly. A project that Git cannot use stands only for itself.
+    /// selected project stands for its worktrees and for everything else in its worktree
+    /// folder, except for one that the query names exactly. A project that Git cannot use stands only for itself.
     pub fn select(
         &self,
         repos: Vec<Repo>,
@@ -251,10 +274,11 @@ impl Projects {
             })
         };
         Ok(selected.into_iter().partition(|repo| {
-            self.project(repo).is_none_or(|main| {
-                let main = key(main);
-                !keys.contains(&main) || self.unusable.contains(&main) || named(repo)
-            })
+            let main = self.project(repo).map(key);
+            main.or_else(|| self.stray.get(&key(repo)).cloned())
+                .is_none_or(|main| {
+                    !keys.contains(&main) || self.unusable.contains(&main) || named(repo)
+                })
         }))
     }
 

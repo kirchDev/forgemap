@@ -480,6 +480,32 @@ fi""")
         line, = [text for _, text in rows if text.startswith("fix  ")]
         self.assertRegex(line, rf"^fix  ↑\? ↓\?  ●  fix  .*  locked  {re.escape(str(trees['fix']))}$")
 
+    def test_a_project_stands_for_the_repositories_in_its_worktree_folder(self):
+        main = self.repo("comGithub/team/app", "https://github.com/team/app")
+        folder = self.root / "comGithub/team/app.worktrees"
+        self.git(main, "worktree", "add", "-qb", "topic", folder / "topic")
+        stray = [folder / "direct", folder / "run/install"]
+        # There is no project for this folder.
+        lone = self.root / "comGithub/team/gone.worktrees/kept"
+        for path in (*stray, lone):
+            path.mkdir(parents=True)
+            self.git(path, "init", "-q")
+
+        def paths(*args):
+            rows = json.loads(self.cli(*args, "--format=json").stdout)
+            return sorted(row["localPath"] for row in rows)
+
+        for command in ("list", "status"):
+            with self.subTest(command=command):
+                self.assertEqual(paths(command), sorted(map(str, (main, lone))))
+                everything = sorted(map(str, (main, folder / "topic", *stray, lone)))
+                self.assertEqual(paths(command, "--worktrees"), everything)
+        self.assertEqual(paths("list", "install"), [str(stray[1])])
+        self.assertIn("+1 worktree", self.cli("list", "--format=pretty").stdout)
+        # A project that Git cannot use stands only for itself.
+        self.git(main, "config", "core.bare", "true")
+        self.assertEqual(paths("list"), sorted(map(str, (main, folder / "topic", *stray, lone))))
+
     def test_a_query_still_finds_worktrees(self):
         main, trees, other, stray = self.worktree_layout()
         docs, fix = str(trees["docs"]), str(trees["fix"])
