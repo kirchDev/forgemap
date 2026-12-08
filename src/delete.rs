@@ -164,7 +164,7 @@ fn files_in_unused_submodule(checkout: &Path) -> Result<Option<PathBuf>> {
         if !entry.starts_with(b"160000 ") {
             continue;
         }
-        let dir = checkout.join(platform::git_path(&entry[tab + 1..]));
+        let dir = platform::native(checkout.join(platform::git_path(&entry[tab + 1..])));
         // The other checks cover a checkout, and a file or a link in its place.
         if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
             && dir.join(".git").symlink_metadata().is_err()
