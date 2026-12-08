@@ -35,8 +35,8 @@ struct Tree {
     /// Only for a linked worktree of the repository.
     git_dir: Option<Identity>,
 }
-pub struct Evaluation {
-    pub repo: Repo,
+struct Evaluation {
+    repo: Repo,
     trees: Vec<Tree>,
     unpushed: bool,
     stashes: usize,
@@ -404,19 +404,6 @@ impl Evaluation {
             .is_none_or(|last| last > cutoff)
             .then(|| "no longer idle".into())
     }
-    pub fn idle_days(&self) -> i64 {
-        (unix_now() - self.last.unwrap_or_default()) / 86400
-    }
-    /// Delete one candidate of a cleanup, unless it no longer qualifies or `stopped` says
-    /// so just before the removal.
-    pub fn clean_up(
-        &self,
-        ctx: &Loaded,
-        a: &ArgMatches,
-        stopped: &dyn Fn() -> Option<String>,
-    ) -> Outcome {
-        Outcome::new(&self.repo.path, self.remove(ctx, a, true, stopped))
-    }
     /// Whether Git reads the stored origin as another address.
     fn expanded(&self) -> bool {
         !git(
@@ -432,13 +419,7 @@ impl Evaluation {
     }
     /// Returns false if the repository stays because it is frozen. A `delete` names
     /// one repository and ignores that state.
-    fn remove(
-        &self,
-        ctx: &Loaded,
-        a: &ArgMatches,
-        keep_frozen: bool,
-        stopped: &dyn Fn() -> Option<String>,
-    ) -> Result<bool> {
+    fn remove(&self, ctx: &Loaded, a: &ArgMatches, keep_frozen: bool) -> Result<bool> {
         // Re-evaluate after confirmation. A user may have changed a checkout while the prompt was open.
         let current = layout::scan_quietly(ctx)?
             .repos
@@ -495,9 +476,6 @@ impl Evaluation {
                 return Ok(false);
             }
             let last = recheck(&targets[..removed])?;
-            if let Some(reason) = stopped() {
-                return Err(kept(reason));
-            }
             if let Some(tree) = last.trees.iter().find(|t| t.external && t.path == *path) {
                 started.set(removed + 1);
                 remove_worktree(&self.repo.path, path, tree.dirty)?;
@@ -509,7 +487,12 @@ impl Evaluation {
                 let line = format!("Cannot refresh the list of repositories: {error}");
                 let _ = writeln!(std::io::stderr(), "{}", Mark::Warning.err(line));
             }
-            deleted.with_context(|| Incomplete(path.clone()))?;
+            deleted.with_context(|| {
+                format!(
+                    "Cannot delete all of {}. Delete the rest of the folder yourself",
+                    path.display()
+                )
+            })?;
             Ok(true)
         };
         for removed in 0..targets.len() {
@@ -529,45 +512,6 @@ impl Evaluation {
         Ok(true)
     }
 }
-/// What became of one candidate of a cleanup.
-#[derive(Debug, PartialEq)]
-pub enum Outcome {
-    Deleted,
-    Kept(String),
-    Incomplete(String),
-}
-
-impl Outcome {
-    fn new(repo: &Path, removed: Result<bool>) -> Self {
-        let error = match removed {
-            Ok(true) => return Self::Deleted,
-            Ok(false) => return Self::Kept("frozen".into()),
-            Err(error) => error,
-        };
-        let text = format!("{error:#}");
-        let kept = format!("Kept {}: ", repo.display());
-        let reason = text.strip_prefix(&kept).unwrap_or(&text).into();
-        match error.is::<Incomplete>() || error.is::<Stopped>() {
-            true => Self::Incomplete(reason),
-            false => Self::Kept(reason),
-        }
-    }
-}
-
-/// The removal of a repository failed after it had started.
-#[derive(Debug)]
-struct Incomplete(PathBuf);
-
-impl std::fmt::Display for Incomplete {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "Cannot delete all of {}. Delete the rest of the folder yourself",
-            self.0.display()
-        )
-    }
-}
-
 fn gone(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
@@ -816,7 +760,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        if let Err(error) = e.remove(ctx, a, false, &|| None) {
+        if let Err(error) = e.remove(ctx, a, false) {
             if let Some(stopped) = error.downcast_ref::<Stopped>() {
                 let report = json!({
                     "path": e.repo.path.to_str(),
@@ -837,27 +781,16 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         serde_json::json!({"path":e.repo.path.to_str(),"details":details,"deleted":deleted}),
     )
 }
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |now| now.as_secs() as i64)
-}
-fn idle_limit(a: &ArgMatches) -> Result<u32> {
-    Ok(strarg(a, "days").unwrap_or("365").parse()?)
-}
-/// What a cleanup would delete, and which idle repositories it keeps for which reason.
-#[derive(Default)]
-pub struct Plan {
-    pub candidates: Vec<Evaluation>,
-    pub kept: Vec<(Evaluation, String)>,
-    pub failures: Vec<(Repo, anyhow::Error)>,
-}
-pub fn plan(ctx: &Loaded, a: &ArgMatches, repos: Vec<Repo>) -> Result<Plan> {
-    let cutoff = unix_now() - i64::from(idle_limit(a)?) * 86400;
-    let mut plan = Plan::default();
-    let repos = tags::select(repos, a, None)?;
+pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
+    let days = strarg(a, "days").unwrap_or("365").parse::<u32>()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let mut candidates = vec![];
+    let mut kept = vec![];
+    let repos = tags::select(layout::cached(ctx, a)?, a, None)?;
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
-        let Some(e) = evaluate(r.clone(), Some(cutoff))? else {
+        let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
             return Ok(None);
         };
         let reason = if tags::frozen(&r.path)? {
@@ -869,25 +802,17 @@ pub fn plan(ctx: &Loaded, a: &ArgMatches, repos: Vec<Repo>) -> Result<Plan> {
         };
         Ok(Some((e, reason)))
     });
-    for (repo, result) in repos.into_iter().zip(results) {
+    let mut failures = vec![];
+    for (repo, result) in repos.iter().zip(results) {
         match result {
-            Ok(Some((e, Some(reason)))) => plan.kept.push((e, reason)),
-            Ok(Some((e, None))) => plan.candidates.push(e),
+            Ok(Some((e, Some(reason)))) => kept.push((e, reason)),
+            Ok(Some((e, None))) => candidates.push(e),
             Ok(None) => {}
-            Err(error) => plan.failures.push((repo, error)),
+            Err(error) => failures.push((repo, error)),
         }
     }
-    plan.candidates.sort_by_key(|e| e.last);
-    plan.kept.sort_by_key(|(e, _)| e.last);
-    Ok(plan)
-}
-pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let days = idle_limit(a)?;
-    let Plan {
-        candidates,
-        kept,
-        failures,
-    } = plan(ctx, a, layout::cached(ctx, a)?)?;
+    candidates.sort_by_key(|e| e.last);
+    kept.sort_by_key(|(e, _)| e.last);
     let mut out = crate::output::progress(a);
     let mut report = serde_json::json!({
         "candidates": candidates.iter().map(|e| e.repo.path.to_str()).collect::<Vec<_>>(),
@@ -918,7 +843,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 out,
                 "  {}  {}d idle{flags}  {}",
                 color::progress(a, color::NAME, e.repo.qualified()),
-                e.idle_days(),
+                (now - e.last.unwrap_or_default()) / 86400,
                 color::progress(a, color::DIM, e.repo.path.display())
             )?;
         }
@@ -943,7 +868,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                 out,
                 "  {}  {}d idle — {}",
                 color::progress(a, color::NAME, e.repo.qualified()),
-                e.idle_days(),
+                (now - e.last.unwrap_or_default()) / 86400,
                 printable(&reason)
             )?;
         }
@@ -985,7 +910,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut deleted = vec![];
     for e in candidates {
         let path = e.repo.path.to_str();
-        let removed = e.remove(ctx, a, true, &|| None);
+        let removed = e.remove(ctx, a, true);
         if let Err(error) = &removed {
             // Repositories before this one can be gone already.
             let stopped = error.downcast_ref::<Stopped>();
@@ -1012,34 +937,4 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     prune(ctx)?;
     report["deleted"] = json!(deleted);
     crate::output::result(a, report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_removal_that_has_started_is_never_reported_as_kept() {
-        let repo = Path::new("repo");
-        let outcome = |error| Outcome::new(repo, Err(error));
-        assert_eq!(
-            outcome(anyhow!("Kept repo: its worktrees changed")),
-            Outcome::Kept("its worktrees changed".into())
-        );
-        let stopped = Stopped {
-            reason: "Kept repo: frozen".into(),
-            worktrees: vec!["side".into()],
-        };
-        assert_eq!(
-            outcome(stopped.into()),
-            Outcome::Incomplete("frozen. Already removed: side".into())
-        );
-        let failed = anyhow!("in use").context(Incomplete(repo.into()));
-        assert_eq!(
-            outcome(failed),
-            Outcome::Incomplete(
-                "Cannot delete all of repo. Delete the rest of the folder yourself: in use".into()
-            )
-        );
-    }
 }
