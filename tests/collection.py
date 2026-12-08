@@ -3633,12 +3633,28 @@ esac""")
         origin = f"git@{host}:{slug}.git"
         setting = [f"url.ssh://git@{host}:2222/.insteadOf", f"git@{host}:"]
         self.git(repo, "remote", "set-url", "origin", origin)
-        hint = f'git config --global url."ssh://git@{host}:2222/".insteadOf "git@{host}:"'
+        hint = f'git config --global --add url."ssh://git@{host}:2222/".insteadOf "git@{host}:"'
         self.assertIn(hint, self.cli("delete", slug, "--yes", code=1).stderr)
         self.assertIn(hint, self.cli("cleanup", "--days", "0", "--yes").stdout)
-        self.git(repo, "config", "--global", *setting)
-        self.kept_by_origin(repo, slug, {origin: True})
-        self.git(repo, "config", "--global", "--unset", setting[0])
+        # A rule that the user already has for this address stays. Git applies only one rule.
+        self.git(repo, "config", "--global", setting[0], "short:")
+        self.git(repo, "config", "--global", "--add", *setting)
+        self.assertEqual(self.git(repo, "config", "--global", "--get-all", setting[0]), f"short:\n{setting[1]}")
+        self.kept_by_origin(repo, slug, {origin: True, f"short:{slug}.git": True})
+        self.git(repo, "config", "--global", "--unset-all", setting[0])
+        self.git(repo, "config", "--global", f"url.git@{host}:.insteadOf", "short:")
+        self.git(repo, "remote", "set-url", "origin", f"short:{slug}.git")
+        err = self.cli("delete", slug, "--yes", code=1).stderr
+        self.assertIn("not an address", err)
+        self.assertNotIn("git config", err)
+        self.git(repo, "config", "--global", "--unset-all", f"url.git@{host}:.insteadOf")
+
+    def test_a_clone_without_a_checkout_is_not_said_to_stay(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", "exit 0")
+        err = self.cli("clone", "team/app", code=1).stderr
+        self.assertIn("is not a checkout", err)
+        self.assertNotIn("stays", err)
 
     def test_gitea_needs_a_host_without_a_path(self):
         for host in ("git.example/gitea", "https://git.example", "git.example:3000/"):

@@ -272,13 +272,23 @@ impl Evaluation {
         };
         let slug = format!("{owner}/{name}");
         match look_up(f, &slug, &self.origin) {
-            Ok(Some(found)) => found.objection(f, &slug, &self.origin).or_else(|| {
-                (found.empty && self.has_commits())
-                    .then(|| format!("the repository on {} is empty", f.host))
-            }),
+            Ok(Some(found)) => found
+                .objection(f, &slug, &self.origin, || self.expanded())
+                .or_else(|| {
+                    (found.empty && self.has_commits())
+                        .then(|| format!("the repository on {} is empty", f.host))
+                }),
             Ok(None) => Some("remote no longer exists".into()),
             Err(_) => Some("remote unreachable".into()),
         }
+    }
+    /// Whether Git reads the stored origin as another address.
+    fn expanded(&self) -> bool {
+        !git(
+            &self.repo.path,
+            &["config", "--get-all", "remote.origin.url"],
+        )
+        .is_ok_and(|stored| stored == self.origin)
     }
     /// Remote-tracking branches count too: they can outlive the content of the remote.
     fn has_commits(&self) -> bool {

@@ -303,7 +303,14 @@ fn announced(repo: &Value, fields: [&str; 2]) -> Vec<String> {
 
 impl Remote {
     /// Why Git does not reach this repository through the origin, whose path is `slug`.
-    pub fn objection(&self, f: &Forge, slug: &str, origin: &str) -> Option<String> {
+    /// `expanded` says that an insteadOf rule already changed it. Git applies only one.
+    pub fn objection(
+        &self,
+        f: &Forge,
+        slug: &str,
+        origin: &str,
+        expanded: impl Fn() -> bool,
+    ) -> Option<String> {
         // A path that is not the name of the repository belongs to a server below a subpath.
         let announced: Vec<_> = self
             .addresses
@@ -323,9 +330,11 @@ impl Remote {
                 .iter()
                 .find_map(|address| address.port_setting(&origin))
         });
-        let hint = setting.map_or_else(String::new, |setting| {
-            format!(" (if ~/.ssh/config sets its SSH port, run {setting})")
-        });
+        let hint = setting
+            .filter(|_| !expanded())
+            .map_or_else(String::new, |setting| {
+                format!(" (if ~/.ssh/config sets its SSH port, run {setting})")
+            });
         Some(format!(
             "origin is not an address that {} announces for the repository{hint}",
             f.host
@@ -398,19 +407,19 @@ pub fn look_up(f: &Forge, slug: &str, origin: &str) -> Result<Option<Remote>> {
         empty: false,
     }))
 }
-/// Verify a single clone before offering its path for navigation.
-pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
-    let path = &repo.path;
+fn is_checkout(path: &Path) -> bool {
     // From the checkout root, --show-prefix adds an empty line after "true".
     let location = checkout_git(
         path,
         &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
     );
-    ensure!(
-        path.join(".git").exists() && location.is_ok_and(|value| value == "true"),
-        "{} is not a checkout",
-        path.display()
-    );
+    path.join(".git").exists() && location.is_ok_and(|value| value == "true")
+}
+
+/// Verify a single clone before offering its path for navigation.
+pub fn verify_clone_path(ctx: &Loaded, repo: &Repo) -> Result<()> {
+    let path = &repo.path;
+    ensure!(is_checkout(path), "{} is not a checkout", path.display());
     let origin = checkout_git(path, &["remote", "get-url", "origin"])?;
     let remote = layout::resolve_remote(ctx, &origin, Some(&repo.forge))?;
     ensure!(remote.identity(ctx) == repo.identity(ctx), mismatch(repo));
@@ -498,7 +507,10 @@ fn mismatch(repo: &Repo) -> String {
 }
 
 /// The error for a finished clone whose origin was refused.
-fn refused_clone(ctx: &Loaded, repo: &Repo, reason: &anyhow::Error) -> anyhow::Error {
+fn refused_clone(ctx: &Loaded, repo: &Repo, reason: anyhow::Error) -> anyhow::Error {
+    if !is_checkout(&repo.path) {
+        return reason;
+    }
     let name = stored_origin(repo)
         .ok()
         .and_then(|origin| Address::parse(std::str::from_utf8(&origin).ok()?.trim_end()))
@@ -986,7 +998,7 @@ pub fn clone_one(
         }
         Ok(())
     };
-    verify().map_err(|reason| refused_clone(ctx, &r, &reason))?;
+    verify().map_err(|reason| refused_clone(ctx, &r, reason))?;
     Mark::Success.say(format!("Cloned {}", printable(&r.qualified())));
     if submodules {
         fetch_submodules(&r, io)?;

@@ -141,7 +141,7 @@ impl Address {
             && !self.same_server(origin))
         .then(|| {
             format!(
-                "git config --global url.\"ssh://{login}@{host}:{port}/\".insteadOf \
+                "git config --global --add url.\"ssh://{login}@{host}:{port}/\".insteadOf \
                  \"{login}@{host}:\""
             )
         })
