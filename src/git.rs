@@ -508,8 +508,10 @@ impl BatchSsh {
 /// Git with the settings that a new repository gets, not those of the current one.
 fn outside_git(args: &[&str]) -> Option<String> {
     let mut cmd = tool("git");
-    // Nothing can exist below a file.
-    cmd.env("GIT_DIR", std::env::current_exe().ok()?.join("none"));
+    // Who can create this folder can also change the Git settings of the user. The folder
+    // around it has to exist, or Git fails on an includeIf.
+    let missing = crate::config::home().ok()?.join(".forgemap-no-repository");
+    cmd.env("GIT_DIR", missing);
     let out = cmd.args(args).output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     out.status.success().then_some(text)
@@ -1250,6 +1252,9 @@ mod tests {
         assert!(outside_git(&["rev-parse", "--git-dir"]).is_none());
         let url = "https://git.example/team/api";
         let found = outside_git(&["-c", "a.b=c", "ls-remote", "--get-url", "--", url]);
+        assert_eq!(found.unwrap().trim(), url);
+        let conditional = "includeIf.gitdir:/none/.path=/none/config";
+        let found = outside_git(&["-c", conditional, "ls-remote", "--get-url", "--", url]);
         assert_eq!(found.unwrap().trim(), url);
         assert_eq!(
             outside_git(&["-c", "a.b=c", "config", "a.b"])
