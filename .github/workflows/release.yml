@@ -20,6 +20,7 @@ concurrency:
 #   3. assets     sign, checksum, attest, attach to the draft, publish it
 #   4. crate, npm publish to crates.io and npm
 #      homebrew   commit the new version to kirchDev/homebrew-tap
+#      site       build forgemap.dev from the released docs and upload it
 #
 # The jobs of step 4 do not wait for each other, so one that fails stops none
 # of the others.
@@ -422,3 +423,13 @@ jobs:
             --arg content "$(base64 -w0 next.rb)" --arg sha "$(jq -r .sha current.json)" \
             '{message: $message, content: $content, sha: $sha, branch: "main"}' |
             gh api -X PUT "repos/$TAP/contents/$FORMULA" --input - --jq .commit.html_url
+
+  # After the release is public, because the site shows the docs of the latest one.
+  site:
+    name: Site
+    needs: [release-please, assets]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/site.yml
+    secrets:
+      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}

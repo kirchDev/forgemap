@@ -1,5 +1,5 @@
 # region gitignore-sync
-# stacks: core, git, node, vscode, intellij, macos, windows, linux, agents
+# stacks: core, git, node, nuxt, vscode, intellij, macos, windows, linux, agents
 # ─────────────────────────────────────────
 
 # region core@v1
@@ -29,6 +29,13 @@ coverage
 .eslintcache
 .npm
 *.tgz
+# endregion
+
+# region nuxt@v1
+.nuxt
+.output
+.nitro
+.data
 # endregion
 
 # region vscode@v1
@@ -97,3 +104,6 @@ examples/sandbox/comGitlabExample/
 
 /target/
 __pycache__/
+
+# `pnpm preview` in apps/www, Cloudflare's local server.
+.wrangler
