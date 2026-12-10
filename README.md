@@ -1,11 +1,16 @@
 <div align="center">
 
-# 🗺️ forgemap
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/_assets/brand/wordmark-dark.svg">
+    <img src="docs/_assets/brand/wordmark.svg" alt="forgemap" height="48">
+  </picture>
+</h1>
 
 **One consistent local layout for every repo you clone — across every forge**
 
-[![npm Version](https://img.shields.io/npm/v/forgemap.svg?style=flat-square&color=4f46e5)](https://www.npmjs.com/package/forgemap)
-[![Downloads](https://img.shields.io/npm/dm/forgemap.svg?style=flat-square&color=4f46e5)](https://www.npmjs.com/package/forgemap)
+[![npm Version](https://img.shields.io/npm/v/forgemap.svg?style=flat-square&color=c2410c)](https://www.npmjs.com/package/forgemap)
+[![Downloads](https://img.shields.io/npm/dm/forgemap.svg?style=flat-square&color=c2410c)](https://www.npmjs.com/package/forgemap)
 [![Tests](https://img.shields.io/github/actions/workflow/status/kirchDev/forgemap/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/kirchDev/forgemap/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/npm/l/forgemap.svg?style=flat-square&color=10b981)](LICENSE)
 
