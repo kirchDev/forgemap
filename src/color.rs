@@ -4,7 +4,7 @@ use crate::{
     output::{printable, printable_lines, structured},
     platform,
 };
-use anstyle::{AnsiColor, Style};
+use anstyle::{Ansi256Color, AnsiColor, RgbColor, Style};
 use clap::{ArgMatches, builder::Styles};
 use dialoguer::theme::{ColorfulTheme, SimpleTheme, Theme};
 use std::{
@@ -49,6 +49,10 @@ pub fn choose(value: Option<&str>) {
     });
 }
 
+fn environment_allows_color() -> bool {
+    !anstyle_query::no_color() && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+}
+
 /// `escapes` says whether the terminal understands escape codes.
 fn enabled(stream: &impl IsTerminal, escapes: bool) -> bool {
     let capable = escapes && stream.is_terminal();
@@ -56,11 +60,8 @@ fn enabled(stream: &impl IsTerminal, escapes: bool) -> bool {
         return forced;
     }
     // A terminal that cannot show escape codes wins over the general wish for color.
-    let dumb = std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     let force = std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| !v.is_empty() && v != "0");
-    !anstyle_query::no_color()
-        && !dumb
-        && (force || capable && anstyle_query::term_supports_color())
+    environment_allows_color() && (force || capable && anstyle_query::term_supports_color())
 }
 
 fn stdout() -> bool {
@@ -230,8 +231,20 @@ pub fn theme() -> Box<dyn Theme> {
     Box::new(ColorfulTheme::default())
 }
 
-/// Print the help or a usage error like clap does, but with the same choice of color as
-/// everywhere else. The arguments could not be parsed, so look for `--color` in them.
+fn branded_version(truecolor: bool) -> String {
+    let ember = if truecolor {
+        RgbColor(251, 146, 60).on_default()
+    } else {
+        Ansi256Color(209).on_default()
+    };
+    format!(
+        "{NAME}{ember}/\x1b[39mf{ember}/\x1b[39morgemap{NAME:#} {}\n",
+        env!("FORGEMAP_VERSION")
+    )
+}
+
+/// Print clap's help, version or usage error. Clap stopped parsing, so look for
+/// `--color` in the arguments.
 pub fn exit(error: &clap::Error, args: &[OsString]) -> ! {
     let mut words = args
         .iter()
@@ -260,6 +273,13 @@ pub fn exit(error: &clap::Error, args: &[OsString]) -> ! {
             text.insert_str(0, &Mark::Error.err(""));
         }
         io::stderr().write_all(text.as_bytes())
+    } else if error.kind() == clap::error::ErrorKind::DisplayVersion
+        && value.as_deref() != Some("never")
+        && environment_allows_color()
+        && io::stdout().is_terminal()
+        && platform::enable_escapes(&io::stdout())
+    {
+        io::stdout().write_all(branded_version(anstyle_query::truecolor()).as_bytes())
     } else {
         io::stdout().write_all(text(stdout()).as_bytes())
     };
@@ -269,6 +289,17 @@ pub fn exit(error: &clap::Error, args: &[OsString]) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_colors_only_the_slashes_and_resets_before_the_number() {
+        for (truecolor, code) in [(true, "38;2;251;146;60"), (false, "38;5;209")] {
+            let expected = format!(
+                "\x1b[1m\x1b[{code}m/\x1b[39mf\x1b[{code}m/\x1b[39morgemap\x1b[0m {}\n",
+                env!("FORGEMAP_VERSION")
+            );
+            assert_eq!(branded_version(truecolor), expected);
+        }
+    }
 
     #[test]
     fn styles_surround_escaped_text() {
