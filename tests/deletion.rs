@@ -249,6 +249,125 @@ fn locked_offline_worktree_blocks_deletion_and_cleanup_continues() {
 }
 
 #[test]
+fn cleanup_removes_in_layout_worktree_sorted_before_its_repository() {
+    cleanup_removes_in_layout_worktree("aa-app");
+}
+
+#[test]
+fn cleanup_removes_in_layout_worktree_sorted_after_its_repository() {
+    cleanup_removes_in_layout_worktree("zz-app");
+}
+
+fn cleanup_removes_in_layout_worktree(name: &str) {
+    let f = Fixture::new();
+    let repo = f.repo("app");
+    let other = f.repo("zzz-other");
+    let worktree = repo.with_file_name(name);
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let preview = f.cli(&[
+        "cleanup",
+        "--no-cache",
+        "--include-worktrees",
+        "--dry-run",
+        "--format=json",
+    ]);
+    let err = String::from_utf8_lossy(&preview.stderr);
+    assert!(preview.status.success(), "{err}");
+    assert_eq!(
+        err.matches(&worktree.display().to_string()).count(),
+        1,
+        "{err}"
+    );
+    let repositories = serde_json::json!([repo, other]);
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["candidates"], repositories);
+    assert!(repo.is_dir() && worktree.is_dir() && other.is_dir());
+
+    let cleanup = f.cli(&[
+        "cleanup",
+        "--no-cache",
+        "--include-worktrees",
+        "--yes",
+        "--format=json",
+    ]);
+    let err = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(cleanup.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&cleanup.stdout).unwrap();
+    assert_eq!(report["candidates"], repositories);
+    assert_eq!(report["deleted"], repositories);
+    assert!(!repo.exists() && !worktree.exists() && !other.exists());
+}
+
+#[test]
+fn cleanup_without_opt_in_keeps_in_layout_worktrees_and_removes_independent_clones() {
+    let f = Fixture::new();
+    let repo = f.repo("app");
+    let clone = f.repo("app.worktrees/independent");
+    f.git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:tools/app.git",
+        ],
+    );
+    let worktree = repo.with_file_name("app-topic");
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let cleanup = f.cli(&["cleanup", "--no-cache", "--yes", "--format=json"]);
+    let err = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(cleanup.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&cleanup.stdout).unwrap();
+    assert_eq!(report["deleted"], serde_json::json!([clone]));
+    assert!(repo.is_dir() && worktree.is_dir() && !clone.exists());
+}
+
+#[test]
+fn cleanup_still_lists_worktrees_whose_main_checkout_is_outside_the_layout() {
+    let f = Fixture::new();
+    let repo = f.repo("app");
+    let outside = native(f.dir.path().join("outside"));
+    fs::rename(&repo, &outside).unwrap();
+    let worktree = repo.with_file_name("app-topic");
+    f.git(
+        &outside,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let cleanup = f.cli(&["cleanup", "--no-cache", "--dry-run", "--format=json"]);
+    let err = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(cleanup.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&cleanup.stdout).unwrap();
+    assert_eq!(report["candidates"], serde_json::json!([worktree]));
+}
+
+#[test]
 fn cleanup_keeps_a_repo_with_an_evaluation_error_and_lists_other_candidates() {
     let f = Fixture::new();
     let broken = f.repo("broken");
