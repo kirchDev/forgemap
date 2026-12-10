@@ -319,7 +319,7 @@ jobs:
           windows=forgemap-win32-x64
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do publish "dist/npm/forgemap-$platform"; done
           if ! { publish "dist/npm/$windows" || { sleep 30; publish "dist/npm/$windows"; }; }; then
-            echo "::warning::@kirchdev/$windows was not published, so npm has no Windows version of $TAG. See the maintainer prerequisites in docs/distribution.md."
+            echo "::warning::@kirchdev/$windows was not published, so npm has no Windows version of $TAG. See the maintainer prerequisites in docs/6.contributing/1.release-and-distribution.md."
             manifest=$(jq --arg n "@kirchdev/$windows" 'del(.optionalDependencies[$n])' dist/npm/forgemap/package.json)
             printf '%s\n' "$manifest" > dist/npm/forgemap/package.json
           fi

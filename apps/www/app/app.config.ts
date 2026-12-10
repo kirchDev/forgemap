@@ -17,7 +17,19 @@ export default defineAppConfig({
         to: '/getting-started',
         icon: 'lucide:rocket'
       },
-      { label: 'Guides', to: '/guides', icon: 'lucide:book-open' }
+      {
+        label: 'Configuration',
+        to: '/configuration',
+        icon: 'lucide:settings'
+      },
+      {
+        label: 'Repositories',
+        to: '/repositories',
+        icon: 'lucide:folder-git-2'
+      },
+      { label: 'Collection', to: '/collection', icon: 'lucide:layers' },
+      { label: 'Integrations', to: '/integrations', icon: 'lucide:plug' },
+      { label: 'Contributing', to: '/contributing', icon: 'lucide:hammer' }
     ],
     links: [
       {
@@ -68,9 +80,9 @@ export default defineAppConfig({
           icon: 'lucide:arrow-right'
         },
         {
-          label: 'Guides',
-          to: '/guides',
-          icon: 'lucide:book-open',
+          label: 'Configure forges',
+          to: '/configuration',
+          icon: 'lucide:settings',
           variant: 'outline'
         }
       ],
