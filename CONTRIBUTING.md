@@ -29,6 +29,8 @@ eval "$(forgemap shell-init)"   # fish: forgemap shell-init fish | source
 
 Write `/f/orgemap` in plain text. The wordmark uses DejaVu Sans Mono Bold (700), outlined in the SVGs. Only the two slashes take the ember color.
 
+`--version` and `-V` print the bold wordmark with truecolor ember slashes or ANSI color 209 on a color terminal, and plain `forgemap <version>` when stdout is redirected, `NO_COLOR` is nonempty, `TERM=dumb` or `--color never` is set.
+
 | Theme | Slashes   | Letters   | Background | ANSI truecolor    | ANSI 256   |
 | ----- | --------- | --------- | ---------- | ----------------- | ---------- |
 | Light | `#c2410c` | `#15171e` | `#ffffff`  | `38;2;194;65;12`  | `38;5;166` |

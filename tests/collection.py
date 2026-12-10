@@ -1340,6 +1340,36 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
                 self.assertTrue(out.stdout or args[0] == "grep" or "--print" in args, out.stderr)
                 self.assertNotIn(b"\x1b", out.stdout)
 
+    @unittest.skipIf(WINDOWS, "needs a Unix terminal")
+    def test_version_wordmark_on_a_terminal(self):
+        import pty
+        import tty
+
+        plain = self.cli("--version").stdout.encode()
+        version = plain.removeprefix(b"forgemap ")
+        for args, env, ember in [
+            (["--version"], {}, b"38;5;209"),
+            (["-V"], {"COLORTERM": "truecolor", "NO_COLOR": ""}, b"38;2;251;146;60"),
+            (["--version"], {"COLORTERM": "24bit"}, b"38;2;251;146;60"),
+            (["--version", "--color=never"], {"CLICOLOR_FORCE": "1"}, None),
+            (["--color", "always", "-V"], {"NO_COLOR": "0"}, None),
+            (["--version"], {"TERM": "dumb", "CLICOLOR_FORCE": "1"}, None),
+        ]:
+            with self.subTest(args=args, env=env):
+                master, slave = pty.openpty()
+                with os.fdopen(master, "rb", buffering=0) as reader, os.fdopen(slave, "wb") as writer:
+                    tty.setraw(slave)
+                    os.set_blocking(master, False)
+                    run = subprocess.run([os.environ["FORGEMAP_FIXTURE_BINARY"], *args], cwd=self.root,
+                                         env={**self.env, "TERM": "xterm", **env}, stdin=subprocess.DEVNULL,
+                                         stdout=writer, stderr=subprocess.PIPE, timeout=30)
+                    self.assertEqual((run.returncode, run.stderr), (0, b""))
+                    expected = plain
+                    if ember:
+                        slash = b"\x1b[" + ember + b"m/\x1b[39m"
+                        expected = b"\x1b[1m" + slash + b"f" + slash + b"orgemap\x1b[0m " + version
+                    self.assertEqual(reader.read(), expected)
+
     def test_color_choice_depends_on_the_stream_and_the_environment(self):
         forge = {"type": "unknown", "host": "forge.test", "dir": "forge"}
         (self.root / "forgemap.config.json").write_text(
