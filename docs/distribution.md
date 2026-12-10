@@ -101,13 +101,13 @@ The maintainer designated the public remediation commits in gitignore-sync PR #5
 
 The release steps live in the [release workflow][workflow]; there are no separate distribution scripts.
 
-[installer]: ../install.sh
-[workflow]: ../.github/workflows/release.yml
-[launcher]: ../npm/forgemap.mjs
-[release-config]: ../release-please-config.json
-[toolchain]: ../rust-toolchain.toml
-[builds]: ../.github/workflows/binaries.yml
-[crate]: ../Cargo.toml
+[installer]: https://github.com/kirchDev/forgemap/blob/main/install.sh
+[workflow]: https://github.com/kirchDev/forgemap/blob/main/.github/workflows/release.yml
+[launcher]: https://github.com/kirchDev/forgemap/blob/main/npm/forgemap.mjs
+[release-config]: https://github.com/kirchDev/forgemap/blob/main/release-please-config.json
+[toolchain]: https://github.com/kirchDev/forgemap/blob/main/rust-toolchain.toml
+[builds]: https://github.com/kirchDev/forgemap/blob/main/.github/workflows/binaries.yml
+[crate]: https://github.com/kirchDev/forgemap/blob/main/Cargo.toml
 [00140321]: https://github.com/kirchDev/gitignore-sync/commit/001403219951d6e13c15ffb61aeef96695f70b06
 [1a1b07f7]: https://github.com/kirchDev/gitignore-sync/commit/1a1b07f74d20c53d7e1fb262427e2f94c09bcb45
 [3d687cfa]: https://github.com/kirchDev/gitignore-sync/commit/3d687cfa8f3b8a2c5bd962356fe1891462cc8265
