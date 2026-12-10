@@ -25,6 +25,17 @@ export PATH="$PWD/target/debug:$PATH"
 eval "$(forgemap shell-init)"   # fish: forgemap shell-init fish | source
 ```
 
+## Brand
+
+Write `/f/orgemap` in plain text. The wordmark uses DejaVu Sans Mono Bold (700), outlined in the SVGs. Only the two slashes take the ember color.
+
+| Theme | Slashes   | Letters   | Background | ANSI truecolor    | ANSI 256   |
+| ----- | --------- | --------- | ---------- | ----------------- | ---------- |
+| Light | `#c2410c` | `#15171e` | `#ffffff`  | `38;2;194;65;12`  | `38;5;166` |
+| Dark  | `#fb923c` | `#e8ebf2` | `#0b0f17`  | `38;2;251;146;60` | `38;5;209` |
+
+Use `wordmark.svg` for the full name and `mark.svg` for the compact `/f/`. Both have a `-dark.svg` variant. The favicon follows the color scheme, and `favicon-small.svg` is tuned for 16 px. The [brand directory](docs/_assets/brand/) contains the SVGs and the palette, font and terminal settings in [theme.json](docs/_assets/brand/theme.json).
+
 ## Branching & PRs
 
 1. Branch off `dev` and open the PR against `dev`. Never push to `main`.
