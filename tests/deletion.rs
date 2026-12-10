@@ -87,6 +87,115 @@ impl Fixture {
 }
 
 #[test]
+fn delete_reports_a_dirty_checkout_refusal() {
+    let f = Fixture::new();
+    let repo = f.repo("dirty");
+    f.git(&repo, &["commit", "--allow-empty", "-qm", "Unpushed work"]);
+    fs::write(repo.join("work"), "uncommitted").unwrap();
+
+    let reason = format!("uncommitted changes in {}", repo.display());
+    for mode in ["--yes", "--dry-run"] {
+        let out = f.cli(&["delete", "github:tools/dirty", mode, "--format", "json"]);
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("Refusing to delete — {reason}.")),
+            "{stderr}"
+        );
+        assert!(repo.join("work").is_file());
+
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|error| panic!("expected a refusal report: {error}"));
+        assert_eq!(
+            report,
+            serde_json::json!({"path":repo.to_str().unwrap(),"details":["unpushed commits on main"],"deleted":false,"error":reason})
+        );
+    }
+}
+
+#[test]
+fn delete_reports_a_missing_checkout_in_yaml() {
+    let f = Fixture::new();
+    let repo = native(f.dir.path().join("comGithub/tools/missing"));
+    let out = f.cli(&["delete", "github:tools/missing", "--format", "yaml"]);
+    let message = format!("No local repo at {}", repo.display());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("error: {message}")));
+    let report: serde_json::Value =
+        serde_saphyr::from_str(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"path":repo.to_str().unwrap(),"details":[],"deleted":false,"error":message})
+    );
+
+    let out = f.cli(&["delete", "missing-namespace", "--format", "yaml"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn delete_reports_a_refusal_on_recheck() {
+    let f = Fixture::new();
+    let repo = f.parent();
+    f.while_asked(2, "comGithub/tools/parent", r#"echo work > "$R/work""#);
+
+    let out = f.cli(&[REMOVALS[0], &["--format", "json"]].concat());
+    assert_eq!(out.status.code(), Some(1));
+    f.assert_asked_twice();
+    assert!(repo.join("work").is_file());
+    let reason = format!("uncommitted changes in {}", repo.display());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("Kept {}: {reason}", repo.display())),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"path":repo.to_str().unwrap(),"details":[],"deleted":false,"error":reason})
+    );
+}
+
+#[test]
+fn delete_reports_inspection_failures() {
+    let f = Fixture::new();
+    let broken = f.repo("broken");
+    let no_origin = f.repo("no-origin");
+    f.git(&no_origin, &["remote", "remove", "origin"]);
+    f.tool(
+        "git",
+        r#"if [ "$1" = stash ]; then exit 1; fi
+PATH=${PATH#*:} exec git "$@""#,
+    );
+
+    for (name, path, diagnostic) in [
+        ("broken", broken, "git stash failed"),
+        (
+            "no-origin",
+            no_origin,
+            "Refusing to delete a repository without an origin",
+        ),
+    ] {
+        let out = f.cli(&[
+            "delete",
+            &format!("github:tools/{name}"),
+            "--format",
+            "json",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = stderr.trim_end().strip_prefix("error: ").unwrap();
+        assert!(message.starts_with(diagnostic), "{stderr}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({"path":path.to_str().unwrap(),"details":[],"deleted":false,"error":message})
+        );
+        assert!(path.is_dir());
+    }
+}
+
+#[test]
 fn locked_offline_worktree_blocks_deletion_and_cleanup_continues() {
     let f = Fixture::new();
     let repo = f.repo("offline");
@@ -137,6 +246,125 @@ fn locked_offline_worktree_blocks_deletion_and_cleanup_continues() {
         "{kept}"
     );
     assert!(clean.is_dir() && repo.is_dir());
+}
+
+#[test]
+fn cleanup_removes_in_layout_worktree_sorted_before_its_repository() {
+    cleanup_removes_in_layout_worktree("aa-app");
+}
+
+#[test]
+fn cleanup_removes_in_layout_worktree_sorted_after_its_repository() {
+    cleanup_removes_in_layout_worktree("zz-app");
+}
+
+fn cleanup_removes_in_layout_worktree(name: &str) {
+    let f = Fixture::new();
+    let repo = f.repo("app");
+    let other = f.repo("zzz-other");
+    let worktree = repo.with_file_name(name);
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let preview = f.cli(&[
+        "cleanup",
+        "--no-cache",
+        "--include-worktrees",
+        "--dry-run",
+        "--format=json",
+    ]);
+    let err = String::from_utf8_lossy(&preview.stderr);
+    assert!(preview.status.success(), "{err}");
+    assert_eq!(
+        err.matches(&worktree.display().to_string()).count(),
+        1,
+        "{err}"
+    );
+    let repositories = serde_json::json!([repo, other]);
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["candidates"], repositories);
+    assert!(repo.is_dir() && worktree.is_dir() && other.is_dir());
+
+    let cleanup = f.cli(&[
+        "cleanup",
+        "--no-cache",
+        "--include-worktrees",
+        "--yes",
+        "--format=json",
+    ]);
+    let err = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(cleanup.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&cleanup.stdout).unwrap();
+    assert_eq!(report["candidates"], repositories);
+    assert_eq!(report["deleted"], repositories);
+    assert!(!repo.exists() && !worktree.exists() && !other.exists());
+}
+
+#[test]
+fn cleanup_without_opt_in_keeps_in_layout_worktrees_and_removes_independent_clones() {
+    let f = Fixture::new();
+    let repo = f.repo("app");
+    let clone = f.repo("app.worktrees/independent");
+    f.git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:tools/app.git",
+        ],
+    );
+    let worktree = repo.with_file_name("app-topic");
+    f.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let cleanup = f.cli(&["cleanup", "--no-cache", "--yes", "--format=json"]);
+    let err = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(cleanup.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&cleanup.stdout).unwrap();
+    assert_eq!(report["deleted"], serde_json::json!([clone]));
+    assert!(repo.is_dir() && worktree.is_dir() && !clone.exists());
+}
+
+#[test]
+fn cleanup_still_lists_worktrees_whose_main_checkout_is_outside_the_layout() {
+    let f = Fixture::new();
+    let repo = f.repo("app");
+    let outside = native(f.dir.path().join("outside"));
+    fs::rename(&repo, &outside).unwrap();
+    let worktree = repo.with_file_name("app-topic");
+    f.git(
+        &outside,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "topic",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    let cleanup = f.cli(&["cleanup", "--no-cache", "--dry-run", "--format=json"]);
+    let err = String::from_utf8_lossy(&cleanup.stderr);
+    assert!(cleanup.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&cleanup.stdout).unwrap();
+    assert_eq!(report["candidates"], serde_json::json!([worktree]));
 }
 
 #[test]
