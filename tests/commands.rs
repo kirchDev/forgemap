@@ -40,6 +40,20 @@ fn first_forge_creates_a_yaml_config_with_only_that_forge() {
 }
 
 #[test]
+fn piped_version_is_plain_even_when_color_is_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["--version", "-V"] {
+        let out = cli(dir.path(), &["--color=always", flag]);
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            out.stdout,
+            concat!("forgemap ", env!("FORGEMAP_VERSION"), "\n").as_bytes()
+        );
+    }
+}
+
+#[test]
 fn help_and_invalid_arguments_have_distinct_exit_codes() {
     let dir = tempfile::tempdir().unwrap();
     let help = cli(dir.path(), &["help", "move"]);
