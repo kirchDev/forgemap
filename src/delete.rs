@@ -4,7 +4,9 @@ use crate::{
     git::{checkout_bytes, checkout_path, git, look_up},
     layout::{self, Repo},
     output::printable,
-    platform, tags,
+    platform,
+    projects::Projects,
+    tags,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
@@ -786,7 +788,15 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .as_secs() as i64;
     let mut candidates = vec![];
     let mut kept = vec![];
-    let repos = tags::select(layout::cached(ctx, a)?, a, None)?;
+    let mut repos = layout::cached(ctx, a)?;
+    let projects = Projects::read(&repos);
+    // A main checkout owns its worktrees even when a cleanup filter excludes it.
+    repos.retain(|repo| {
+        projects
+            .project(repo)
+            .is_none_or(|main| crate::git::checkout_command(&main.path).is_err())
+    });
+    let repos = tags::select(repos, a, None)?;
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
         let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
             return Ok(None);
