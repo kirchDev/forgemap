@@ -46,6 +46,12 @@ Tooling mirrors the kirchDev scaffold (`../scaffold/`) — diff against it befor
 - **`minimumReleaseAge: 4320`** blocks fresh versions — override locally if urgent, never change the default.
 - Integration tests in `tests/` exercise the executable. Criterion in `benches/scan.rs` measures cold scans, warm cache hits and rebuilds on temporary layouts.
 
+## Website
+
+- `apps/www` builds forgemap.dev with Nuxt and `@kirchdev/duxt` from `docs/`: its own pnpm root and lockfile, so a root install never pulls in Nuxt. `pnpm generate` there must stay green; it fails on a broken link, so link repository files outside `docs/` by their GitHub URL.
+- `apps/www/wrangler.jsonc` names the Worker `forgemap-www` and holds **no `routes`**: hostnames, routes, DNS and the `production` environment live in `kirchDev/infrastructure`, which attaches the routes to that name.
+- `.github/workflows/site.yml` builds on pull requests and publishes only from `main`, called by `release.yml` after each release or run by hand.
+
 ## Releases and CI
 
 - **`dev` is the integration branch**; `promotion-pr.yml` keeps the `dev → main` PR open. Merge it with a **merge commit, never squash** — release-please needs the individual `feat:`/`fix:` commits.
