@@ -1,0 +1,29 @@
+{
+  "project": "forgemap",
+  "primary": "#c2410c",
+  "primaryDark": "#fb923c",
+  "ink": "#15171e",
+  "inkDark": "#e8ebf2",
+  "bg": "#ffffff",
+  "bgDark": "#0b0f17",
+  "accent": null,
+  "contrast": {
+    "primaryOnBg": 5.18,
+    "primaryDarkOnBgDark": 8.47,
+    "inkOnBg": 17.9,
+    "inkDarkOnBgDark": 16.07
+  },
+  "fonts": {
+    "wordmark": "DejaVu Sans Mono Bold (outlined to paths, no font file needed)",
+    "cssFallback": "\"DejaVu Sans Mono\", Menlo, \"Bitstream Vera Sans Mono\", ui-monospace, monospace",
+    "cssWeight": 700,
+    "note": "Menlo is derived from the same Bitstream Vera design as DejaVu Sans Mono, so it is the closest live-text match on macOS."
+  },
+  "terminal": {
+    "truecolor": "38;2;251;146;60",
+    "ansi256": "38;5;209",
+    "lightTerminalTruecolor": "38;2;194;65;12",
+    "lightTerminalAnsi256": "38;5;166"
+  },
+  "rationale": "Two colours only: ember for the two path separators, ink for the type. No accent. Sibling of duxt: [d] becomes /f/."
+}

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" role="img" aria-label="forgemap">
+  <style>
+    .b { fill: #c2410c; } .i { fill: #15171e; stroke: #15171e; }
+    @media (prefers-color-scheme: dark) { .b { fill: #fb923c; } .i { fill: #e8ebf2; stroke: #e8ebf2; } }
+  </style>
+  <g transform="translate(18.0 819.4) scale(0.89962)" fill-rule="nonzero">
+    <path class="b" d="M0.0 110.0L150.0 110.0L365.0 -820.0L215.0 -820.0Z M706.6 110.0L856.6 110.0L1071.6 -820.0L921.6 -820.0Z"/>
+    <path class="i" stroke-width="14" stroke-linejoin="miter" d="M615.0 -594.7L615.0 -594.7L615.0 -546.9L783.0 -546.9L783.0 -437.0L615.0 -437.0L615.0 0.0L472.0 0.0L472.0 -437.0L339.2 -437.0L339.2 -546.9L472.0 -546.9L472.0 -585.0Q472.0 -683.6 513.0 -721.7Q554.0 -759.8 665.3 -759.8L665.3 -759.8L783.0 -759.8L783.0 -649.9L671.2 -649.9Q639.0 -649.9 627.5 -638.2Q616.0 -626.5 615.0 -594.7Z"/>
+  </g>
+</svg>
