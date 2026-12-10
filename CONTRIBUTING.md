@@ -17,6 +17,8 @@ The transition gate is `pnpm check && pnpm typecheck && pnpm test && pnpm build`
 
 For coverage install the pinned Rust toolchain's `llvm-tools-preview` component and `cargo-llvm-cov` 0.9.3. `pnpm test:coverage` runs the Rust tests under coverage, writes `coverage/lcov.info` and fails below 88 % line coverage.
 
+`pnpm bench` runs Criterion on a cold scan, a warm cache hit and an expired-cache rebuild. Tune its layout with `FORGEMAP_BENCH_FORGES`, `FORGEMAP_BENCH_OWNERS`, `FORGEMAP_BENCH_REPOS` and `FORGEMAP_BENCH_RUNS`, with a minimum of 10 statistical samples.
+
 ### Trying the CLI locally
 
 ```bash
