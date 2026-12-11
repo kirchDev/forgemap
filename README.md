@@ -14,7 +14,7 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/kirchDev/forgemap/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/kirchDev/forgemap/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/npm/l/forgemap.svg?style=flat-square&color=10b981)](LICENSE)
 
-**[Documentation](https://forgemap.dev)**
+**[📚 Documentation](https://forgemap.dev)**
 
 ![forgemap demo](.github/assets/demo.gif)
 
