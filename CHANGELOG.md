@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/kirchDev/forgemap/compare/v0.21.0...v0.22.0) (2026-12-11)
+
+
+### Features
+
+* **docs:** complete the comparison, list the decisions and brand the site ([#239](https://github.com/kirchDev/forgemap/issues/239)) ([f2b92c9](https://github.com/kirchDev/forgemap/commit/f2b92c9236ec8454e2651b24145b6d313052cfd3))
+
 ## [0.21.0](https://github.com/kirchDev/forgemap/compare/v0.20.0...v0.21.0) (2026-12-11)
 
 
