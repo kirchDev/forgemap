@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.21.0](https://github.com/kirchDev/forgemap/compare/v0.20.0...v0.21.0) (2026-12-11)
+
+
+### Features
+
+* introduce the /f/orgemap brand identity ([#228](https://github.com/kirchDev/forgemap/issues/228)) ([d31784a](https://github.com/kirchDev/forgemap/commit/d31784a1869369548f76859c82755c6ac43feb3d))
+
+
+### Bug Fixes
+
+* **delete:** group linked worktrees during cleanup ([#227](https://github.com/kirchDev/forgemap/issues/227)) ([b4d99ec](https://github.com/kirchDev/forgemap/commit/b4d99ecc69ef89d421022a75975cecbb3070c6a0))
+* **delete:** report checkout refusals in JSON and YAML ([#226](https://github.com/kirchDev/forgemap/issues/226)) ([3a1726a](https://github.com/kirchDev/forgemap/commit/3a1726a930b80abec483134b27f0684089ee2b6b))
+
 ## [0.20.0](https://github.com/kirchDev/forgemap/compare/v0.19.1...v0.20.0) (2026-12-08)
 
 
