@@ -41,10 +41,7 @@ export default defineNuxtConfig({
     }
   },
   nitro: {
-    prerender: {
-      // The social images time out when too many pages render at once.
-      concurrency: 4,
-      routes: ['/llms.txt', '/llms-full.txt', '/rss.xml']
-    }
+    // The social images time out when too many pages render at once.
+    prerender: { concurrency: 4 }
   }
 });

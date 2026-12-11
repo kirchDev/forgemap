@@ -1,6 +1,12 @@
 export default defineAppConfig({
   duxt: {
     title: 'forgemap',
+    // The /f/orgemap wordmark of the README, from docs/_assets/brand.
+    logo: {
+      src: '/wordmark.svg',
+      srcDark: '/wordmark-dark.svg',
+      alt: 'forgemap'
+    },
     locales: ['en-GB'],
     // The answer would go nowhere: the site is static and collects nothing.
     feedback: false,
@@ -11,6 +17,9 @@ export default defineAppConfig({
     ],
     feed: { path: '/releases', title: 'forgemap releases' },
     sidebar: { pageIcons: false },
+    // Nobody needs the decisions to use the tool, so they stand with the other
+    // pages about the project.
+    decisionLog: { section: 'contributing' },
     sections: [
       {
         label: 'Getting started',
@@ -78,6 +87,12 @@ export default defineAppConfig({
           label: 'Get started',
           to: '/getting-started',
           icon: 'lucide:arrow-right'
+        },
+        {
+          label: 'Compare tools',
+          to: '/getting-started/comparison',
+          icon: 'lucide:scale',
+          variant: 'outline'
         },
         {
           label: 'Configure forges',
