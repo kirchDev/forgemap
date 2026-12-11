@@ -37,7 +37,8 @@
   },
   "docs": {
     "preset": "cli",
-    "render": "duxt"
+    "render": "duxt",
+    "url": "https://forgemap.dev"
   },
   "work": {
     "tracker": "github",

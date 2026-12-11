@@ -1,11 +1,10 @@
 ---
 title: 'Getting started'
-description: 'Choose a local repository layout before cloning and understand the paths forgemap manages.'
+description: 'Install forgemap, clone the first repository, and learn how the local layout and slugs work.'
 ---
 
-Start with the shape of the local collection. A consistent root and forge
-directories make a checkout discoverable whether it was cloned today or was
-already on disk.
+Install forgemap, write a config, and clone a first repository into the layout. The
+layout page explains the paths forgemap manages and the slugs that name them.
 
 ::page-cards
 ::
