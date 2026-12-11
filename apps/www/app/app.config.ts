@@ -1,6 +1,12 @@
 export default defineAppConfig({
   duxt: {
     title: 'forgemap',
+    // The /f/orgemap wordmark of the README, from docs/_assets/brand.
+    logo: {
+      src: '/wordmark.svg',
+      srcDark: '/wordmark-dark.svg',
+      alt: 'forgemap'
+    },
     locales: ['en-GB'],
     // The answer would go nowhere: the site is static and collects nothing.
     feedback: false,
