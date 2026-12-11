@@ -5,8 +5,8 @@ icon: lucide:book-open-text
 ---
 
 forgemap gives every checkout a fixed place under one local root, whatever forge it
-came from. Run `forgemap clone owner/repo` once, and the repository lands at
-`<root>/<forge directory>/<namespace…>/<repository>`.
+came from. Clone a repository once, and it lands at
+`<root>/<forge directory>/<namespace…>/<repository>`:
 
 ```bash
 forgemap clone kirchDev/forgemap
