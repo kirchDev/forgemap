@@ -1,6 +1,8 @@
 ---
 title: 'Contributing'
-description: 'Maintainer material: how forgemap releases are signed, verified and published.'
+description: 'Maintainer material: how forgemap releases are signed, verified and published, and how the website is built.'
+icon: lucide:hammer
+navigation: false
 ---
 
 Setup, local builds and the commit rules are in
