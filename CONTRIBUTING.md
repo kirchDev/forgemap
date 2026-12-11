@@ -13,7 +13,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and Node 24 with pnpm 12, then run `pnpm install --frozen-lockfile` for the contributor tools and Husky hooks. Every change passes the gate `pnpm check && pnpm typecheck && pnpm test && pnpm build`; `pnpm check:fix` applies formatting.
 
-[Development](https://forgemap.dev/contributing/development) covers trying the CLI locally, what the tests run, coverage, benchmarks and the `/f/orgemap` brand. [The website](https://forgemap.dev/contributing/website) covers the docs site.
+[Development](https://forgemap.dev/contributing/development) covers trying the CLI locally, what the tests run, coverage and benchmarks. [The website](https://forgemap.dev/contributing/website) covers the docs site, and [Branding](https://forgemap.dev/contributing/branding) the `/f/orgemap` wordmark.
 
 ## Branching & PRs
 
