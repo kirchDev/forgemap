@@ -93,12 +93,6 @@ export default defineAppConfig({
           to: '/getting-started/comparison',
           icon: 'lucide:scale',
           variant: 'outline'
-        },
-        {
-          label: 'Configure forges',
-          to: '/configuration',
-          icon: 'lucide:settings',
-          variant: 'outline'
         }
       ],
       demo: {
