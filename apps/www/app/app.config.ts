@@ -11,6 +11,9 @@ export default defineAppConfig({
     ],
     feed: { path: '/releases', title: 'forgemap releases' },
     sidebar: { pageIcons: false },
+    // Nobody needs the decisions to use the tool, so they stand with the other
+    // pages about the project.
+    decisionLog: { section: 'contributing' },
     sections: [
       {
         label: 'Getting started',
