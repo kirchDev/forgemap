@@ -14,7 +14,7 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/kirchDev/forgemap/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/kirchDev/forgemap/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/npm/l/forgemap.svg?style=flat-square&color=10b981)](LICENSE)
 
-**[Documentation](https://forgemap.dev)**
+**[📚 Documentation](https://forgemap.dev)**
 
 ![forgemap demo](.github/assets/demo.gif)
 
@@ -37,7 +37,7 @@ npm install -g forgemap              # macOS, Linux and Windows x64
 cargo binstall --only-signed --strategies crate-meta-data forgemap
 ```
 
-Git is required on PATH, plus `gh`, `glab` or `gt` for GitHub, GitLab and Gitea forges. The signed standalone installer, Windows and the move from npm are in [Install forgemap](https://forgemap.dev/getting-started/install).
+Git is required on PATH, plus `gh`, `glab` or `gt` for GitHub, GitLab and Gitea forges. The signed standalone installer, Windows and the move from npm are in [Install forgemap](https://forgemap.dev/getting-started/installation).
 
 ```bash
 cd ~/projects                   # the directory that should hold all your repos

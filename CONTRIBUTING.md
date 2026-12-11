@@ -50,9 +50,13 @@ Use `wordmark.svg` for the full name and `mark.svg` for the compact `/f/`. Both 
 
 Husky lints and formats staged files on commit; if a hook fails, fix it and commit again — **no `--no-verify`** unless explicitly asked.
 
-## AI agents
+## Releases
 
-Agent guidance lives in [`AGENTS.md`](AGENTS.md). Claude Code (v2.1.277+) loads it only while no `CLAUDE.md` or `CLAUDE.local.md` sits in or above the working directory — don't add a `CLAUDE.md`.
+Once the `dev` → `main` promotion PR is merged, release-please opens a release PR on `main`, and merging it cuts the release, so you never bump a version or edit `CHANGELOG.md` yourself. How releases are signed and published is in [Release and distribution](https://forgemap.dev/contributing/release-and-distribution).
+
+## Agent instructions
+
+Agent guidance lives in [`AGENTS.md`](AGENTS.md); Claude Code (v2.1.277+) loads it only while no `CLAUDE.md` or `CLAUDE.local.md` sits in or above the working directory, so don't add one.
 
 ## License
 

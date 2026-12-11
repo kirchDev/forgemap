@@ -3,6 +3,8 @@ name = "forgemap"
 version = "0.14.0"
 edition = "2024"
 description = "Manage local repositories grouped by forge and namespace"
+homepage = "https://forgemap.dev"
+documentation = "https://forgemap.dev"
 repository = "https://github.com/kirchDev/forgemap"
 include = [
   "/src/*.rs",
