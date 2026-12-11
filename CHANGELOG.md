@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.23.0](https://github.com/kirchDev/forgemap/compare/v0.22.0...v0.23.0) (2026-12-11)
+
+
+### Features
+
+* **docs:** organize tool comparisons by section ([a96f3da](https://github.com/kirchDev/forgemap/commit/a96f3da88f8a821542c5a56d788e238490660ee3))
+* **docs:** organize tool comparisons by section ([#244](https://github.com/kirchDev/forgemap/issues/244)) ([2336cf6](https://github.com/kirchDev/forgemap/commit/2336cf60580960aa8d6087c6b532cdf994c4c324))
+* **docs:** publish upcoming documentation on main pushes ([6411d5e](https://github.com/kirchDev/forgemap/commit/6411d5e9b10e4010dff5fcc8f1eb86894847491e))
+* **docs:** publish upcoming documentation on main pushes ([#242](https://github.com/kirchDev/forgemap/issues/242)) ([9c09f56](https://github.com/kirchDev/forgemap/commit/9c09f56eddac925d0c3c04bbe4cb4d219d03c4b2))
+
+
+### Bug Fixes
+
+* **docs:** trim comparison notes to material differences ([f94e343](https://github.com/kirchDev/forgemap/commit/f94e3431e7857889938d66384a91e282a0156c18))
+
 ## [0.22.0](https://github.com/kirchDev/forgemap/compare/v0.21.0...v0.22.0) (2026-12-11)
 
 
