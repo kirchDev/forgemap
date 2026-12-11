@@ -4,7 +4,9 @@ use crate::{
     git::{checkout_bytes, checkout_path, git, look_up},
     layout::{self, Repo},
     output::printable,
-    platform, tags,
+    platform,
+    projects::Projects,
+    tags,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
@@ -75,6 +77,20 @@ impl Stopped {
         self.worktrees.iter().map(|path| path.to_str()).collect()
     }
 }
+
+#[derive(Debug)]
+struct Refusal {
+    reason: String,
+    message: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 fn git_dir(checkout: &Path) -> Result<Identity> {
     let dir = checkout_path(
@@ -431,7 +447,12 @@ impl Evaluation {
                     && r.name == self.repo.name
             })
             .context("Repository moved or left the configured layout")?;
-        let kept = |reason: String| anyhow!("Kept {}: {reason}", self.repo.path.display());
+        let kept = |reason: String| {
+            anyhow!(Refusal {
+                message: format!("Kept {}: {reason}", self.repo.path.display()),
+                reason,
+            })
+        };
         let recheck = |removed: &[&PathBuf]| -> Result<Self> {
             let now = evaluate(current.clone(), None)?.context("Repository changed")?;
             let changed = || {
@@ -693,6 +714,64 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         Ok(slug) => slug.resolve(ctx)?.with_local_spelling(ctx)?,
         Err(error) => layout::find_refused(ctx, input)?.ok_or(error)?,
     };
+    let path = r.path.clone();
+    let mut details = vec![];
+    let deleted = match delete_checkout(ctx, a, r, &mut details) {
+        Ok(deleted) => deleted,
+        Err(error) => {
+            let stopped = error.downcast_ref::<Stopped>();
+            let reason = if let Some(stopped) = stopped {
+                stopped.reason.clone()
+            } else if let Some(refusal) = error.downcast_ref::<Refusal>() {
+                let reason = &refusal.reason;
+                details.retain(|detail| !explains_refusal(detail, reason));
+                reason.clone()
+            } else {
+                format!("{error:#}")
+            };
+            let mut report = json!({
+                "path": path.to_str(), "details": details, "deleted": false, "error": reason,
+            });
+            if let Some(stopped) = stopped {
+                report["removedWorktrees"] = stopped.report();
+            }
+            let _ = crate::output::result(a, report);
+            return Err(error);
+        }
+    };
+    if deleted {
+        prune(ctx)?;
+    }
+    crate::output::result(
+        a,
+        json!({"path":path.to_str(),"details":details,"deleted":deleted}),
+    )
+}
+
+fn explains_refusal(detail: &str, reason: &str) -> bool {
+    detail == reason
+        || [
+            ("cannot inspect worktree ", "cannot inspect worktree: "),
+            ("external worktree ", "external worktree: "),
+            ("uncommitted changes in ", "uncommitted changes in "),
+        ]
+        .iter()
+        .any(|(detail_prefix, reason_prefix)| {
+            detail.starts_with(detail_prefix) && reason.starts_with(reason_prefix)
+        })
+        || (reason == "unpushed commits" && detail.starts_with("unpushed commits on "))
+        || reason
+            .strip_prefix("stashed work (")
+            .and_then(|stash| stash.strip_suffix(')'))
+            == Some(detail)
+}
+
+fn delete_checkout(
+    ctx: &Loaded,
+    a: &ArgMatches,
+    r: Repo,
+    details: &mut Vec<String>,
+) -> Result<bool> {
     ensure!(
         r.path.join(".git").exists(),
         "No local repo at {}",
@@ -702,7 +781,7 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut out = crate::output::progress(a);
     let line = format!("{}  {}", e.repo.qualified(), e.repo.path.display());
     writeln!(out, "{}", printable(&line))?;
-    let mut details = e.details();
+    *details = e.details();
     if e.unpushed {
         let branches = git(
             &e.repo.path,
@@ -748,36 +827,23 @@ pub fn delete(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         writeln!(out, "  worktree and local state: {details}")?;
     }
     writeln!(out)?;
-    if let Some(r) = blocker {
-        bail!("Refusing to delete — {r}.")
+    if let Some(reason) = blocker {
+        bail!(Refusal {
+            message: format!("Refusing to delete — {reason}."),
+            reason,
+        });
     }
-    let mut deleted = false;
     if flag(a, "dry-run") {
         Mark::Info.say("Dry run — nothing deleted.");
-    } else if confirm(
+        return Ok(false);
+    }
+    if confirm(
         a,
         &format!("Type \"yes\" to delete {} locally", e.repo.slug()),
     )? {
-        if let Err(error) = e.remove(ctx, a, false) {
-            if let Some(stopped) = error.downcast_ref::<Stopped>() {
-                let report = json!({
-                    "path": e.repo.path.to_str(),
-                    "details": details,
-                    "deleted": false,
-                    "error": stopped.reason,
-                    "removedWorktrees": stopped.report(),
-                });
-                crate::output::result(a, report)?;
-            }
-            return Err(error);
-        }
-        prune(ctx)?;
-        deleted = true;
+        return e.remove(ctx, a, false);
     }
-    crate::output::result(
-        a,
-        serde_json::json!({"path":e.repo.path.to_str(),"details":details,"deleted":deleted}),
-    )
+    Ok(false)
 }
 pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let days = strarg(a, "days").unwrap_or("365").parse::<u32>()?;
@@ -786,7 +852,15 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .as_secs() as i64;
     let mut candidates = vec![];
     let mut kept = vec![];
-    let repos = tags::select(layout::cached(ctx, a)?, a, None)?;
+    let mut repos = layout::cached(ctx, a)?;
+    let projects = Projects::read(&repos);
+    // A main checkout owns its worktrees even when a cleanup filter excludes it.
+    repos.retain(|repo| {
+        projects
+            .project(repo)
+            .is_none_or(|main| crate::git::checkout_command(&main.path).is_err())
+    });
+    let repos = tags::select(repos, a, None)?;
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
         let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
             return Ok(None);

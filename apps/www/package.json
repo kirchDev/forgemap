@@ -1,0 +1,24 @@
+{
+  "name": "forgemap-www",
+  "private": true,
+  "description": "forgemap.dev: the pages in docs/, rendered with duxt.",
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "deploy": "wrangler deploy",
+    "preview": "wrangler dev"
+  },
+  "dependencies": {
+    "@kirchdev/duxt": "^0.17.0",
+    "nuxt": "^4.6.4"
+  },
+  "devDependencies": {
+    "@iconify-json/vscode-icons": "^1.2.104",
+    "wrangler": "^4.171.0"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.27.0"
+}

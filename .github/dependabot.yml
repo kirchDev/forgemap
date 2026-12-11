@@ -25,6 +25,29 @@ updates:
           - 'minor'
           - 'patch'
 
+  # The website. `chore`, because a `fix` would release the CLI for it.
+  - package-ecosystem: 'npm'
+    commit-message:
+      prefix: 'chore(deps)'
+    directory: '/apps/www'
+    target-branch: 'dev'
+    schedule:
+      interval: 'weekly'
+    cooldown:
+      default-days: 3
+      exclude:
+        - '@kirchdev/duxt'
+    labels:
+      - 'dependencies'
+      - 'stack: javascript'
+    groups:
+      www-minor-patch:
+        patterns:
+          - '*'
+        update-types:
+          - 'minor'
+          - 'patch'
+
   - package-ecosystem: 'cargo'
     commit-message:
       prefix: 'fix(deps)'
@@ -92,6 +115,17 @@ updates:
     commit-message:
       prefix: 'fix(deps)'
       prefix-development: 'chore(deps-dev)'
+    labels:
+      - 'dependencies'
+      - 'stack: javascript'
+
+  - package-ecosystem: 'npm'
+    directory: '/apps/www'
+    schedule:
+      interval: 'weekly'
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: 'chore(deps)'
     labels:
       - 'dependencies'
       - 'stack: javascript'
