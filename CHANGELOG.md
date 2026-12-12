@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.23.1](https://github.com/kirchDev/forgemap/compare/v0.23.0...v0.23.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **docs:** drop per-cell sources and most comparison notes ([66cd9e7](https://github.com/kirchDev/forgemap/commit/66cd9e7829d532e3d9780a9bf5c00f8895216c6e))
+* **docs:** drop per-cell sources and most comparison notes ([#246](https://github.com/kirchDev/forgemap/issues/246)) ([fa9332a](https://github.com/kirchDev/forgemap/commit/fa9332a95b9b6eeb5e420ffc760d7a2f3d2b5974))
+
 ## [0.23.0](https://github.com/kirchDev/forgemap/compare/v0.22.0...v0.23.0) (2026-12-11)
 
 
