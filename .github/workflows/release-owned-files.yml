@@ -23,4 +23,4 @@ permissions:
 jobs:
   release-owned-files:
     name: Release-owned files
-    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
