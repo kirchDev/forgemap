@@ -1,8 +1,8 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 
 # The documentation site, forgemap.dev. A pull request that touches it only
-# builds the pages of that branch, which fails on a broken link. Pushes to main,
-# release.yml and manual runs on main build and publish both versions.
+# builds the pages of that branch and checks the published release-line setup.
+# Pushes to main, release.yml and manual runs on main build and publish the site.
 name: Site
 
 on:
@@ -68,6 +68,13 @@ jobs:
         working-directory: apps/www
         env:
           DOCS_SOURCE: ${{ github.event_name == 'pull_request' && 'checkout' || 'releases' }}
+        run: pnpm generate
+
+      - name: Verify the published release lines
+        if: github.event_name == 'pull_request'
+        working-directory: apps/www
+        env:
+          DOCS_SOURCE: releases
         run: pnpm generate
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
