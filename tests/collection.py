@@ -112,6 +112,8 @@ class Fixture(unittest.TestCase):
             self.env["PATH"] = os.pathsep.join(map(str, paths))
             for name in ("SystemRoot", "TEMP", "TMP", "PATHEXT"):
                 self.env[name] = os.environ[name]
+        else:
+            self.env["TMPDIR"] = str(self.root)
         if "LLVM_PROFILE_FILE" in os.environ:
             self.env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
 

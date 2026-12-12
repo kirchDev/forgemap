@@ -24,11 +24,18 @@ PWD=$(pwd)"#;
     fs::write(path.with_added_extension("exe"), launcher()).unwrap();
 }
 
-/// What a process needs from the environment of the tests. Nothing on Unix, except that
-/// coverage builds write each process's profile where the parent's goes.
+/// Keep temporary paths and coverage output when a fixture clears its environment.
+/// Windows also needs the system root and executable suffixes.
 pub fn environment() -> impl Iterator<Item = (OsString, OsString)> {
-    const KEPT: [&str; 5] = ["LLVM_PROFILE_FILE", "SystemRoot", "TEMP", "TMP", "PATHEXT"];
-    let kept = if cfg!(windows) { &KEPT } else { &KEPT[..1] };
+    const KEPT: [&str; 6] = [
+        "LLVM_PROFILE_FILE",
+        "TMPDIR",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "PATHEXT",
+    ];
+    let kept = if cfg!(windows) { &KEPT } else { &KEPT[..2] };
     std::env::vars_os().filter(move |(key, _)| kept.iter().any(|k| key.eq_ignore_ascii_case(k)))
 }
 
