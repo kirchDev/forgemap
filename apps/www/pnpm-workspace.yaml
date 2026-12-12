@@ -16,7 +16,3 @@ overrides:
   # GHSA-px8p-9vwx-vf98: satori pins fflate 0.7.3, the fix is 0.7.5. Remove this
   # once `pnpm why fflate` resolves 0.7.5 or later without it.
   fflate: ^0.7.5
-
-# Keep a data table for each section under the shared comparison header.
-patchedDependencies:
-  '@kirchdev/duxt@0.21.1': patches/@kirchdev__duxt@0.21.1.patch
