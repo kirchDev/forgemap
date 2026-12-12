@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.24.0](https://github.com/kirchDev/forgemap/compare/v0.23.2...v0.24.0) (2026-12-12)
+
+
+### Features
+
+* **docs:** brand and version the documentation site ([#252](https://github.com/kirchDev/forgemap/issues/252)) ([6358875](https://github.com/kirchDev/forgemap/commit/635887549267b9e8d1cb170fd4273fcb540c0385))
+
+
+### Bug Fixes
+
+* **docs:** compare all tools in one table ([#254](https://github.com/kirchDev/forgemap/issues/254)) ([3ce04ba](https://github.com/kirchDev/forgemap/commit/3ce04ba8aec68719d4d7b1a417d5ba58edbbd759))
+
 ## [0.23.2](https://github.com/kirchDev/forgemap/compare/v0.23.1...v0.23.2) (2026-12-12)
 
 
