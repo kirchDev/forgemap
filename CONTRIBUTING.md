@@ -15,6 +15,8 @@ Install Rust with rustup (the repository pins the toolchain), Git, Python 3 and 
 
 [Development](https://forgemap.dev/contributing/development) covers trying the CLI locally, what the tests run, coverage and benchmarks. [The website](https://forgemap.dev/contributing/website) covers the docs site, and [Branding](https://forgemap.dev/contributing/branding) the `/f/orgemap` wordmark.
 
+Give every Partly cell a short hover note explaining the limitation or condition, verified against the project's documentation or source. Reserve notes on Yes and No for marks readers might otherwise misinterpret. See the [comparison guidelines](docs/6.contributing/3.website.md#write-comparison-tables).
+
 ## Branching & PRs
 
 1. Branch off `dev` and open the PR against `dev`. Never push to `main`.

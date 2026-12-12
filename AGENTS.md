@@ -49,6 +49,7 @@ Tooling mirrors the kirchDev scaffold (`../scaffold/`) — diff against it befor
 ## Website
 
 - `apps/www` builds forgemap.dev with Nuxt and `@kirchdev/duxt` from `docs/`: its own pnpm root and lockfile, so a root install never pulls in Nuxt. `pnpm generate` there must stay green; it fails on a broken link, so link repository files outside `docs/` by their GitHub URL.
+- Every `:partly` comparison cell needs a short hover note explaining the limitation or condition, verified against the project's documentation or source. Use notes on `:yes` and `:no` only when the mark could otherwise mislead. See the [comparison guidelines](docs/6.contributing/3.website.md#write-comparison-tables).
 - `apps/www/wrangler.jsonc` names the Worker `forgemap-www` and holds **no `routes`**: hostnames, routes, DNS and the `production` environment live in `kirchDev/infrastructure`, which attaches the routes to that name.
 - `.github/workflows/site.yml` builds on pull requests and publishes only from `main`, called by `release.yml` after each release or run by hand.
 
