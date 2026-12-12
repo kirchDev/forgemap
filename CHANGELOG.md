@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.23.2](https://github.com/kirchDev/forgemap/compare/v0.23.1...v0.23.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** bump serde-saphyr from 2.2.0 to 3.0.0 ([2dfa8c5](https://github.com/kirchDev/forgemap/commit/2dfa8c5297ee0574bed37644b6f3570a06de7212))
+* **deps:** bump serde-saphyr from 2.2.0 to 3.0.0 ([#233](https://github.com/kirchDev/forgemap/issues/233)) ([0fb4aa3](https://github.com/kirchDev/forgemap/commit/0fb4aa3994b2a75cbd00393477ea6bfd094c952b))
+* **deps:** bump the cargo-minor-patch group across 1 directory with 3 updates ([#232](https://github.com/kirchDev/forgemap/issues/232)) ([db99eba](https://github.com/kirchDev/forgemap/commit/db99eba83d67c0d16b60ce9e251d03de3ceee3aa))
+* **deps:** bump windows-sys from 0.61.2 to 0.101.0 ([#234](https://github.com/kirchDev/forgemap/issues/234)) ([bb2d1fa](https://github.com/kirchDev/forgemap/commit/bb2d1fa7895e68f43a82ffcda026e88eaa0007d6))
+* **docs:** explain every partial comparison mark ([44b8858](https://github.com/kirchDev/forgemap/commit/44b8858acc255e7fbc3bed8ee154abb8e6e0ca0e))
+* **docs:** update duxt to 0.21.0 ([cdaed3f](https://github.com/kirchDev/forgemap/commit/cdaed3fc52e3c29a7fa5c34a4c1240fc4663387d))
+* **docs:** update duxt to 0.21.0 ([#250](https://github.com/kirchDev/forgemap/issues/250)) ([fefd6b1](https://github.com/kirchDev/forgemap/commit/fefd6b1eb8df3c8735218123ee35ca71a2faf127))
+* **test:** honor temporary directories in isolated fixtures ([6ba6d7c](https://github.com/kirchDev/forgemap/commit/6ba6d7c6f1a1d0ca2170481c79c05edc464fdab0))
+
 ## [0.23.1](https://github.com/kirchDev/forgemap/compare/v0.23.0...v0.23.1) (2026-12-12)
 
 
