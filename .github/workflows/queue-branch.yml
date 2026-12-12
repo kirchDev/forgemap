@@ -16,6 +16,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: kirchDev/workflows/.github/workflows/_queue-branch.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    uses: kirchDev/workflows/.github/workflows/_queue-branch.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
     secrets:
       BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
