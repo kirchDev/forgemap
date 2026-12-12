@@ -1,0 +1,78 @@
+diff --git a/app/components/content/Comparison.vue b/app/components/content/Comparison.vue
+index 609e005e0f7e1d406463603cdc29d3ff60dba270..e0834a0e7165380376d469b9f50677e6c94a17e4 100644
+--- a/app/components/content/Comparison.vue
++++ b/app/components/content/Comparison.vue
+@@ -82,11 +82,8 @@ interface Group {
+ }
+ 
+ /**
+- * ONE TABLE FOR A PAGE OF SECTIONS. A heading followed by a table, and tables
+- * that name the same products, are drawn as one table: the heading becomes a
+- * band across it, and the products are named once, in a header that stays in
+- * view. Drawn as a table per section, the names took a row of every section
+- * and the highlighted column broke at every heading.
++ * Adjacent tables with the same products share one horizontal scroller and
++ * one visible sticky header. Each part keeps its own data table.
+  */
+ const groups = (): Group[] => {
+   const out: Group[] = [];
+@@ -119,13 +116,11 @@ const groups = (): Group[] => {
+ };
+ 
+ /** Every row group of a table, the band of its part on the first. */
+-const bodies = (parts: Part[]) =>
+-  parts.flatMap(({ heading, sections }) =>
+-    sections.map((section, index) => ({
+-      ...section,
+-      heading: index === 0 ? heading : undefined
+-    }))
+-  );
++const bodies = ({ heading, sections }: Part) =>
++  sections.map((section, index) => ({
++    ...section,
++    heading: index === 0 ? heading : undefined
++  }));
+ 
+ // THE HEADER THAT STAYS. The table scrolls sideways in its own box, and a
+ // sticky element sticks only inside the box it scrolls in — so the table's own
+@@ -146,7 +141,7 @@ const measure = () => {
+     ...element.querySelectorAll<HTMLElement>('[data-duxt-comparison-group]')
+   ].map((group) => {
+     const bar = group.querySelector('[data-duxt-comparison-bar]');
+-    const table = group.querySelector('[role=group] table');
++    const table = group.querySelector('[role=group] table:last-child');
+     if (!bar || !table) return '';
+     const bottom = bar.getBoundingClientRect().bottom;
+     // Not over the last rows, where the bar stops with the table.
+@@ -276,16 +271,13 @@ onBeforeUnmount(() => cancelAnimationFrame(pending));
+           :aria-label="$t('duxt.page.comparison.label') as string"
+           class="typeset-scroll mt-0 scroll-ps-32 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:scroll-ps-60"
+         >
+-          <!-- The last line belongs to the cells, so that the frame can replace it.
+-             FIXED COLUMNS: the feature column one width and every product an
+-             equal share of the rest, so that the tables of one page — a
+-             section each — line up under each other, their highlighted
+-             column included. Left to the content, each table sized its
+-             columns after its own cells and the products jumped from one
+-             section to the next. The minimum keeps a narrow screen
+-             scrolling rather than squeezing a product to nothing. -->
++          <!-- Fixed column widths align all sections with the sticky header.
++             The bottom rule belongs to the cells in the final table. -->
+           <table
+-            class="mt-0 w-full min-w-[calc(var(--duxt-comparison-feature)+var(--duxt-comparison-products)*7.5rem)] table-fixed border-b-0 [--duxt-comparison-feature:8rem] sm:[--duxt-comparison-feature:15rem] [&>tbody:last-child>tr:last-child>*]:border-b"
++            v-for="(part, index) in parts"
++            :key="index"
++            :aria-labelledby="part.heading?.id"
++            class="mt-0 w-full min-w-[calc(var(--duxt-comparison-feature)+var(--duxt-comparison-products)*7.5rem)] table-fixed border-b-0 [--duxt-comparison-feature:8rem] sm:[--duxt-comparison-feature:15rem] [&:last-child>tbody:last-child>tr:last-child>*]:border-b"
+             :style="{ '--duxt-comparison-products': table.head.length - 1 }"
+           >
+             <colgroup>
+@@ -311,7 +303,7 @@ onBeforeUnmount(() => cancelAnimationFrame(pending));
+               </tr>
+             </thead>
+             <tbody
+-              v-for="({ heading, title, rows }, section) in bodies(parts)"
++              v-for="({ heading, title, rows }, section) in bodies(part)"
+               :key="section"
+             >
+               <!-- The section's heading, kept a heading for a screen reader and

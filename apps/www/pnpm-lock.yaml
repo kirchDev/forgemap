@@ -184,13 +184,16 @@ settings:
 overrides:
   fflate: ^0.7.5
 
+patchedDependencies:
+  '@kirchdev/duxt@0.21.1': 5f49388323193d8658ff89705ae340971d7e285e82ceb131a856f48718543a6a
+
 importers:
 
   .:
     dependencies:
       '@kirchdev/duxt':
         specifier: ^0.21.1
-        version: 0.21.1(6a78caea04fa73e317b8f91334d9cf8d)
+        version: 0.21.1(patch_hash=5f49388323193d8658ff89705ae340971d7e285e82ceb131a856f48718543a6a)(6a78caea04fa73e317b8f91334d9cf8d)
       nuxt:
         specifier: ^4.6.4
         version: 4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.17(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.17(supports-color@10.2.2)))(@oxc-project/types@0.160.0)(@vue/compiler-sfc@3.5.47)(acorn@8.19.0)(bare-buffer@3.7.4)(confbox@0.3.2)(db0@0.3.4)(dotenv@17.4.2)(esbuild@0.28.2)(giget@3.3.1)(lightningcss@1.33.0)(mlly@1.8.2)(oxc-parser@0.155.0)(rolldown@1.3.4)(rollup-plugin-visualizer@7.3.0(rolldown@1.3.4)(rollup@4.70.0))(rollup@4.70.0)(srvx@1.0.8)(supports-color@10.2.2)(terser@5.51.4)(typescript@5.9.3)(vite@8.4.1(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(yaml@2.9.1)
@@ -7236,7 +7239,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@kirchdev/duxt@0.21.1(6a78caea04fa73e317b8f91334d9cf8d)':
+  '@kirchdev/duxt@0.21.1(patch_hash=5f49388323193d8658ff89705ae340971d7e285e82ceb131a856f48718543a6a)(6a78caea04fa73e317b8f91334d9cf8d)':
     dependencies:
       '@iconify-json/flag': 1.2.16
       '@iconify-json/lucide': 1.2.165
