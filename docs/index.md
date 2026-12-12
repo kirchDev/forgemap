@@ -5,8 +5,8 @@ icon: lucide:book-open-text
 ---
 
 forgemap gives every checkout a fixed place under one local root, whatever forge it
-came from. Run `forgemap clone owner/repo` once, and the repository lands at
-`<root>/<forge directory>/<namespace…>/<repository>`.
+came from. Clone a repository once, and it lands at
+`<root>/<forge directory>/<namespace…>/<repository>`:
 
 ```bash
 forgemap clone kirchDev/forgemap
@@ -36,5 +36,5 @@ the collection.
 - **[Integrations](/integrations/shell-integration)**: forgemap works inside your shell
   through a wrapper and completion, inside coding agents through a skill, and inside
   programs without a shell through MCP. `self-update` keeps the installation current.
-- **[Contributing](/contributing)**: how forgemap releases are signed, verified and
+- **[Contributing](/contributing/development)**: how forgemap releases are signed, verified and
   published, and how this website is built.
