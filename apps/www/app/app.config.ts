@@ -7,6 +7,7 @@ export default defineAppConfig({
       srcDark: '/wordmark-dark.svg',
       alt: 'forgemap'
     },
+    ogImage: { accent: '#fb923c', theme: 'dark' },
     locales: ['en-GB'],
     // The answer would go nowhere: the site is static and collects nothing.
     feedback: false,
