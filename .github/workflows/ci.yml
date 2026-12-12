@@ -25,7 +25,7 @@ permissions:
 jobs:
   check:
     name: Repository checks
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
     with:
       gate: false
 
@@ -53,7 +53,7 @@ jobs:
 
   rust:
     name: Rust
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
     with:
       locked: true
       cargo-deny: false
@@ -92,7 +92,7 @@ jobs:
 
   node:
     name: Node
-    uses: kirchDev/workflows/.github/workflows/_ci-node.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    uses: kirchDev/workflows/.github/workflows/_ci-node.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
     with:
       coverage-artifact: ''
 
@@ -127,7 +127,7 @@ jobs:
       contents: read
       pull-requests: write
       checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@ef5ac81fb15daa8306e1e18b3b791e5b59e926a6 # v0.21.0
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
     with:
       # A single uploaded file lands at the artifact root.
       reports: lcov.info

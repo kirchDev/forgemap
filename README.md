@@ -49,6 +49,15 @@ forgemap cd laravel
 
 Configuration, forges, every command and the integrations for shells, coding agents and MCP are in the **[documentation](https://forgemap.dev)**.
 
+## 🎨 Assets & branding
+
+The `/f/orgemap` wordmark sets the name in DejaVu Sans Mono Bold, with the two path separators in ember.
+
+> [!NOTE]
+> The wordmark is **AI-assisted placeholder artwork** — a stand-in to be replaced at some point, with no fixed timeline. No image generator was involved: it is typeset, not drawn.
+
+The files, colors and font license are in [Branding](https://forgemap.dev/contributing/branding).
+
 ## 🤝 Contributing
 
 PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
