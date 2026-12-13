@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.1](https://github.com/kirchDev/forgemap/compare/v0.24.0...v0.24.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **docs:** update duxt to 0.22.1 ([#256](https://github.com/kirchDev/forgemap/issues/256)) ([d7be86c](https://github.com/kirchDev/forgemap/commit/d7be86c093e0c85eb79ccf56146052ccbd5b7702))
+
 ## [0.24.0](https://github.com/kirchDev/forgemap/compare/v0.23.2...v0.24.0) (2026-12-12)
 
 
