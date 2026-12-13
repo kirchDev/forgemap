@@ -35,18 +35,6 @@ export default defineNuxtConfig({
       link: [{ rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }]
     }
   },
-  hooks: {
-    'nitro:init'(nitro) {
-      if (!nitro.options.static) return;
-
-      // Include redirects that the crawler cannot discover from current links.
-      nitro.hooks.hook('prerender:routes', (routes) => {
-        for (const [path, rule] of Object.entries(nitro.options.routeRules)) {
-          if (rule.redirect && !/[*:]/.test(path)) routes.add(path);
-        }
-      });
-    }
-  },
   nitro: {
     // The social images time out when too many pages render at once.
     prerender: { concurrency: 4 }
