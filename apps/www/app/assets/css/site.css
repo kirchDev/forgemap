@@ -11,12 +11,6 @@
   --ring: var(--primary);
 }
 
-/* The terminal's lines are short. duxt has no setting for the window's width. */
-section:has(> #duxt-demo) > :not(h2) {
-  max-width: 48rem;
-  margin-inline: auto;
-}
-
 /* Keep long install commands readable on narrow screens. */
 [data-duxt-landing] [data-duxt-sync='install'] [data-duxt-tab-panel],
 [data-duxt-landing]
