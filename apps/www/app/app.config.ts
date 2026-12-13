@@ -218,6 +218,7 @@ README.md:3:TODO: Add a status page.`
           }
         }
       ],
+      featuresTitle: 'Manage your repositories',
       features: [
         {
           title: 'Predictable layout',
