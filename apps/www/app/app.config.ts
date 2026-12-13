@@ -64,8 +64,9 @@ export default defineAppConfig({
     },
     landing: {
       badge: {
-        label: 'Release notes',
-        icon: 'lucide:tag',
+        label: '{version} released',
+        icon: 'lucide:rocket',
+        variant: 'default',
         to: '/releases'
       },
       headline: 'Every repository in its place',
@@ -116,25 +117,34 @@ export default defineAppConfig({
         }
       ],
       demo: {
-        height: 'auto',
         tabs: [
           {
-            label: 'Terminal',
-            terminal: [
-              { prompt: '~/projects $' },
-              { command: 'forgemap list api --format slug' },
-              { output: 'acme/api' },
-              { command: 'forgemap cd api' },
-              { prompt: '~/projects/github/acme/api $' }
-            ]
+            label: 'Installation',
+            to: '/getting-started/installation'
           }
         ]
       },
       showcase: [
         {
+          badge: 'Configuration',
+          icon: 'lucide:settings',
           title: 'Choose where your repositories go',
           description:
-            'Set a root and give each forge its own directory. In this example, a short GitHub slug such as acme/api goes under github/, and work:platform/web goes under gitlab/.',
+            'Keep checkouts from different forges under one root. Map each forge to a local directory in your config.',
+          bullets: [
+            {
+              label: 'Resolve the root relative to the config file.',
+              icon: 'lucide:folder-tree'
+            },
+            {
+              label: 'Use GitHub by default for slugs such as acme/api.',
+              icon: 'lucide:git-branch'
+            },
+            {
+              label: 'Put work:platform/web under gitlab/platform/web.',
+              icon: 'lucide:folder-git-2'
+            }
+          ],
           action: { label: 'Configure forges', to: '/configuration/forges' },
           demo: {
             type: 'code',
@@ -158,9 +168,25 @@ forges:
           }
         },
         {
+          badge: 'Collection',
+          icon: 'lucide:layers',
           title: 'Work across your collection',
           description:
-            'See which checkouts have local changes, preview which remotes a sync would fetch, and search tracked files across all your repositories.',
+            'Inspect, sync, and search repositories across your configured forges from a single directory.',
+          bullets: [
+            {
+              label: 'See the branch and local changes in each checkout.',
+              icon: 'lucide:git-branch'
+            },
+            {
+              label: 'Preview fetches before contacting remotes.',
+              icon: 'lucide:download'
+            },
+            {
+              label: 'Find matches in tracked files.',
+              icon: 'lucide:search'
+            }
+          ],
           action: {
             label: 'Check status and sync',
             to: '/collection/status-and-sync'
@@ -242,24 +268,31 @@ README.md:3:TODO: Add a status page.`
           icon: 'lucide:tags'
         }
       ],
-      highlightsTitle: 'Integrations and updates',
+      highlightsTitle: 'More tools for your collection',
       highlights: [
         {
-          title: 'MCP server',
-          description:
-            'Connect an MCP client to find, search, clone, and fetch repositories.',
+          title: 'Find and fetch repositories through MCP',
           icon: 'lucide:cable'
         },
         {
-          title: 'Shell integration',
-          description: 'Use forgemap cd to enter a checkout in your shell.',
+          title: 'Jump to checkouts with shell integration',
           icon: 'lucide:terminal'
         },
         {
-          title: 'Self-update',
-          description:
-            'Update through your package manager or verify and install a signed standalone release.',
+          title: 'Verify and install signed standalone updates',
           icon: 'lucide:file-lock'
+        },
+        {
+          title: 'Set Git identities by forge or namespace',
+          icon: 'lucide:user-cog'
+        },
+        {
+          title: 'Back up and restore your clone list',
+          icon: 'lucide:archive-restore'
+        },
+        {
+          title: 'See disk usage by forge and namespace',
+          icon: 'lucide:hard-drive'
         }
       ]
     }

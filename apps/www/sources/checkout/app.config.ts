@@ -1,5 +1,9 @@
+import { version } from '../../../../package.json';
+
 export default defineAppConfig({
   duxt: {
+    // Match the checkout's changelog while it serves the upcoming docs.
+    version: `v${version}`,
     sources: [
       {
         path: 'docs',
