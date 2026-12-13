@@ -1,7 +1,7 @@
 export default defineAppConfig({
   duxt: {
     title: 'forgemap',
-    // The /f/orgemap wordmark of the README, from docs/_assets/brand.
+    // Generated from docs/_assets/brand/brand.json.
     logo: {
       src: '/wordmark.svg',
       srcDark: '/wordmark-dark.svg',

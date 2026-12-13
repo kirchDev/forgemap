@@ -1,5 +1,5 @@
 :root {
-  /* The ember of the wordmark's slashes, from docs/_assets/brand/theme.json. */
+  /* The light and dark accents from docs/_assets/brand/brand.json. */
   --primary: #c2410c;
   --primary-foreground: oklch(1 0 0);
   --ring: var(--primary);
