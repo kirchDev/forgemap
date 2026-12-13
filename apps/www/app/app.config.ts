@@ -116,6 +116,7 @@ export default defineAppConfig({
         }
       ],
       demo: {
+        height: 'auto',
         tabs: [
           {
             label: 'Terminal',
