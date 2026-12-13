@@ -6,6 +6,11 @@
     { "text": "/", "color": "accent" },
     { "text": "orgemap", "color": "text" }
   ],
+  "faviconSegments": [
+    { "text": "/", "color": "accent" },
+    { "text": "f", "color": "text" },
+    { "text": "/", "color": "accent" }
+  ],
   "colors": {
     "text": { "light": "#15171e", "dark": "#e8ebf2" },
     "accent": { "light": "#c2410c", "dark": "#fb923c" }
@@ -17,6 +22,5 @@
     "file": "package/dist/fonts/geist-sans/Geist-Bold.ttf",
     "sha256": "f911b9088a14bbc90214a8c0c69fed11320f6976fb9445a90029b2196879b2f8"
   },
-  "faviconText": "/f/",
   "outputs": ["docs/_assets/brand", "apps/www/public"]
 }
