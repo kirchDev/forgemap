@@ -8,9 +8,6 @@ use forgemap::platform::native;
 
 mod shim;
 
-const GH_REPLY: &str = r#"github_repo() { printf 'HTTP/2.0 200 OK\r\n\r\n{"full_name":"%s"}' "$1"; }
-"#;
-
 struct Fixture {
     dir: tempfile::TempDir,
 }
@@ -24,11 +21,12 @@ impl Fixture {
     }
 
     fn tool(&self, name: &str, body: &str) {
+        let path = self.dir.path().join(name);
         if name == "gh" {
-            shim::tool(&self.dir.path().join(name), &format!("{GH_REPLY}{body}"));
-            return;
+            shim::github_tool(&path, body);
+        } else {
+            shim::tool(&path, body);
         }
-        shim::tool(&self.dir.path().join(name), body);
     }
 
     fn command(&self, program: &str) -> Command {
