@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.25.0](https://github.com/kirchDev/forgemap/compare/v0.24.1...v0.25.0) (2026-12-14)
+
+
+### Features
+
+* **docs:** add the generated brand assets ([#261](https://github.com/kirchDev/forgemap/issues/261)) ([b78047f](https://github.com/kirchDev/forgemap/commit/b78047fdaa9c16c7e1928c47d3b0aeea90b343c3))
+* **docs:** expand the forgemap landing page ([#262](https://github.com/kirchDev/forgemap/issues/262)) ([f1459d1](https://github.com/kirchDev/forgemap/commit/f1459d1204334f6e9bf31342fbc0d486a773ab11))
+* **docs:** polish the landing page ([#264](https://github.com/kirchDev/forgemap/issues/264)) ([259c219](https://github.com/kirchDev/forgemap/commit/259c219834167fb048465558d648ee2fb4db49c3))
+* **docs:** show a terminal on the landing page ([#266](https://github.com/kirchDev/forgemap/issues/266)) ([82c5d50](https://github.com/kirchDev/forgemap/commit/82c5d5040f2b6184b59b7fa721e712668d3a01ba))
+
+
+### Bug Fixes
+
+* **docs:** standardize contributing base pages ([#259](https://github.com/kirchDev/forgemap/issues/259)) ([57052bc](https://github.com/kirchDev/forgemap/commit/57052bcbd110ae3236e7b439ade923a8f735f526))
+* **docs:** update duxt to 0.23.0 ([#263](https://github.com/kirchDev/forgemap/issues/263)) ([5b78d46](https://github.com/kirchDev/forgemap/commit/5b78d46f8effe6c7fb76fcb1e61400722327fa6c))
+* **docs:** update duxt to 0.24.0 ([#265](https://github.com/kirchDev/forgemap/issues/265)) ([232e231](https://github.com/kirchDev/forgemap/commit/232e2319d60db0b36ef4659dd5da4f5ff6c63ca0))
+* **docs:** update duxt to 0.24.1 ([#267](https://github.com/kirchDev/forgemap/issues/267)) ([456fa0b](https://github.com/kirchDev/forgemap/commit/456fa0ba159bf56e2ee7b87a111a798bdab8d5aa))
+* **docs:** update duxt to 0.25.0 ([#268](https://github.com/kirchDev/forgemap/issues/268)) ([8f68695](https://github.com/kirchDev/forgemap/commit/8f686955e46126cd893dd32d17ad57e8b3e6a935))
+
 ## [0.24.1](https://github.com/kirchDev/forgemap/compare/v0.24.0...v0.24.1) (2026-12-13)
 
 
