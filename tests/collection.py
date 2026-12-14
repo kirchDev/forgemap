@@ -2743,6 +2743,17 @@ exec /usr/bin/git "$@\"""")
         self.cli("delete", "az:org/My Project/app", "--yes")
         self.assertFalse(path.exists())
 
+    def test_azure_mirror_accepts_encoded_clone_addresses(self):
+        base = self.azure_config()
+        remote = self.repo("origin/org/My Project/_git/Shared Repo")
+        self.git(remote, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://dev.azure.com/")
+        origin = "https://dev.azure.com/org/My%20Project/_git/Shared%20Repo"
+        path = base / "org/My Project/Shared Repo"
+
+        self.assertEqual(self.cli("clone", "--mirror", "--https", origin).stdout, f"{path}\n")
+        self.assertEqual(self.git(path / ".git", "config", "remote.origin.url"), origin)
+        self.assertEqual(self.cli("clone", "--mirror", "--https", origin).stdout, f"{path}\n")
+
     def test_azure_import_and_move_follow_both_origin_forms(self):
         tree = self.root / "collection"
         self.repo("collection/azure/org/My Project/one", "git@ssh.dev.azure.com:v3/org/My%20Project/one")

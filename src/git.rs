@@ -194,16 +194,25 @@ fn verify_mirror(path: &Path, git_dir: &Path) -> Result<()> {
         "Expected the mirror Git directory at {}",
         git_dir.display()
     );
-    let mirror = |args: &[&str]| git_output(&mut local_git(path), path, args);
+    let mirror = |args: &[&str]| git_stdout(&mut local_git(path), path, args);
     ensure!(
         mirror(&[
             "config",
             "--local",
+            "-z",
             "--bool",
             "--get",
             "remote.origin.mirror"
-        ])? == "true"
-            && mirror(&["config", "--local", "--get-all", "remote.origin.fetch"])? == MIRROR_REFS,
+        ])? == b"true\0"
+            && mirror(&[
+                "config",
+                "--local",
+                "-z",
+                "--get-all",
+                "remote.origin.fetch"
+            ])?
+            .strip_suffix(b"\0")
+                == Some(MIRROR_REFS.as_bytes()),
         "Expected a mirror of every origin ref"
     );
     Ok(())
@@ -1213,18 +1222,29 @@ fn existing_mirror_target(ctx: &Loaded, repo: Repo, requested: bool) -> Result<C
 }
 
 fn mirror_origin(git: &mut Command, path: &Path) -> Result<String> {
-    git_output(
+    let raw = git_stdout(
         git,
         path,
-        &["config", "--local", "--get-all", "remote.origin.url"],
-    )
+        &["config", "--local", "-z", "--get-all", "remote.origin.url"],
+    )?;
+    let origin = std::str::from_utf8(raw.strip_suffix(b"\0").unwrap_or(&raw))?;
+    ensure!(
+        !origin.chars().any(char::is_control),
+        "Expected a single mirror origin URL"
+    );
+    Ok(origin.into())
 }
 
 fn verify_mirror_origin(ctx: &Loaded, repo: &Repo, git: &mut Command) -> Result<()> {
     let origin = mirror_origin(git, &repo.path)?;
+    let credentials = url::Url::parse(&origin).is_ok_and(|url| {
+        url.password().is_some()
+            || matches!(url.scheme(), "https" | "http") && !url.username().is_empty()
+    });
     ensure!(
-        Address::parse(&origin)
-            .is_some_and(|address| !address.has_web_login() && belongs_to(ctx, repo, &address)),
+        !credentials
+            && layout::resolve_remote(ctx, &origin, Some(&repo.forge))
+                .is_ok_and(|remote| remote.identity(ctx) == repo.identity(ctx)),
         mismatch(repo)
     );
     Ok(())
