@@ -71,6 +71,7 @@ enum Effect {
 enum Kind {
     /// The value of an option.
     Option(&'static str),
+    Count(&'static str),
     Flag(&'static str),
     Positional,
     /// With an owner, since a bare name is a fuzzy search.
@@ -147,6 +148,24 @@ static TOOLS: &[Tool] = &[
         ],
     },
     Tool {
+        name: "list_gone_repositories",
+        title: "List repositories that are gone or moved",
+        about: "Find cloned repositories gone from or renamed on their forge.",
+        command: &["list", "--gone"],
+        effect: Effect::Remote,
+        params: &[
+            optional("query", Kind::Positional, "Fuzzy search in owner/repo"),
+            OWNER,
+            TAG,
+            WORKTREES,
+            optional(
+                "limit",
+                Kind::Count("--limit"),
+                "Maximum number of findings",
+            ),
+        ],
+    },
+    Tool {
         name: "get_repository_path",
         title: "Find the folder of a repository",
         about: "Get the folder of one cloned repository or worktree.",
@@ -161,8 +180,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "get_repository_status",
         title: "Show the Git status of repositories",
-        about: "Show branch, uncommitted changes, commits ahead and behind, stashes and last \
-                commit of cloned repositories. Without filters: of all of them.",
+        about: "Show the last commit and identify mirrors. For working checkouts, also show \
+                branch, uncommitted changes, commits ahead and behind, and stashes.",
         command: &["status"],
         effect: Effect::Local,
         params: &[QUERY, OWNER, TAG, WORKTREES],
@@ -225,8 +244,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "clone_repository",
         title: "Clone a repository",
-        about: "Download a repository into its forgemap folder. Changes nothing if it is already \
-                cloned. The hooks of the forgemap config do not run.",
+        about: "Download a repository into its forgemap folder, using the forge's mirror setting. \
+                Changes nothing if it is already cloned. Forgemap clone hooks do not run.",
         command: &["clone", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,
@@ -238,7 +257,7 @@ static TOOLS: &[Tool] = &[
             optional(
                 "branch",
                 Kind::Option("--branch"),
-                "Check out this branch instead of the default one",
+                "Check out this branch instead of the default one (working checkouts only)",
             ),
             optional(
                 "history",
@@ -299,11 +318,11 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "fetch_repositories",
         title: "Fetch from the remotes",
-        about: "Run git fetch in cloned repositories. Without filters: in all of them. Files and \
-                local branches stay as they are. Remote-tracking branches move to the state of \
-                the remote, also after a force-push there. None is deleted. Skips repositories \
-                whose Git settings let a fetch change local branches. Replaces local tags if the \
-                repository is configured that way.",
+        about: "Run git fetch in cloned repositories, without filters in all. Files and local \
+                branches stay. Remote-tracking branches follow the remote, even after a \
+                force-push. None is deleted. Skips repositories whose Git settings let a fetch \
+                change local branches. Replaces local tags if the repository is configured that \
+                way. Reports changed refs per repository.",
         command: &["sync", "--no-prune", "--skip-mirrors"],
         effect: Effect::Change {
             destructive: true,
@@ -363,6 +382,7 @@ impl Tool {
         for param in self.params {
             let mut schema = match param.kind {
                 Kind::Flag(_) => json!({"type": "boolean"}),
+                Kind::Count(_) => json!({"type": "integer", "minimum": 0}),
                 Kind::Choice(words) => {
                     let words: Vec<_> = words.iter().map(|(word, _)| word).collect();
                     json!({"type": "string", "enum": words})
@@ -435,6 +455,13 @@ impl Tool {
                 {
                     options.push(option.to_owned());
                 }
+                continue;
+            }
+            if let Kind::Count(option) = param.kind {
+                let count = value
+                    .as_u64()
+                    .with_context(|| format!("{name} must be a nonnegative integer"))?;
+                options.push(format!("{option}={count}"));
                 continue;
             }
             let text = value

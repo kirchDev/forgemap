@@ -15,6 +15,17 @@
     },
     "protocol": { "$ref": "#/$defs/protocol" },
     "worktrees": { "$ref": "#/$defs/worktrees" },
+    "sync": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Default number of parallel sync workers (default: 4)."
+        }
+      }
+    },
     "profiles": {
       "type": "object",
       "propertyNames": { "pattern": "^[a-zA-Z0-9._-]+$" },
@@ -119,7 +130,8 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/namespace" }
         },
-        "protocol": { "$ref": "#/$defs/protocol" }
+        "protocol": { "$ref": "#/$defs/protocol" },
+        "mirror": { "type": "boolean", "default": false }
       }
     }
   }

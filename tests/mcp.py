@@ -142,7 +142,13 @@ class Mcp(collection.Fixture):
 
     def wait_for(self, done):
         deadline = time.monotonic() + 20
-        while not done():
+        while True:
+            try:
+                if done():
+                    return
+            except PermissionError:
+                # Windows refuses to open a file while another process writes it.
+                pass
             self.assertLess(time.monotonic(), deadline, "nothing happened")
             time.sleep(0.02)
 
@@ -223,6 +229,8 @@ exec /usr/bin/git "$@" """)
             {tool["name"]: (list(tool["inputSchema"]["properties"]), tool["annotations"]) for tool in tools},
             {
                 "list_repositories": (["query", "owner", "tag", "worktrees"], READ),
+                "list_gone_repositories": (["query", "owner", "tag", "worktrees", "limit"],
+                                          {**READ, "openWorldHint": True}),
                 "get_repository_path": (["repository"], READ),
                 "get_repository_status": (["query", "owner", "tag", "worktrees"], READ),
                 "get_disk_usage": (["query", "owner", "tag"], READ),
@@ -426,6 +434,31 @@ exec /usr/bin/git "$@" """)
         # No match is an answer.
         self.assertEqual(client.report("search_code", pattern="absent", query="good"), [])
 
+    def test_configured_mirror_clone_status_and_safe_fetch(self):
+        self.config.write_text(json.dumps({
+            "defaultForge": "backup",
+            "forges": {"backup": {"type": "git", "host": "git.example.test", "dir": "backup",
+                                  "protocol": "https", "mirror": True}},
+        }))
+        origin = self.repo("origin/team/app.git")
+        self.git(origin, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://git.example.test/")
+        self.git(origin, "branch", "old")
+        client = self.client()
+        path = self.root / "backup/team/app"
+        self.assertEqual(client.report("clone_repository", repository="backup:team/app"),
+                         [{"slug": "backup:team/app", "path": str(path)}])
+        row, = client.report("get_repository_status", query="team/app")
+        self.assertTrue(row["status"]["mirror"])
+        self.assertIsNone(row["status"]["branch"])
+        self.git(origin, "branch", "-D", "old")
+        self.git(origin, "branch", "new")
+        row, = client.report("fetch_repositories", query="team/app")
+        self.assertEqual((row["action"], row["reason"]), ("skip", "mirror"))
+        self.assertEqual(self.git(path / ".git", "for-each-ref", "--format=%(refname)"),
+                         "refs/heads/main\nrefs/heads/old")
+        self.assertIn("--branch", client.fail("clone_repository", repository="backup:team/app", branch="main"))
+        client.close()
+
     def test_clone_runs_no_hooks_and_asks_nothing(self):
         directory = self.home / ".config/forgemap"
         directory.mkdir(parents=True)
@@ -534,6 +567,29 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.assertEqual(every, ["github:team/new", "github:team/old"])
         self.assertEqual(client.report("list_uncloned_repositories", owner="absent"), [])
 
+    def test_gone_repositories_reports_a_move_with_its_worktree(self):
+        repo = self.repo("comGithub/team/backup", "https://github.com/original/old.git")
+        linked = self.root / "linked"
+        self.git(repo, "worktree", "add", "-qb", "topic", str(linked))
+        self.cli("tag", "add", "archive", "team/backup")
+        self.repo("comGithub/team/unselected")
+        self.repo("comGithub/other/backup")
+        self.tool("gh", """
+test "$1 $2 $3" = 'api repos/original/old --include' || exit 9
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n{"full_name":"new-owner/new-repo"}'
+""")
+        client = self.client()
+        [result] = client.report("list_gone_repositories", query="backup", tag="archive",
+                                 owner="team", worktrees=True, limit=1)
+        self.assertEqual(result, {"forge": "github", "owner": "team", "repo": "backup",
+                                  "localPath": str(repo), "status": "moved",
+                                  "origin": "github:original/old", "destination": "github:new-owner/new-repo",
+                                  "worktrees": [{"forge": "github", "owner": "team", "repo": "backup",
+                                                 "localPath": str(linked), "branch": "topic",
+                                                 "head": self.git(repo, "rev-parse", "HEAD"),
+                                                 "locked": False, "prunable": False}]})
+        self.assertEqual(self.git(repo, "remote", "get-url", "origin"), "https://github.com/original/old.git")
+
     def test_worktrees_tags_and_fetch(self):
         origin = self.repo("origin/team/app")
         self.git(origin, "branch", "gone")
@@ -552,7 +608,10 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.git(origin, "branch", "new")
         client = self.client()
         self.assertEqual(client.report("fetch_repositories", query="team/app"),
-                         [{"slug": "team/app", "action": "fetch", "dryRun": False}])
+                         [{"slug": "team/app", "forge": "github", "path": str(repo), "kind": "checkout",
+                           "action": "fetch", "reason": None, "dryRun": False, "error": None,
+                           "status": "updated", "refs": [{"ref": "refs/remotes/origin/new", "old": None,
+                                                           "new": self.git(origin, "rev-parse", "HEAD")}]}])
         refs = self.git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin").splitlines()
         self.assertIn("refs/remotes/origin/new", refs)
         self.assertIn("refs/remotes/origin/gone", refs)
@@ -633,7 +692,11 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.git(repo, "fetch", "-q")
         self.git(origin, "branch", "-D", "x")
         self.git(origin, "branch", "x/y")
-        self.assertIn("git remote prune --dry-run", self.client().fail("fetch_repositories"))
+        texts, failed = self.client().call("fetch_repositories")
+        self.assertTrue(failed)
+        row, = json.loads(texts[0])
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("git remote prune --dry-run", row["error"])
         self.cli("sync")
         self.assertIn("origin/x/y", self.git(repo, "branch", "-r"))
 

@@ -376,27 +376,34 @@ fn sync() -> Command {
             "dry-run",
             "Show which repositories would be fetched, pulled or skipped",
         ))
+        .arg(
+            flag(
+                "changed",
+                "Report only repositories with ref changes or errors",
+            )
+            .conflicts_with("dry-run"),
+        )
         .arg(flag(
             "pull",
-            "Pull --ff-only instead of fetch. Dirty working trees are skipped.",
+            "Pull --ff-only instead of fetch. Skips dirty working trees and mirrors.",
         ))
         .arg(
             flag(
                 "no-prune",
-                "Keep remote-tracking branches that the remote has deleted",
+                "Keep deleted remote-tracking branches and deleted refs in mirrors",
             )
             .conflicts_with("pull"),
         )
         .arg(
             flag(
                 "skip-mirrors",
-                "Skip repositories whose Git settings let a fetch change local branches",
+                "Skip mirrors and other repositories where fetch can change local branches",
             )
             .conflicts_with("pull"),
         )
         .arg(option(
             "concurrency",
-            "Number of parallel workers (default: 4)",
+            "Number of parallel workers (default: sync.concurrency or 4)",
         ))
         .arg(flag(
             "sequential",
@@ -510,7 +517,7 @@ fn grep() -> Command {
 
 fn status() -> Command {
     Command::new("status")
-        .about("Show branch, dirty, ahead/behind, and last commit per repo")
+        .about("Show checkout status or mirror state, and the last commit per repo")
         .arg(flag("strict", "Exit 1 if any selected repository is dirty"))
         .arg(flag(
             "worktrees",
@@ -596,11 +603,13 @@ fn move_command() -> Command {
 fn list() -> Command {
     Command::new("list").about("List cloned repos; with a query, fuzzy-match by owner/repo and print matches").visible_alias("ls")
 .arg(flag("worktrees", "Show every linked worktree below its project"))
+.arg(flag("gone", "Check origins and report repositories that are gone or moved"))
         .arg(Arg::new("query").help("Optional search term (matched fuzzily against <owner>/<repo>). Omit to list every repo."))
-.arg(option("format","Output format: auto (default), pretty, path, slug, json, or yaml. auto picks pretty in a TTY, path when piped."))
+.arg(option("format","Output format: auto (default), pretty, path, slug, json, or yaml. auto picks pretty in a TTY, path when piped.")
+    .value_parser(["auto", "pretty", "path", "slug", "json", "yaml"]))
 .arg(option("filter","filter").action(ArgAction::Append))
 .arg(tag_filter())
-.arg(option("limit","Maximum number of matches to print (default: unlimited)"))
+.arg(option("limit","Maximum number of matches to print (default: unlimited)").value_parser(value_parser!(usize)))
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
 }
 
@@ -710,6 +719,7 @@ fn clone() -> Command {
     Command::new("clone").about("Clone one or more repos into the local layout, or discover uncloned repos")
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL — several, space-separated, are cloned in parallel").num_args(1..).conflicts_with_all(["all","forge","namespace","owned","filter","archived","no-forks"]))
 .arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules","shallow","partial","no-hooks"]))
+.arg(flag("mirror","Clone every ref into a bare mirror").conflicts_with_all(["list","branch","submodules","shallow","partial"]))
 .arg(flag("all","Clone all filtered repositories without the picker"))
 .arg(flag("yes","Skip confirmation for --all").requires("all"))
 .arg(option("forge","Discover repositories on this forge only"))

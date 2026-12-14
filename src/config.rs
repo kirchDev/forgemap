@@ -12,6 +12,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{IsTerminal, Write},
+    num::NonZeroUsize,
     path::{Component, Path, PathBuf},
     str::FromStr,
 };
@@ -21,6 +22,22 @@ pub type Profile = BTreeMap<String, String>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktrees {
     pub dir: PathBuf,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncConfig {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sync_concurrency"
+    )]
+    pub concurrency: Option<NonZeroUsize>,
+}
+
+fn sync_concurrency<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<NonZeroUsize>, D::Error> {
+    NonZeroUsize::deserialize(value).map(Some)
 }
 
 /// A program to run in every new checkout from this host. A misspelled `namespace`
@@ -63,6 +80,8 @@ pub struct Forge {
     pub web_base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirror: bool,
 }
 pub fn parse_web_base(value: &str) -> Result<url::Url> {
     let url = url::Url::parse(value).context("Invalid HTTPS endpoint")?;
@@ -141,6 +160,8 @@ pub struct Config {
     pub hooks: Vec<Hook>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<Worktrees>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncConfig>,
     pub root: PathBuf,
     pub default_forge: String,
     pub forges: IndexMap<String, Forge>,
@@ -151,6 +172,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             worktrees: None,
+            sync: None,
             profiles: BTreeMap::new(),
             allow_unsafe_keys: Profile::new(),
             hooks: Vec::new(),
