@@ -228,6 +228,27 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.cli("list", "--gone", "empty", "--format", "json").stdout.strip(), "[]")
         self.cli("list", "--gone", "--limit=-1", code=2)
 
+    def test_list_gone_matches_git_diagnostics_that_omit_http_userinfo(self):
+        base = self.azure_config()
+        gone = self.repo(base / "org/infra/lost", "https://org@dev.azure.com/org/infra/_git/lost")
+        self.repo(base / "org/infra/denied", "https://org@dev.azure.com/org/infra/_git/denied")
+        self.repo(base / "org/infra/other", "https://org@dev.azure.com/org/infra/_git/other")
+        self.tool("git", """
+case " $* " in
+    *" ls-remote -- https://org@dev.azure.com/org/infra/_git/lost ")
+        echo "fatal: repository 'https://dev.azure.com/org/infra/_git/lost/' not found" >&2; exit 128;;
+    *" ls-remote -- https://org@dev.azure.com/org/infra/_git/denied ")
+        echo "fatal: unable to access 'https://dev.azure.com/org/infra/_git/denied/': The requested URL returned error: 403" >&2; exit 128;;
+    *" ls-remote -- https://org@dev.azure.com/org/infra/_git/other ")
+        echo "fatal: unable to access 'https://dev.azure.com/org/infra/_git/unrelated/': The requested URL returned error: 404" >&2; exit 128;;
+esac
+exec /usr/bin/git "$@"
+""")
+        out = self.cli("list", "--gone", "--format", "json", code=1)
+        self.assertEqual([(r["status"], r["localPath"]) for r in json.loads(out.stdout)], [("gone", str(gone))])
+        self.assertIn("az:org/infra/denied Git lookup failed (HTTP 403)", out.stderr)
+        self.assertIn("az:org/infra/other Git could not check the remote", out.stderr)
+
     def test_list_gone_uses_repository_lookups_on_gitlab_and_gitea(self):
         self.gitea()
         config_path = self.root / "forgemap.config.json"

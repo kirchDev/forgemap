@@ -472,7 +472,13 @@ fn git_remote(cmd: &mut Command, slug: &str, origin: &str) -> Result<Option<Remo
                     || line.ends_with("Permission denied (publickey).")),
             "Git authentication or access was denied"
         );
-        if let Some(status) = err.lines().find_map(|line| git_http_status(line, origin)) {
+        // Git omits HTTP userinfo from fatal diagnostics.
+        let redacted = http_origin_without_userinfo(origin);
+        let diagnostic_origin = redacted.as_deref().unwrap_or(origin);
+        if let Some(status) = err
+            .lines()
+            .find_map(|line| git_http_status(line, diagnostic_origin))
+        {
             if status == 404 {
                 return Ok(None);
             }
@@ -481,7 +487,9 @@ fn git_remote(cmd: &mut Command, slug: &str, origin: &str) -> Result<Option<Remo
         if err.lines().any(|line| {
             line.strip_prefix("fatal: repository '")
                 .and_then(|line| line.strip_suffix("' not found"))
-                .is_some_and(|url| url.trim_end_matches('/') == origin.trim_end_matches('/'))
+                .is_some_and(|url| {
+                    url.trim_end_matches('/') == diagnostic_origin.trim_end_matches('/')
+                })
         }) {
             return Ok(None);
         }
@@ -503,6 +511,16 @@ fn git_remote(cmd: &mut Command, slug: &str, origin: &str) -> Result<Option<Remo
         addresses: None,
         empty: false,
     }))
+}
+
+fn http_origin_without_userinfo(origin: &str) -> Option<String> {
+    let (scheme, rest) = origin.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/')?;
+    let (_, host) = authority.rsplit_once('@')?;
+    Some(format!("{scheme}://{host}/{path}"))
 }
 
 fn git_http_status(line: &str, origin: &str) -> Option<u16> {
