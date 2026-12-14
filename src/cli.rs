@@ -376,6 +376,13 @@ fn sync() -> Command {
             "dry-run",
             "Show which repositories would be fetched, pulled or skipped",
         ))
+        .arg(
+            flag(
+                "changed",
+                "Report only repositories with ref changes or errors",
+            )
+            .conflicts_with("dry-run"),
+        )
         .arg(flag(
             "pull",
             "Pull --ff-only instead of fetch. Skips dirty working trees and mirrors.",
@@ -396,7 +403,7 @@ fn sync() -> Command {
         )
         .arg(option(
             "concurrency",
-            "Number of parallel workers (default: 4)",
+            "Number of parallel workers (default: sync.concurrency or 4)",
         ))
         .arg(flag(
             "sequential",

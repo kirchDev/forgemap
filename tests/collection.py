@@ -293,6 +293,170 @@ exec /usr/bin/git "$@"
         self.cli("sync")
         self.assertEqual(self.git(mirror, "for-each-ref", "--format=%(refname)"), "refs/heads/main\nrefs/notes/backup")
 
+    def test_sync_changed_reports_only_mirrors_with_ref_changes(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"github": {"type": "github", "host": "github.com", "dir": "comGithub", "protocol": "https"}},
+        }))
+        changed = self.repo("origin/team/changed.git")
+        self.repo("origin/team/stable.git")
+        old = self.git(changed, "rev-parse", "HEAD")
+        self.git(changed, "branch", "gone")
+        self.git(changed, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://github.com/")
+        self.tool("gh", r"""
+case "$1 $2 $3" in
+  'repo clone '*) exec /usr/bin/git clone --mirror "$3" "$4" ;;
+  api\ user/repos\?*)
+    printf 'HTTP/2 200 OK\r\n\r\n[{"full_name":"team/changed","archived":false,"fork":false},{"full_name":"team/stable","archived":false,"fork":false}]' ;;
+  *) exit 8 ;;
+esac
+""")
+        self.cli("clone", "--mirror", "--all", "--yes", "--namespace", "team")
+        args = ("sync", "--changed", "--format=json")
+        self.assertEqual(json.loads(self.cli(*args).stdout), [])
+        self.git(changed, "commit", "--allow-empty", "-qm", "update")
+        new = self.git(changed, "rev-parse", "HEAD")
+        self.git(changed, "branch", "-D", "gone")
+        self.git(changed, "update-ref", "refs/notes/backup", new)
+        self.git(changed, "tag", "v1")
+        row, = json.loads(self.cli(*args).stdout)
+        self.assertEqual({key: row[key] for key in ("slug", "forge", "path", "kind", "action", "dryRun", "status", "error", "refs")}, {
+            "slug": "team/changed", "forge": "github", "kind": "mirror", "action": "fetch",
+            "path": str(self.root / "comGithub/team/changed"), "dryRun": False, "status": "updated", "error": None,
+            "refs": [{"ref": "refs/heads/gone", "old": old, "new": None},
+                     {"ref": "refs/heads/main", "old": old, "new": new},
+                     {"ref": "refs/notes/backup", "old": None, "new": new},
+                     {"ref": "refs/tags/v1", "old": None, "new": new}],
+        })
+        self.assertEqual(json.loads(self.cli(*args).stdout), [])
+
+    def test_sync_reports_changes_from_a_fetch_that_partly_fails(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        origin = self.repo("origin")
+        checkout = self.repo("comGithub/team/alpha", origin.as_uri())
+        self.repo("comGithub/team/stable")
+        self.git(checkout, "remote", "add", "missing", (self.root / "fixture-secret").as_uri())
+        self.git(origin, "branch", "new")
+        out = self.cli("sync", "--format=json", code=1)
+        self.assertNotIn("fixture-secret", out.stdout + out.stderr)
+        failed, stable = json.loads(out.stdout)
+        self.assertEqual((failed["slug"], failed["status"], stable["slug"], stable["status"]),
+                         ("team/alpha", "failed", "team/stable", "unchanged"))
+        self.assertEqual(failed["error"], "Failed to sync team/alpha")
+        self.assertEqual(failed["refs"], [{"ref": "refs/remotes/origin/new", "old": None,
+                                           "new": self.git(origin, "rev-parse", "HEAD")}])
+        self.assertEqual(json.loads(self.cli("sync", "--changed", "--format=json", code=1).stdout),
+                         [dict(failed, refs=[])])
+
+    def test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        origin = self.repo("origin")
+        before = self.repo("comGithub/team/before", origin.as_uri())
+        after = self.repo("comGithub/team/after", origin.as_uri())
+        self.git(origin, "branch", "new")
+        self.tool("git", r"""
+case "$1:$(basename "$PWD")" in
+  for-each-ref:before) echo fixture-secret >&2; exit 1 ;;
+  for-each-ref:after) if [ -f fetched ]; then echo fixture-secret >&2; exit 1; fi ;;
+  fetch:after) touch fetched ;;
+esac
+exec /usr/bin/git "$@"
+""")
+        out = self.cli("sync", "--changed", "--format=json", code=1)
+        self.assertNotIn("fixture-secret", out.stdout + out.stderr)
+        rows = {row["slug"]: row for row in json.loads(out.stdout)}
+        self.assertIn("before syncing", rows["team/before"]["error"])
+        self.assertIn("Cannot determine ref changes", rows["team/after"]["error"])
+        self.assertEqual([(row["status"], row["refs"]) for row in rows.values()], [("failed", [])] * 2)
+        self.assertNotIn("origin/new", self.git(before, "branch", "-r"))
+        self.assertIn("origin/new", self.git(after, "branch", "-r"))
+
+    def test_sync_pull_reports_net_changes_and_keeps_previews_local(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        origin = self.repo("origin")
+        old = self.git(origin, "rev-parse", "HEAD")
+        checkout = self.root / "comGithub/team/app"
+        checkout.parent.mkdir(parents=True)
+        self.git(self.root, "clone", "-q", origin.as_uri(), str(checkout))
+        self.mirror("comGithub/team/mirror", origin)
+        self.git(origin, "commit", "--allow-empty", "-qm", "update")
+        new = self.git(origin, "rev-parse", "HEAD")
+        self.cli("sync", "--changed", "--dry-run", code=2)
+        preview = json.loads(self.cli("sync", "--pull", "--dry-run", "--format=json").stdout)
+        self.assertEqual([(r["action"], r["status"], r["refs"]) for r in preview],
+                         [("pull", None, []), ("skip", None, [])])
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), old)
+        pulled, skipped = json.loads(self.cli("sync", "--pull", "--format=json").stdout)
+        self.assertEqual(pulled["refs"], [{"ref": ref, "old": old, "new": new} for ref in
+                                         ("refs/heads/main", "refs/remotes/origin/main")])
+        self.assertEqual((skipped["action"], skipped["reason"], skipped["status"], skipped["refs"]),
+                         ("skip", "mirror", "unchanged", []))
+        self.git(origin, "commit", "--allow-empty", "-qm", "another update")
+        out = self.cli("sync", "--pull", "--changed")
+        self.assertEqual(out.stdout, "team/app — 0 added, 2 modified, 0 deleted\n")
+        self.assertEqual(out.stderr, "")
+        self.assertIn("status: updated", self.cli("sync", "--changed", "--format=yaml").stdout)
+
+    def test_sync_config_concurrency_is_positive_in_json_and_yaml(self):
+        for extension, invalid, valid in (("json", '{"sync":{"concurrency":0}}', '{"sync":{"concurrency":2}}'),
+                                          ("yaml", "sync:\n  concurrency: 0\n", "sync:\n  concurrency: 2\n")):
+            with self.subTest(format=extension):
+                config = self.root / f"forgemap.config.{extension}"
+                config.write_text(invalid)
+                try:
+                    self.cli("sync", code=1)
+                    config.write_text(valid)
+                    self.assertIn("concurrency", self.cli("config", "show").stdout)
+                finally:
+                    config.unlink()
+
+    def test_sync_serializes_linked_ref_stores_within_the_worker_limit(self):
+        (self.root / "forgemap.config.yaml").write_text("sync:\n  concurrency: 1\n")
+        origin = self.repo("origin")
+        main = self.repo("comGithub/team/main", origin.as_uri())
+        linked = self.root / "comGithub/team/linked"
+        self.git(main, "worktree", "add", "-qb", "linked", str(linked))
+        self.repo("comGithub/team/unrelated", origin.as_uri())
+        tokens = self.root / "workers"
+        tokens.mkdir()
+        self.tool("git", f"""
+if [ "$1" = fetch ]; then
+    name=$(basename "$PWD")
+    dir='{tokens.as_posix()}'
+    store=shared
+    [ "$name" != unrelated ] || store=unrelated
+    [ "$EXPECT_PARALLEL" = 1 ] || store=all
+    mkdir "$dir/$store" || exit 1
+    trap 'rmdir "$dir/$store"' EXIT
+    if [ "$EXPECT_PARALLEL" = 1 ]; then
+        touch "$dir/ready-$name"
+        case "$name" in
+            linked|unrelated)
+                other=linked
+                [ "$name" != linked ] || other=unrelated
+                for i in $(seq 30); do
+                    [ ! -f "$dir/ready-$other" ] || break
+                    sleep 0.1
+                done
+                [ -f "$dir/ready-$other" ] || exit 1 ;;
+        esac
+    else
+        sleep 0.2
+    fi
+    /usr/bin/git "$@"
+    exit $?
+fi
+exec /usr/bin/git "$@"
+""")
+        self.git(origin, "branch", "new")
+        args = ("sync", "--format=json")
+        self.cli(*args)
+        self.cli(*args, "--concurrency=3", "--sequential")
+        self.env["EXPECT_PARALLEL"] = "1"
+        self.git(origin, "branch", "another")
+        rows = json.loads(self.cli(*args, "--concurrency=2").stdout)
+        self.assertEqual([(r["slug"], r["status"]) for r in rows],
+                         [("team/linked", "updated"), ("team/main", "unchanged"), ("team/unrelated", "updated")])
+
     def test_status_distinguishes_mirrors_from_checkouts_and_plain_bare_repositories(self):
         (self.root / "forgemap.config.json").write_text("{}")
         origin = self.repo("origin")
@@ -2089,7 +2253,9 @@ exec /usr/bin/git "$@"
         self.assertEqual(heads, {"frozen": old, "invalid": old, "free": new})
         rows = json.loads(self.cli("sync", "--pull", "--query=frozen", "--format=json").stdout)
         self.assertEqual(
-            rows, [{"slug": "team/frozen", "action": "skip", "reason": "frozen", "dryRun": False}]
+            rows, [{"slug": "team/frozen", "forge": "github", "path": str(team / "frozen"),
+                    "kind": "checkout", "action": "skip", "reason": "frozen", "dryRun": False,
+                    "status": "unchanged", "refs": [], "error": None}]
         )
         self.cli("sync")
         self.assertEqual(self.git(team / "frozen", "rev-parse", "origin/main"), new)

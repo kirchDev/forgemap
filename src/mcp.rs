@@ -303,7 +303,8 @@ static TOOLS: &[Tool] = &[
                 local branches stay as they are. Remote-tracking branches move to the state of \
                 the remote, also after a force-push there. None is deleted. Skips repositories \
                 whose Git settings let a fetch change local branches. Replaces local tags if the \
-                repository is configured that way.",
+                repository is configured that way. Reports each repository's status and ref \
+                changes.",
         command: &["sync", "--no-prune", "--skip-mirrors"],
         effect: Effect::Change {
             destructive: true,

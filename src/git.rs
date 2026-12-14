@@ -13,9 +13,11 @@ use crate::{
 use anstyle::Style;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ArgMatches;
+use indexmap::IndexMap;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -65,12 +67,17 @@ pub fn pool<T: Sync, U: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> U +
 
 /// The worker limit shared by `sync`, `exec`, `restore` and batch clones.
 pub fn worker_limit(a: &ArgMatches) -> Result<usize> {
+    worker_limit_with_default(a, 4)
+}
+
+fn worker_limit_with_default(a: &ArgMatches, default: usize) -> Result<usize> {
     if flag(a, "sequential") {
         return Ok(1);
     }
     Ok(strarg(a, "concurrency")
-        .unwrap_or("4")
-        .parse::<usize>()?
+        .map(str::parse::<usize>)
+        .transpose()?
+        .unwrap_or(default)
         .max(1))
 }
 
@@ -1718,9 +1725,108 @@ pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     ensure!(!flag(a, "strict") || !has_dirty, "Dirty repositories found");
     Ok(())
 }
-enum Synced {
-    Ran(&'static str),
-    Skipped(&'static str),
+#[derive(Serialize)]
+struct RefChange {
+    #[serde(rename = "ref")]
+    name: String,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+fn snapshot_refs(path: &Path) -> Result<BTreeMap<String, String>> {
+    let output = network(
+        local_git(path)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(symref)",
+                "refs/",
+            ]),
+    )?;
+    // Git can exit successfully after warning that it skipped a broken ref.
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "Git could not enumerate all refs"
+    );
+    let mut refs = BTreeMap::new();
+    for line in std::str::from_utf8(&output.stdout)?.lines() {
+        let (name, value) = line.split_once('\0').context("Missing Git ref name")?;
+        let (oid, symbolic) = value.split_once('\0').context("Missing Git object ID")?;
+        if symbolic.is_empty() {
+            refs.insert(name.to_owned(), oid.to_owned());
+        }
+    }
+    Ok(refs)
+}
+
+fn ref_changes(
+    before: BTreeMap<String, String>,
+    mut after: BTreeMap<String, String>,
+) -> Vec<RefChange> {
+    let mut changes = Vec::new();
+    for (name, old) in before {
+        let new = after.remove(&name);
+        if new.as_ref() != Some(&old) {
+            changes.push(RefChange {
+                name,
+                old: Some(old),
+                new,
+            });
+        }
+    }
+    changes.extend(after.into_iter().map(|(name, new)| RefChange {
+        name,
+        old: None,
+        new: Some(new),
+    }));
+    changes.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    changes
+}
+
+#[derive(Default)]
+struct Synced {
+    mirror: bool,
+    reason: Option<&'static str>,
+    refs: Vec<RefChange>,
+}
+
+struct SyncTarget {
+    path: PathBuf,
+    mirror: bool,
+}
+
+impl SyncTarget {
+    fn open(path: &Path, group_by_store: bool) -> Result<(PathBuf, Self)> {
+        let (mut git, mirror) = repository_command(path)?;
+        let store = if group_by_store {
+            let common = git_stdout(
+                &mut git,
+                path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?;
+            let common = platform::canonicalize(&path_line(&common)).with_context(|| {
+                format!(
+                    "Cannot resolve the Git common directory for {}",
+                    path.display()
+                )
+            })?;
+            platform::folded(&common)
+        } else {
+            path.to_owned()
+        };
+        let checkout = git
+            .get_current_dir()
+            .context("Missing checkout path")?
+            .to_path_buf();
+        Ok((
+            store,
+            Self {
+                path: checkout,
+                mirror,
+            },
+        ))
+    }
 }
 
 /// Why a fetch could write more than remote-tracking branches, tags and other refs of no branch.
@@ -1765,21 +1871,31 @@ fn changes_branches(path: &Path) -> Result<Option<&'static str>> {
     Ok((!safe).then_some("its Git settings let a fetch change local branches"))
 }
 
-fn sync_repo(repo: &Repo, forge: &Forge, slug: &str, a: &ArgMatches) -> Result<Synced> {
-    let (mut git, mirror) = repository_command(&repo.path)?;
+fn sync_repo(
+    target: &SyncTarget,
+    forge: &Forge,
+    slug: &str,
+    a: &ArgMatches,
+    synced: &mut Synced,
+) -> Result<()> {
+    let path = &target.path;
+    let mirror = target.mirror;
     let pull = flag(a, "pull");
     let skip_mirrors = flag(a, "skip-mirrors");
     if mirror && (pull || skip_mirrors) {
-        return Ok(Synced::Skipped("mirror"));
+        synced.reason = Some("mirror");
+        return Ok(());
     }
     if pull {
         // Read last, so that it is as close to the pull as possible.
-        let dirty = dirty(&repo.path)?;
-        if crate::tags::frozen(&repo.path)? {
-            return Ok(Synced::Skipped("frozen"));
+        let dirty = dirty(path)?;
+        if crate::tags::frozen(path)? {
+            synced.reason = Some("frozen");
+            return Ok(());
         }
         if dirty {
-            return Ok(Synced::Skipped("dirty"));
+            synced.reason = Some("dirty");
+            return Ok(());
         }
     }
 
@@ -1804,18 +1920,22 @@ fn sync_repo(repo: &Repo, forge: &Forge, slug: &str, a: &ArgMatches) -> Result<S
         vec!["fetch", "--all", prune]
     };
     if skip_mirrors {
-        if let Some(reason) = changes_branches(&repo.path)? {
-            return Ok(Synced::Skipped(reason));
+        if let Some(reason) = changes_branches(path)? {
+            synced.reason = Some(reason);
+            return Ok(());
         }
         // A submodule has settings of its own.
         args.push("--no-recurse-submodules");
     }
     if flag(a, "dry-run") {
-        return Ok(Synced::Ran(args[0]));
+        return Ok(());
     }
+    let mut git = local_git(path);
     if mirror {
         github_mirror_credentials(&mut git, forge)?;
     }
+    let before = snapshot_refs(path)
+        .with_context(|| format!("Cannot inspect refs before syncing {slug}"))?;
     let result = network(
         git.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_SSH_COMMAND", BATCH_SSH)
@@ -1823,6 +1943,9 @@ fn sync_repo(repo: &Repo, forge: &Forge, slug: &str, a: &ArgMatches) -> Result<S
             .env("LANGUAGE", "en")
             .args(&args),
     );
+    let after = snapshot_refs(path)
+        .with_context(|| format!("Cannot determine ref changes after syncing {slug}"))?;
+    synced.refs = ref_changes(before, after);
     if !result.as_ref().is_ok_and(|out| out.status.success()) {
         // Git's own text can contain an address with a password, so only this case is named.
         // The remote can write the same words, so the advice is a command that deletes nothing.
@@ -1838,55 +1961,124 @@ fn sync_repo(repo: &Repo, forge: &Forge, slug: &str, a: &ArgMatches) -> Result<S
         );
         bail!("Failed to sync {slug}");
     }
-    Ok(Synced::Ran(args[0]))
+    Ok(())
 }
 
 pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let repos = rows(ctx, a)?;
     let dry_run = flag(a, "dry-run");
-    let workers = worker_limit(a)?;
+    let changed = flag(a, "changed");
+    let structured = crate::output::structured(a);
+    let default = ctx
+        .cfg
+        .sync
+        .as_ref()
+        .and_then(|sync| sync.concurrency)
+        .map_or(4, |n| n.get());
+    let workers = worker_limit_with_default(a, default)?;
     let mut slug_counts = HashMap::new();
     for repo in &repos {
         *slug_counts
             .entry((&repo.owner, &repo.name))
             .or_insert(0usize) += 1;
     }
-    let results = pool(&repos, workers, |r| {
-        let slug = if slug_counts[&(&r.owner, &r.name)] > 1 {
-            r.qualified()
-        } else {
-            r.slug()
-        };
-        let result = sync_repo(r, &ctx.cfg.forges[&r.forge], &slug, a);
-        (slug, result)
+    let slugs: Vec<_> = repos
+        .iter()
+        .map(|r| {
+            if slug_counts[&(&r.owner, &r.name)] > 1 {
+                r.qualified()
+            } else {
+                r.slug()
+            }
+        })
+        .collect();
+    let mut stores = IndexMap::<_, Vec<_>>::new();
+    let mut results = Vec::with_capacity(repos.len());
+    let group_by_store = workers > 1 && !dry_run;
+    let targets = pool(&repos, workers, |r| {
+        SyncTarget::open(&r.path, group_by_store)
     });
+    for (i, target) in targets.into_iter().enumerate() {
+        match target {
+            Ok((store, target)) => stores.entry(store).or_default().push((i, target)),
+            Err(error) => results.push((i, Synced::default(), Err(error))),
+        }
+    }
+    // Keep both snapshots and the operation together for linked worktrees.
+    let groups: Vec<_> = stores.into_values().collect();
+    results.extend(
+        pool(&groups, workers, |group| {
+            group
+                .iter()
+                .map(|(i, target)| {
+                    let r = &repos[*i];
+                    let mut synced = Synced {
+                        mirror: target.mirror,
+                        ..Synced::default()
+                    };
+                    let result = sync_repo(
+                        target,
+                        &ctx.cfg.forges[&r.forge],
+                        &slugs[*i],
+                        a,
+                        &mut synced,
+                    );
+                    (*i, synced, result)
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten(),
+    );
+    results.sort_unstable_by_key(|(i, _, _)| *i);
     let mut report = vec![];
     let mut failed = false;
-    for (slug, result) in results {
-        match result {
-            Ok(Synced::Skipped(reason)) => {
-                if crate::output::structured(a) {
-                    report.push(
-                        json!({"slug":slug,"action":"skip","reason":reason,"dryRun":dry_run}),
-                    );
-                } else if dry_run {
-                    println!("Would skip {} ({reason})", printable(&slug));
+    for (i, synced, result) in results {
+        let r = &repos[i];
+        let slug = &slugs[i];
+        let error = result.err().map(|error| error.to_string());
+        if let Some(error) = &error {
+            failed = true;
+            Mark::Error.say(printable(error));
+        }
+        let updated = !synced.refs.is_empty();
+        let action = if synced.reason.is_some() {
+            "skip"
+        } else if flag(a, "pull") {
+            "pull"
+        } else {
+            "fetch"
+        };
+        if structured && (!changed || updated || error.is_some()) {
+            let status = (!dry_run).then(|| {
+                if error.is_some() {
+                    "failed"
+                } else if updated {
+                    "updated"
                 } else {
-                    let name = printable(&slug);
-                    Mark::Warning.say(format!("{name} — skipped ({reason})"));
+                    "unchanged"
                 }
-            }
-            Ok(Synced::Ran(action)) => {
-                if crate::output::structured(a) {
-                    report.push(json!({"slug":slug,"action":action,"dryRun":dry_run}));
-                } else if dry_run {
-                    println!("Would {action} {}", printable(&slug));
+            });
+            report.push(json!({
+                "slug": slug, "forge": r.forge, "path": r.path.to_str(),
+                "kind": if synced.mirror { "mirror" } else { "checkout" },
+                "action": action, "reason": synced.reason, "dryRun": dry_run,
+                "status": status, "refs": synced.refs, "error": error,
+            }));
+        } else if !structured && error.is_none() {
+            let name = printable(slug);
+            if dry_run {
+                match synced.reason {
+                    Some(reason) => println!("Would skip {name} ({reason})"),
+                    None => println!("Would {action} {name}"),
                 }
-            }
-            Err(error) => {
-                failed = true;
-                Mark::Error.say(printable(&error.to_string()));
-                report.push(json!({"slug":slug,"error":error.to_string()}));
+            } else if changed && updated {
+                let added = synced.refs.iter().filter(|r| r.old.is_none()).count();
+                let deleted = synced.refs.iter().filter(|r| r.new.is_none()).count();
+                let modified = synced.refs.len() - added - deleted;
+                println!("{name} — {added} added, {modified} modified, {deleted} deleted");
+            } else if !changed && let Some(reason) = synced.reason {
+                Mark::Warning.say(format!("{name} — skipped ({reason})"));
             }
         }
     }

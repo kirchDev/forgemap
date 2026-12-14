@@ -577,7 +577,10 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.git(origin, "branch", "new")
         client = self.client()
         self.assertEqual(client.report("fetch_repositories", query="team/app"),
-                         [{"slug": "team/app", "action": "fetch", "dryRun": False}])
+                         [{"slug": "team/app", "forge": "github", "path": str(repo), "kind": "checkout",
+                           "action": "fetch", "reason": None, "dryRun": False, "error": None,
+                           "status": "updated", "refs": [{"ref": "refs/remotes/origin/new", "old": None,
+                                                           "new": self.git(origin, "rev-parse", "HEAD")}]}])
         refs = self.git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin").splitlines()
         self.assertIn("refs/remotes/origin/new", refs)
         self.assertIn("refs/remotes/origin/gone", refs)
@@ -658,7 +661,11 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         self.git(repo, "fetch", "-q")
         self.git(origin, "branch", "-D", "x")
         self.git(origin, "branch", "x/y")
-        self.assertIn("git remote prune --dry-run", self.client().fail("fetch_repositories"))
+        texts, failed = self.client().call("fetch_repositories")
+        self.assertTrue(failed)
+        row, = json.loads(texts[0])
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("git remote prune --dry-run", row["error"])
         self.cli("sync")
         self.assertIn("origin/x/y", self.git(repo, "branch", "-r"))
 
