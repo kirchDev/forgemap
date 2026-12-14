@@ -71,6 +71,7 @@ enum Effect {
 enum Kind {
     /// The value of an option.
     Option(&'static str),
+    Count(&'static str),
     Flag(&'static str),
     Positional,
     /// With an owner, since a bare name is a fuzzy search.
@@ -144,6 +145,24 @@ static TOOLS: &[Tool] = &[
             OWNER,
             TAG,
             WORKTREES,
+        ],
+    },
+    Tool {
+        name: "list_gone_repositories",
+        title: "List repositories that are gone or moved",
+        about: "Check cloned repositories for missing origins or a new name on their forge.",
+        command: &["list", "--gone"],
+        effect: Effect::Remote,
+        params: &[
+            optional("query", Kind::Positional, "Fuzzy search in owner/repo"),
+            OWNER,
+            TAG,
+            WORKTREES,
+            optional(
+                "limit",
+                Kind::Count("--limit"),
+                "Maximum number of findings",
+            ),
         ],
     },
     Tool {
@@ -363,6 +382,7 @@ impl Tool {
         for param in self.params {
             let mut schema = match param.kind {
                 Kind::Flag(_) => json!({"type": "boolean"}),
+                Kind::Count(_) => json!({"type": "integer", "minimum": 0}),
                 Kind::Choice(words) => {
                     let words: Vec<_> = words.iter().map(|(word, _)| word).collect();
                     json!({"type": "string", "enum": words})
@@ -435,6 +455,13 @@ impl Tool {
                 {
                     options.push(option.to_owned());
                 }
+                continue;
+            }
+            if let Kind::Count(option) = param.kind {
+                let count = value
+                    .as_u64()
+                    .with_context(|| format!("{name} must be a nonnegative integer"))?;
+                options.push(format!("{option}={count}"));
                 continue;
             }
             let text = value

@@ -136,6 +136,10 @@ class Fixture(unittest.TestCase):
             git = f"/{GIT_SYSTEM.name}/bin/git"
             body = body.replace("/usr/bin/git", git).replace("command -p git", git)
             shutil.copy(os.environ["FORGEMAP_FIXTURE_LAUNCHER"], f"{path}.exe")
+        if name == "gh":
+            reply = r'''github_repo() { printf 'HTTP/2.0 200 OK\r\n\r\n{"full_name":"%s"}' "$1"; }
+'''
+            body = reply + body
         path.write_text("#!/bin/sh\n" + TOOL_PATHS + body + "\n")
         path.chmod(0o755)
 
@@ -163,6 +167,98 @@ class Fixture(unittest.TestCase):
 
 
 class Collection(Fixture):
+    def test_list_gone_keeps_findings_when_a_lookup_fails(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        missing = self.repo("comGithub/team/backup", "git@github.com:team/old.git")
+        self.repo("comGithub/team/denied", "git@github.com:team/denied.git")
+        self.repo("comGithub/team/folder", "git@github.com:Team/current.git")
+        self.repo("comGithub/team/repointed", "git@github.com:team/repointed.git")
+        self.tool("gh", """
+test "$GH_HOST" = github.com && test "$1" = api && test "$3" = --include || exit 9
+case "$2" in
+    repos/team/old) printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{"message":"Not Found"}'; exit 1;;
+    repos/team/denied) printf 'HTTP/2.0 403 Forbidden\\r\\n\\r\\n{"message":"Forbidden"}'; exit 1;;
+    repos/Team/current) printf 'HTTP/2.0 200 OK\\r\\n\\r\\n{"full_name":"team/Current","archived":true,"fork":true}';;
+    repos/team/repointed)
+        git -C "$HOME/../comGithub/team/repointed" remote set-url origin git@github.com:team/current.git
+        printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{"message":"Not Found"}'; exit 1;;
+    *) exit 9;;
+esac
+""")
+        self.cli("freeze", "team/backup")
+        (missing / "notes").write_text("keep this")
+        out = self.cli("list", "--gone", "--format", "json", code=1)
+        self.assertEqual(json.loads(out.stdout), [{"forge": "github", "owner": "team",
+                         "repo": "backup", "localPath": str(missing), "status": "gone"}])
+        self.assertIn("github:team/denied", out.stderr)
+        self.assertIn("403", out.stderr)
+        self.assertIn("github:team/repointed", out.stderr)
+        self.assertIn("Origin changed during the check", out.stderr)
+        self.assertEqual((missing / "notes").read_text(), "keep this")
+        self.assertEqual(self.git(missing, "remote", "get-url", "origin"), "git@github.com:team/old.git")
+
+    def test_list_gone_distinguishes_git_transport_failures_from_missing_repositories(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "plain", "forges": {
+            "plain": {"type": "git", "host": "git.example", "dir": "plain"},
+            "azure": {"type": "azure-devops", "host": "dev.azure.com", "dir": "azure"},
+            "codeberg": {"type": "codeberg", "host": "codeberg.org", "dir": "codeberg"},
+        }}))
+        azure_url = "https://dev.azure.com/team/infra/_git/lost"
+        gone = self.repo("azure/team/infra/lost", azure_url)
+        self.repo("plain/team/denied", "git@git.example:team/denied.git")
+        self.repo("plain/team/empty", "git@git.example:team/empty.git")
+        self.repo("plain/team/no-origin")
+        self.repo("codeberg/team/unchecked", "https://codeberg.org/team/unchecked.git")
+        self.tool("git", f"""
+case " $* " in
+    *" ls-remote -- {azure_url} ")
+        echo "fatal: repository '{azure_url}/' not found" >&2; exit 128;;
+    *" ls-remote -- git@git.example:team/denied.git ")
+        echo 'ssh: key 404 not found, Permission denied (publickey).' >&2; exit 128;;
+    *" ls-remote -- git@git.example:team/empty.git ") exit 0;;
+    *" ls-remote "*) exit 9;;
+esac
+exec /usr/bin/git "$@"
+""")
+        out = self.cli("list", "--gone", "--limit=1", "--format", "json", code=1)
+        self.assertEqual([(r["status"], r["localPath"]) for r in json.loads(out.stdout)], [("gone", str(gone))])
+        for repository in ("plain:team/denied", "plain:team/no-origin", "codeberg:team/unchecked"):
+            self.assertIn(repository, out.stderr)
+        self.assertIn("Git authentication or access was denied", out.stderr)
+        self.assertEqual(self.cli("list", "--gone", "empty", "--format", "json").stdout.strip(), "[]")
+        self.cli("list", "--gone", "--limit=-1", code=2)
+
+    def test_list_gone_uses_repository_lookups_on_gitlab_and_gitea(self):
+        self.gitea()
+        config_path = self.root / "forgemap.config.json"
+        config = json.loads(config_path.read_text())
+        config["forges"]["lab"] = {"type": "gitlab", "host": "lab.example", "dir": "lab"}
+        config_path.write_text(json.dumps(config))
+        self.repo("lab/team/sub/backup", "git@lab.example:team/sub/old.git")
+        self.repo("lab/team/sub/missing", "git@lab.example:team/sub/missing.git")
+        self.repo("lab/team/sub/ambiguous", "git@lab.example:team/sub/ambiguous.git")
+        self.repo("tea/me/backup", "https://git.example:3000/me/old.git")
+        self.repo("tea/me/gone", "https://git.example:3000/me/gone.git")
+        self.gitea_repo("me/old", full_name="other/renamed")
+        self.tool("glab", """
+test "$GITLAB_HOST" = lab.example && test "$GLAB_SEND_TELEMETRY" = false || exit 9
+test "$1" = api && test "$3" = --include || exit 9
+case "$2" in
+    projects/team%2Fsub%2Fold) printf 'HTTP/2.0 200 OK\\nContent-Type: application/json\\r\\n\\r\\n{"path_with_namespace":"team/new/renamed"}';;
+    projects/team%2Fsub%2Fmissing) printf 'HTTP/2.0 404 Not Found\\nContent-Type: application/json\\r\\n\\r\\n{"message":"404 Project Not Found"}'; exit 1;;
+    projects/team%2Fsub%2Fambiguous) echo 'proxy for host ending in 404 not found' >&2; exit 1;;
+    *) exit 9;;
+esac
+""")
+        out = self.cli("list", "--gone", "--format", "json", code=1)
+        results = [(r["forge"], r["repo"], r["status"], r.get("destination")) for r in json.loads(out.stdout)]
+        self.assertEqual(results, [("tea", "backup", "moved", "tea:other/renamed"),
+                                   ("tea", "gone", "gone", None),
+                                   ("lab", "backup", "moved", "lab:team/new/renamed"),
+                                   ("lab", "missing", "gone", None)])
+        self.assertIn("lab:team/sub/ambiguous", out.stderr)
+        self.assertIn("status: gone", self.cli("list", "--gone", "--filter=tea", "--format", "yaml").stdout)
+
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -354,7 +450,7 @@ class Collection(Fixture):
             "own": {"type": "github", "host": "github.com", "dir": "own"},
             "lab": {"type": "git", "host": "git.example", "dir": "lab"},
         }}))
-        self.tool("gh", 'echo "${2#repos/}"')
+        self.tool("gh", 'github_repo "${2#repos/}"')
         repo = self.repo("own/-team/app", "https://github.com/team/app.git")
         self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         for slug in ("-team/app", "own:-team/app"):
@@ -384,7 +480,7 @@ class Collection(Fixture):
     def test_a_qualified_name_wins_over_a_folder_that_looks_like_one(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "hub", "forges": {
             name: {"type": "github", "host": f"{name}.example", "dir": name} for name in ("hub", "own")}}))
-        self.tool("gh", 'echo "${2#repos/}"')
+        self.tool("gh", 'github_repo "${2#repos/}"')
         misleading = self.repo("hub/own:-a/app", "https://hub.example/a/app.git")
         repo = self.repo("own/-a/app", "https://own.example/a/app.git")
         for path in (misleading, repo):
@@ -521,7 +617,7 @@ fi""")
         config.write_text("{}")
         self.env["FORGEMAP_CONFIG"] = str(config)
         repo = self.repo("comGithub/team/project", "git@github.com:team/project.git")
-        self.tool("gh", "echo team/project")
+        self.tool("gh", "github_repo team/project")
         def report(*args):
             return json.loads(self.cli(*args, "--format=json").stdout)
         self.assertEqual(report("sync", "--dry-run")[0]["action"], "fetch")
@@ -571,7 +667,7 @@ fi""")
 
         self.git(main, "remote", "add", "origin", "git@github.com:team/project.git")
         self.git(main, "update-ref", "refs/remotes/origin/main", "HEAD")
-        self.tool("gh", "echo team/project")
+        self.tool("gh", "github_repo team/project")
         out = self.cli("wt", "remove", "agents/topic", "--yes", cwd=main, code=1)
         self.assertIn("locked", out.stderr)
         self.git(main, "worktree", "unlock", str(external))
@@ -1477,7 +1573,7 @@ with open(sys.argv[2], "w") as file:
         config.write_text("{}")
         self.env["FORGEMAP_CONFIG"] = str(config)
         main = self.repo("comGithub/team/project", "git@github.com:team/project.git")
-        self.tool("gh", "echo team/project")
+        self.tool("gh", "github_repo team/project")
         outer = self.root / "outer"
         nested = outer / "child"
         self.git(main, "worktree", "add", "-qb", "outer", outer)
@@ -1497,7 +1593,7 @@ with open(sys.argv[2], "w") as file:
         self.env["FORGEMAP_CONFIG"] = str(config)
         main = self.repo("comGithub/team/project", "git@github.com:team/project.git")
         other = self.repo("comGithub/team/other", "git@github.com:team/other.git")
-        self.tool("gh", "echo team/project")
+        self.tool("gh", "github_repo team/project")
         outer = self.root / "outer"
         self.git(main, "worktree", "add", "-qb", "outer", outer)
         (main / ".git/info/exclude").write_text("ignored/\n")
@@ -1909,7 +2005,7 @@ if test "$2" = repos/team/late; then
     test ! -e "$HOME/checked" || git -C "{late}" config forgemap.frozen true
     touch "$HOME/checked"
 fi
-echo "${{2#repos/}}" """)
+github_repo "${{2#repos/}}" """)
         report = json.loads(self.cli("cleanup", "--yes", "--format=json").stdout)
         self.assertEqual(report["deleted"], [str(idle)])
         self.assertEqual(
@@ -1928,7 +2024,7 @@ echo "${{2#repos/}}" """)
         repos = [self.repo("comGithub/team/zero", "https://github.com/team/zero")]
         self.env["GIT_COMMITTER_DATE"] = "2018-01-02T03:04:05Z"
         repos.append(self.repo("comGithub/team/old", "https://github.com/team/old"))
-        self.tool("gh", 'echo "${2#repos/}"')
+        self.tool("gh", 'github_repo "${2#repos/}"')
         report = json.loads(self.cli("cleanup", "--yes", "--format=json").stdout)
         self.assertEqual(report["deleted"], [str(repo) for repo in repos])
 
@@ -1936,7 +2032,7 @@ echo "${{2#repos/}}" """)
         for format in ("json", "yaml", None):
             with self.subTest(format=format):
                 (self.home / "checked").unlink(missing_ok=True)
-                self.tool("gh", 'echo "${2#repos/}"')
+                self.tool("gh", 'github_repo "${2#repos/}"')
                 repos = []
                 for year, name in enumerate(("first", "second", "third"), 2016):
                     self.env["GIT_COMMITTER_DATE"] = f"{year}-01-02T03:04:05Z"
@@ -1949,7 +2045,7 @@ if test "${{2##*/}}" = "{second.name}"; then
     test ! -e "$HOME/checked" || touch "{second}/work"
     touch "$HOME/checked"
 fi
-echo "${{2#repos/}}" """)
+github_repo "${{2#repos/}}" """)
                 options = [f"--format={format}"] if format else []
                 out = self.cli("cleanup", "--yes", "--no-cache", *options, code=1)
                 reason = f"Kept {second}: uncommitted changes in {second}"
@@ -1971,7 +2067,7 @@ echo "${{2#repos/}}" """)
     def test_a_broken_scan_cache_does_not_stop_a_cleanup(self):
         repos = [self.repo(f"comGithub/team/{n}", f"https://github.com/team/{n}") for n in "ab"]
         (self.home / ".cache/forgemap/scan-native-v1.json").mkdir(parents=True)
-        self.tool("gh", 'echo "${2#repos/}"')
+        self.tool("gh", 'github_repo "${2#repos/}"')
         out = self.cli("cleanup", "--yes", "--no-cache", "--format=json")
         self.assertEqual(sorted(json.loads(out.stdout)["deleted"]), [str(repo) for repo in repos])
         self.assertIn("Cannot refresh the list of repositories", out.stderr)
@@ -1986,7 +2082,7 @@ if test ! -e "$HOME/checked"; then
     git -C "{repo}" update-ref refs/remotes/origin/main HEAD
 fi
 touch "$HOME/checked"
-echo team/idle""")
+github_repo team/idle""")
         self.assertIn("no longer idle", self.cli("cleanup", "--yes", code=1).stderr)
         self.assertTrue(repo.exists())
 
@@ -1996,7 +2092,7 @@ echo team/idle""")
         self.tool("gh", f"""
 test ! -e "$HOME/checked" || git -C "{late}" config forgemap.frozen true
 touch "$HOME/checked"
-echo "${{2#repos/}}" """)
+github_repo "${{2#repos/}}" """)
         for format in ("json", "yaml", None):
             with self.subTest(format=format):
                 (self.home / "checked").unlink(missing_ok=True)
@@ -2012,7 +2108,7 @@ echo "${{2#repos/}}" """)
                 self.assertTrue(late.exists())
 
     def test_cleanup_deletes_only_tagged_repositories(self):
-        self.tool("gh", 'echo "${2#repos/}"')
+        self.tool("gh", 'github_repo "${2#repos/}"')
         kept = self.repo("comGithub/team/kept", "https://github.com/team/kept")
         old = self.repo("comGithub/team/old", "https://github.com/team/old")
         self.cli("tag", "add", "old", "team/old")
@@ -2319,7 +2415,7 @@ Get-Content -LiteralPath $PROFILE
         self.git(repo, "remote", "add", "fork", "https://github.com/fork/tool.git")
         self.repo("collection/server/acme/local")
         (collection / "server/acme/uncloned").mkdir()
-        self.tool("gh", "echo acme/renamed")
+        self.tool("gh", "github_repo acme/renamed")
         config = collection / "forgemap.config.json"
         config.write_text(
             '{"defaultForge":"mine","forges":{"mine":{"type":"git","dir":"own","host":"own.example"}}}'
@@ -3301,7 +3397,7 @@ forges:
         clean = self.repo("comGithub/team/clean", "https://github.com/team/clean")
         dirty = self.repo("comGithub/team/dirty", "https://github.com/team/dirty")
         (dirty / "changes").touch()
-        self.tool("gh", 'echo "${2#repos/}"')
+        self.tool("gh", 'github_repo "${2#repos/}"')
         worktree = self.root / "sibling"
         self.git(clean, "worktree", "add", "-q", "--detach", worktree)
         self.assertIn(
@@ -3618,7 +3714,7 @@ forges:
             ("two", "https://github.com/two/old", "https://github.com/two/new"),
         ]:
             repo = self.repo(f"comGithub/{org}/old", origin)
-            self.tool("gh", f"echo {org}/new")
+            self.tool("gh", f"github_repo {org}/new")
             self.assertIn("without --yes", self.cli("move", "--all", code=1).stderr)
             self.cli("move", cwd=repo)
             target = repo.with_name("new")
@@ -4058,7 +4154,10 @@ esac""")
         project = {"path_with_namespace": "a/b/app", "http_url_to_repo": "https://lab.example:8443/a/b/app.git",
                    "ssh_url_to_repo": "ssh://git@lab.example:2222/a/b/app.git"}
         answer = self.home / "project"
-        self.tool("glab", '[ "$GITLAB_HOST" = lab.example:8443 ] && cat "$HOME/project"')
+        self.tool("glab", """test "$GITLAB_HOST" = lab.example:8443 && test "$3" = --include || exit 9
+printf 'HTTP/2.0 200 OK\\nContent-Type: application/json\\r\\n\\r\\n'
+cat "$HOME/project"
+""")
         repo = self.repo("lab/a/b/app", "https://lab.example:8443/a/b/app.git")
         answer.write_text(json.dumps(project))
         self.kept_by_origin(repo, "a/b/app", {
@@ -4751,7 +4850,7 @@ exec "${{last%% *}}" '{served}'""")
         self.tool("gh", f"""if [ "$1" = api ]; then
 case "$*" in
     *user/repos*) printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{{"full_name":"team/app","archived":false}}]' ;;
-    *) echo "${{2#repos/}}" ;;
+    *) github_repo "${{2#repos/}}" ;;
 esac
 exit
 fi

@@ -403,10 +403,13 @@ pub fn list_format(a: &ArgMatches) -> Result<&str> {
 
 pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let format = list_format(a)?;
+    if flag(a, "gone") {
+        return crate::gone::list(ctx, a, format);
+    }
     if flag(a, "worktrees") {
         return worktrees::collection(ctx, a, "list");
     }
-    let limit = strarg(a, "limit").map(str::parse).transpose()?;
+    let limit = a.get_one::<usize>("limit").copied();
     let repos = layout::scan(ctx)?.repos;
     let projects = Projects::read(&repos);
     let query = strarg(a, "query");

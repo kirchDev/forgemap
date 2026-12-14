@@ -616,7 +616,7 @@ fn add(
 }
 
 impl Checkout {
-    fn report(&self, repo: &Repo) -> serde_json::Value {
+    pub fn report(&self, repo: &Repo) -> serde_json::Value {
         let mut row = repo.report(&self.path);
         row["branch"] = serde_json::json!(self.branch);
         row["head"] = serde_json::json!(self.head);
@@ -638,7 +638,7 @@ impl Checkout {
         details
     }
 
-    fn address(&self, repo: &Repo) -> String {
+    pub fn address(&self, repo: &Repo) -> String {
         match &self.branch {
             Some(branch) => format!("{}@{branch}", repo.qualified()),
             None => self.path.display().to_string(),
@@ -856,8 +856,8 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
             }
             entry.tree.is_ok()
         });
-        if let Some(limit) = strarg(a, "limit") {
-            entries.truncate(limit.parse()?);
+        if let Some(&limit) = a.get_one::<usize>("limit") {
+            entries.truncate(limit);
         }
         let rows = entries
             .iter()

@@ -5,7 +5,7 @@ use crate::{
     layout::{self, Repo},
     output,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::ArgMatches;
 use serde_json::json;
 use std::path::Path;
@@ -69,6 +69,17 @@ pub fn frozen(checkout: &Path) -> Result<bool> {
 /// The selection of every collection command. Tags are read only if `--tag` is given,
 /// and only for the repositories the other filters leave.
 pub fn select(repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Result<Vec<Repo>> {
+    select_with(repos, a, query, |repo, error| {
+        Err(error.context(format!("Cannot read the tags of {}", repo.qualified())))
+    })
+}
+
+pub fn select_with(
+    repos: Vec<Repo>,
+    a: &ArgMatches,
+    query: Option<&str>,
+    mut unreadable: impl FnMut(&Repo, anyhow::Error) -> Result<()>,
+) -> Result<Vec<Repo>> {
     let repos = layout::matches(repos, a, query);
     let Ok(Some(tags)) = a.try_get_many::<String>("tag") else {
         return Ok(repos);
@@ -77,10 +88,10 @@ pub fn select(repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Result<V
     let states = git::parallel(&repos, 16, |repo| read(&repo.path));
     let mut selected = Vec::new();
     for (repo, state) in repos.into_iter().zip(states) {
-        let state =
-            state.with_context(|| format!("Cannot read the tags of {}", repo.qualified()))?;
-        if state.tags.iter().any(|tag| wanted.contains(&tag)) {
-            selected.push(repo);
+        match state {
+            Ok(state) if state.tags.iter().any(|tag| wanted.contains(&tag)) => selected.push(repo),
+            Ok(_) => {}
+            Err(error) => unreadable(&repo, error)?,
         }
     }
     Ok(selected)

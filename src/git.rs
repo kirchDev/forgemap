@@ -367,45 +367,154 @@ pub fn look_up(f: &Forge, slug: &str, origin: &str) -> Result<Option<Remote>> {
         }));
     }
     let mut cmd = adapter(f)?;
-    match f.kind.as_str() {
-        "github" => cmd.args(["api", &format!("repos/{slug}"), "--jq", ".full_name"]),
-        "gitlab" => cmd.args([
-            "api",
-            &format!(
-                "projects/{}",
-                url::form_urlencoded::byte_serialize(slug.as_bytes()).collect::<String>()
-            ),
-        ]),
-        _ => cmd.args(["ls-remote", "--", origin]),
-    };
-    let out = network(&mut cmd)?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).to_lowercase();
-        if err.contains("404") || err.contains("not found") {
-            return Ok(None);
+    let (endpoint, field) = match f.kind.as_str() {
+        "github" => {
+            cmd.env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1");
+            (format!("repos/{slug}"), "full_name")
         }
-        bail!("remote unreachable")
-    }
-    let mut addresses = None;
-    let path = match f.kind.as_str() {
-        "github" => String::from_utf8(out.stdout)?.trim().to_owned(),
         "gitlab" => {
-            let project = serde_json::from_slice::<Value>(&out.stdout)?;
-            let fields = ["http_url_to_repo", "ssh_url_to_repo"];
-            addresses = Some(announced(&project, fields));
-            project["path_with_namespace"]
-                .as_str()
-                .context("missing GitLab project path")?
-                .to_owned()
+            cmd.env("GLAB_NO_PROMPT", "1")
+                .env("GLAB_CHECK_UPDATE", "false")
+                .env("GLAB_SEND_TELEMETRY", "false")
+                .env("GLAB_NO_MINDER_PROMPT", "true");
+            let project: String = url::form_urlencoded::byte_serialize(slug.as_bytes()).collect();
+            (format!("projects/{project}"), "path_with_namespace")
         }
-        _ => slug.to_owned(),
+        _ => return git_remote(&mut cmd, slug, origin),
     };
-    layout::parse(&path)?;
+    let out = network(cmd.args(["api", &endpoint, "--include"]))
+        .context("Cannot run the forge client for the repository lookup")?;
+    let (status, body) = http_answer(&out.stdout).with_context(|| {
+        format!(
+            "Forge client did not return an HTTP response ({})",
+            out.status
+        )
+    })?;
+    if status == 404 {
+        return Ok(None);
+    }
+    ensure!(
+        status == 200 && out.status.success(),
+        "Repository lookup failed (HTTP {status})"
+    );
+    let project: Value = serde_json::from_slice(body).context("Invalid repository reply")?;
+    let path = project[field]
+        .as_str()
+        .context("Missing canonical repository path")?;
+    layout::parse(path)?;
     Ok(Some(Remote {
-        path,
-        addresses,
+        path: path.to_owned(),
+        addresses: (f.kind == "gitlab")
+            .then(|| announced(&project, ["http_url_to_repo", "ssh_url_to_repo"])),
         empty: false,
     }))
+}
+
+fn http_answer(bytes: &[u8]) -> Option<(u16, &[u8])> {
+    let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
+    let first = lines.next()?;
+    let mut parts = std::str::from_utf8(first).ok()?.split_ascii_whitespace();
+    let version = parts.next()?.strip_prefix("HTTP/")?;
+    let status = parts.next()?;
+    if !matches!(version, "1.0" | "1.1" | "2" | "2.0" | "3" | "3.0") || status.len() != 3 {
+        return None;
+    }
+    let status = status.parse().ok()?;
+    let mut end = first.len();
+    for line in lines {
+        end += line.len();
+        if matches!(line, b"\r\n" | b"\n") {
+            return Some((status, &bytes[end..]));
+        }
+    }
+    None
+}
+
+fn git_remote(cmd: &mut Command, slug: &str, origin: &str) -> Result<Option<Remote>> {
+    // The URL already came from the checkout. Run the transport without its local config.
+    let neutral = tempfile::tempdir()?;
+    let out = network(
+        cmd.current_dir(neutral.path())
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                std::env::join_paths(neutral.path().parent())?,
+            )
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM")
+            .env("GIT_ALLOW_PROTOCOL", "ssh:https:http:git")
+            .env(
+                "GIT_SSH_COMMAND",
+                format!("{BATCH_SSH} -oStrictHostKeyChecking=yes -oUpdateHostKeys=no"),
+            )
+            .env("GIT_ASKPASS", "")
+            .env_remove("SSH_ASKPASS")
+            .env("GCM_INTERACTIVE", "never")
+            .env("LC_ALL", "C")
+            .args([
+                "-c",
+                "credential.interactive=false",
+                "ls-remote",
+                "--",
+                origin,
+            ]),
+    )
+    .context("Cannot run git ls-remote")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            !err.lines()
+                .any(|line| line.starts_with("fatal: Authentication failed for ")
+                    || line.starts_with("remote: HTTP Basic: Access denied")
+                    || line.ends_with("Permission denied (publickey).")),
+            "Git authentication or access was denied"
+        );
+        if let Some(status) = err.lines().find_map(|line| git_http_status(line, origin)) {
+            if status == 404 {
+                return Ok(None);
+            }
+            bail!("Git lookup failed (HTTP {status})");
+        }
+        if err.lines().any(|line| {
+            line.strip_prefix("fatal: repository '")
+                .and_then(|line| line.strip_suffix("' not found"))
+                .is_some_and(|url| url.trim_end_matches('/') == origin.trim_end_matches('/'))
+        }) {
+            return Ok(None);
+        }
+        bail!("Git could not check the remote ({})", out.status);
+    }
+    let refs = std::str::from_utf8(&out.stdout).context("Invalid git ls-remote reply")?;
+    ensure!(
+        refs.lines().all(|line| {
+            line.split_once('\t').is_some_and(|(oid, name)| {
+                matches!(oid.len(), 40 | 64)
+                    && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && (name == "HEAD" || name.starts_with("refs/"))
+            })
+        }),
+        "Invalid git ls-remote reply"
+    );
+    Ok(Some(Remote {
+        path: slug.to_owned(),
+        addresses: None,
+        empty: false,
+    }))
+}
+
+fn git_http_status(line: &str, origin: &str) -> Option<u16> {
+    let (address, status) = line
+        .strip_prefix("fatal: unable to access '")?
+        .rsplit_once("': The requested URL returned error: ")?;
+    if matches!(origin.split_once("://"), Some(("https" | "http", _)))
+        && origin.trim_end_matches('/') == address.trim_end_matches('/')
+    {
+        return status.parse().ok();
+    }
+    None
 }
 fn is_checkout(path: &Path) -> bool {
     // From the checkout root, --show-prefix adds an empty line after "true".

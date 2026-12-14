@@ -189,7 +189,12 @@ pub fn after_run() -> Option<()> {
             word => break word,
         }
     };
-    if cmd == "self-update" {
+    if cmd == "self-update"
+        || matches!(cmd, "list" | "ls")
+            && words
+                .take_while(|word| *word != "--")
+                .any(|word| word == "--gone")
+    {
         return None;
     }
     let notify = !matches!(cmd, "cd" | "path" | "pick" | "completion" | "shell-init");
