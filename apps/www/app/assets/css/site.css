@@ -11,12 +11,6 @@
   --ring: var(--primary);
 }
 
-/* Keep the short terminal session readable on wide screens. */
-section:has(> #duxt-demo) > [data-duxt-window] {
-  width: min(100%, 48rem);
-  margin-inline: auto;
-}
-
 /* Keep long install commands readable on narrow screens. */
 [data-duxt-landing] [data-duxt-sync='install'] [data-duxt-tab-panel],
 [data-duxt-landing]
