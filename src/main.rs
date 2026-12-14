@@ -10,6 +10,7 @@ mod exec;
 mod fork;
 mod git;
 mod gitea;
+mod gone;
 mod grep;
 mod hooks;
 mod import;
