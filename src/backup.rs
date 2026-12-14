@@ -155,7 +155,7 @@ fn scan(ctx: &Loaded) -> Result<Vec<Repo>> {
 
 /// Origin names the repository; the folder may have drifted or be a linked worktree.
 fn record(ctx: &Loaded, repo: &Repo) -> Result<((String, String), Entry)> {
-    let origin = git::checkout_git(&repo.path, &["remote", "get-url", "origin"])?;
+    let origin = git::repository_origin(&repo.path)?;
     let remote = layout::resolve_remote(ctx, &origin, Some(&repo.forge))?;
     let entry = Entry {
         host: web_host(&ctx.cfg.forges[&remote.forge])?,

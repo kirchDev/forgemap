@@ -161,8 +161,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "get_repository_status",
         title: "Show the Git status of repositories",
-        about: "Show branch, uncommitted changes, commits ahead and behind, stashes and last \
-                commit of cloned repositories. Without filters: of all of them.",
+        about: "Show the last commit and identify mirrors. For working checkouts, also show \
+                branch, uncommitted changes, commits ahead and behind, and stashes.",
         command: &["status"],
         effect: Effect::Local,
         params: &[QUERY, OWNER, TAG, WORKTREES],
@@ -225,8 +225,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "clone_repository",
         title: "Clone a repository",
-        about: "Download a repository into its forgemap folder. Changes nothing if it is already \
-                cloned. The hooks of the forgemap config do not run.",
+        about: "Download a repository into its forgemap folder, using the forge's mirror setting. \
+                Changes nothing if it is already cloned. Forgemap clone hooks do not run.",
         command: &["clone", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,
@@ -238,7 +238,7 @@ static TOOLS: &[Tool] = &[
             optional(
                 "branch",
                 Kind::Option("--branch"),
-                "Check out this branch instead of the default one",
+                "Check out this branch instead of the default one (working checkouts only)",
             ),
             optional(
                 "history",
