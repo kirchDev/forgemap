@@ -777,6 +777,11 @@ fn delete_checkout(
         "No local repo at {}",
         r.path.display()
     );
+    ensure!(
+        !crate::git::is_mirror(&r.path),
+        "{} is a mirror",
+        r.path.display()
+    );
     let e = evaluate(r, None)?.context("Refusing to delete a repository without an origin")?;
     let mut out = crate::output::progress(a);
     let line = format!("{}  {}", e.repo.qualified(), e.repo.path.display());
@@ -852,6 +857,7 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .as_secs() as i64;
     let mut candidates = vec![];
     let mut kept = vec![];
+    let mut mirrors = vec![];
     let mut repos = layout::cached(ctx, a)?;
     let projects = Projects::read(&repos);
     // A main checkout owns its worktrees even when a cleanup filter excludes it.
@@ -860,7 +866,15 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             .project(repo)
             .is_none_or(|main| crate::git::checkout_command(&main.path).is_err())
     });
-    let repos = tags::select(repos, a, None)?;
+    let mut repos = tags::select(repos, a, None)?;
+    repos.retain(|repo| {
+        if crate::git::is_mirror(&repo.path) {
+            mirrors.push(repo.clone());
+            false
+        } else {
+            true
+        }
+    });
     let results = crate::git::parallel(&repos, 10, |r| -> Result<_> {
         let Some(e) = evaluate(r.clone(), Some(now - i64::from(days) * 86400))? else {
             return Ok(None);
@@ -888,10 +902,15 @@ pub fn cleanup(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     let mut out = crate::output::progress(a);
     let mut report = serde_json::json!({
         "candidates": candidates.iter().map(|e| e.repo.path.to_str()).collect::<Vec<_>>(),
-        "kept": kept.iter().map(|(e, reason)| serde_json::json!({"path":e.repo.path.to_str(),"reason":reason})).collect::<Vec<_>>(),
+        "kept": kept.iter().map(|(e, reason)| serde_json::json!({"path":e.repo.path.to_str(),"reason":reason}))
+            .chain(mirrors.iter().map(|repo| serde_json::json!({"path":repo.path.to_str(),"reason":"mirror"})))
+            .collect::<Vec<_>>(),
         "errors": failures.iter().map(|(r, e)| serde_json::json!({"path":r.path.to_str(),"error":e.to_string()})).collect::<Vec<_>>(),
         "deleted": [],
     });
+    for repo in mirrors {
+        writeln!(out, "{} — mirror", printable(&repo.qualified()))?;
+    }
     if !candidates.is_empty() {
         writeln!(
             out,

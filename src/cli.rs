@@ -378,19 +378,19 @@ fn sync() -> Command {
         ))
         .arg(flag(
             "pull",
-            "Pull --ff-only instead of fetch. Dirty working trees are skipped.",
+            "Pull --ff-only instead of fetch. Skips dirty working trees and mirrors.",
         ))
         .arg(
             flag(
                 "no-prune",
-                "Keep remote-tracking branches that the remote has deleted",
+                "Keep deleted remote-tracking branches and deleted refs in mirrors",
             )
             .conflicts_with("pull"),
         )
         .arg(
             flag(
                 "skip-mirrors",
-                "Skip repositories whose Git settings let a fetch change local branches",
+                "Skip mirrors and other repositories where fetch can change local branches",
             )
             .conflicts_with("pull"),
         )
@@ -510,7 +510,7 @@ fn grep() -> Command {
 
 fn status() -> Command {
     Command::new("status")
-        .about("Show branch, dirty, ahead/behind, and last commit per repo")
+        .about("Show checkout status or mirror state, and the last commit per repo")
         .arg(flag("strict", "Exit 1 if any selected repository is dirty"))
         .arg(flag(
             "worktrees",
@@ -710,6 +710,7 @@ fn clone() -> Command {
     Command::new("clone").about("Clone one or more repos into the local layout, or discover uncloned repos")
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL — several, space-separated, are cloned in parallel").num_args(1..).conflicts_with_all(["all","forge","namespace","owned","filter","archived","no-forks"]))
 .arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules","shallow","partial","no-hooks"]))
+.arg(flag("mirror","Clone every ref into a bare mirror").conflicts_with_all(["list","branch","submodules","shallow","partial"]))
 .arg(flag("all","Clone all filtered repositories without the picker"))
 .arg(flag("yes","Skip confirmation for --all").requires("all"))
 .arg(option("forge","Discover repositories on this forge only"))

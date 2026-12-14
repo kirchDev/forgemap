@@ -131,25 +131,82 @@ pub fn installed(name: &str) -> bool {
 
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
 pub fn checkout_command(path: &Path) -> Result<Command> {
+    let (cmd, mirror) = repository_command(path)?;
+    ensure!(!mirror, "{} is a mirror", path.display());
+    Ok(cmd)
+}
+
+pub fn is_mirror(path: &Path) -> bool {
+    repository_command(path).is_ok_and(|(_, mirror)| mirror)
+}
+
+fn local_git(path: &Path) -> Command {
+    let mut git = tool("git");
+    git.current_dir(path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM");
+    git
+}
+
+fn repository_command(path: &Path) -> Result<(Command, bool)> {
     let root = platform::canonicalize(path)
         .with_context(|| format!("Cannot resolve checkout {}", path.display()))?;
-    let command = || {
-        let mut git = tool("git");
-        git.current_dir(&root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_DISCOVERY_ACROSS_FILESYSTEM");
-        git
+    let top = match git_stdout(
+        &mut local_git(&root),
+        path,
+        &["rev-parse", "--show-toplevel"],
+    ) {
+        Ok(top) => top,
+        Err(_)
+            if root
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+                && verify_mirror(&root, &root.join(".git")).is_ok() =>
+        {
+            return Ok((local_git(&root), true));
+        }
+        Err(error) => return Err(error),
     };
-    let top = git_stdout(&mut command(), path, &["rev-parse", "--show-toplevel"])?;
     let top = path_line(&top);
     ensure!(
         top.is_absolute() && platform::canonicalize(&top)? == root,
         "Expected the root of a checkout: {}",
         path.display()
     );
-    Ok(command())
+    Ok((local_git(&root), false))
+}
+
+fn verify_mirror(path: &Path, git_dir: &Path) -> Result<()> {
+    let mut cmd = local_git(path);
+    let rev = git_stdout(
+        &mut cmd,
+        path,
+        &["rev-parse", "--absolute-git-dir", "--is-bare-repository"],
+    )?;
+    let bare_dir = rev
+        .strip_suffix(b"\ntrue\n")
+        .context("Expected a bare Git repository")?;
+    ensure!(
+        platform::git_path(bare_dir) == git_dir,
+        "Expected the mirror Git directory at {}",
+        git_dir.display()
+    );
+    let mirror = |args: &[&str]| git_output(&mut local_git(path), path, args);
+    ensure!(
+        mirror(&[
+            "config",
+            "--local",
+            "--bool",
+            "--get",
+            "remote.origin.mirror"
+        ])? == "true"
+            && mirror(&["config", "--local", "--get-all", "remote.origin.fetch"])? == MIRROR_REFS,
+        "Expected a mirror of every origin ref"
+    );
+    Ok(())
 }
 
 /// Whether a checkout is a linked worktree. Fails if it is no checkout at all.
@@ -216,6 +273,7 @@ fn git_stdout(command: &mut Command, p: &Path, args: &[impl AsRef<OsStr>]) -> Re
 }
 
 const BATCH_SSH: &str = "ssh -oBatchMode=yes -oConnectTimeout=5";
+const MIRROR_REFS: &str = "+refs/*:refs/*";
 
 /// The forge's CLI with the user's own Git and SSH environment, prompts included.
 fn forge_command(f: &Forge) -> Result<Command> {
@@ -481,6 +539,43 @@ fn add_settings(cmd: &mut Command, settings: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+fn github_mirror_credentials(cmd: &mut Command, forge: &Forge) -> Result<()> {
+    if forge.kind == "github" && std::env::var_os("GH_TOKEN").is_some_and(|token| !token.is_empty())
+    {
+        // Git consults gh only for requests to this HTTPS host. The token stays in gh's environment.
+        let key = format!("credential.https://{}.helper", forge.host);
+        add_settings(cmd, &[(&key, ""), (&key, "!gh auth git-credential")])?;
+    }
+    Ok(())
+}
+
+fn gitlab_mirror_target(ctx: &Loaded, forge: &Forge, repo: &Repo) -> Result<String> {
+    let mut cmd = adapter(forge)?;
+    let protocol = network(cmd.args(["config", "get", "git_protocol", "--host", &forge.host]))?;
+    ensure!(
+        protocol.status.success(),
+        "Cannot read the Git protocol of glab"
+    );
+    let ssh = match protocol.stdout.trim_ascii() {
+        b"ssh" => true,
+        b"https" => false,
+        _ => bail!("Invalid Git protocol from glab"),
+    };
+    let remote = look_up(forge, &repo.slug(), "")?.context("Repository not found on GitLab")?;
+    let url = remote.addresses.into_iter().flatten().find(|url| {
+        Address::parse(url).is_some_and(|address| {
+            address.is_ssh() == ssh && !address.has_web_login() && belongs_to(ctx, repo, &address)
+        })
+    });
+    url.with_context(|| {
+        format!(
+            "{} did not announce a matching clone address for {}",
+            forge.host,
+            repo.qualified()
+        )
+    })
+}
+
 /// Prepare a forgemap process that nobody watches. Git asks nothing, runs no hooks of a
 /// repository and gives up on a dead connection, also if nobody can end it any more.
 pub fn unattended(cmd: &mut Command, ssh: &BatchSsh) -> Result<()> {
@@ -512,24 +607,29 @@ const HOOK_EVENTS: [&str; 5] = [
 /// repository, from an address that Git replaced with the alias. Git sends the
 /// path as it is written, so this compares the text and parses nothing.
 fn verify_alias_clone(ctx: &Loaded, repo: &Repo, sources: &[String]) -> Result<()> {
-    let origin = stored_origin(repo)?;
+    let bytes = stored_origin(repo)?;
+    let origin = std::str::from_utf8(&bytes)?
+        .strip_suffix('\n')
+        .unwrap_or("");
     let forge = &ctx.cfg.forges[&repo.forge];
+    ensure!(
+        alias_origin_matches(forge, repo, origin, sources),
+        mismatch(repo)
+    );
+    Ok(())
+}
+
+fn alias_origin_matches(forge: &Forge, repo: &Repo, origin: &str, sources: &[String]) -> bool {
     let expected = repo.remote_path(forge, true);
     let bare = expected.strip_suffix(".git").unwrap_or(&expected);
-    let requested = sources.iter().any(|source| {
-        origin
-            .strip_suffix(b"\n")
-            .and_then(|origin| origin.strip_prefix(source.as_bytes()))
-            .is_some_and(|path| {
-                [&expected, bare].iter().any(|wanted| {
-                    path == wanted.as_bytes()
-                        || forge.case_insensitive_slugs()
-                            && path.eq_ignore_ascii_case(wanted.as_bytes())
-                })
+    sources.iter().any(|source| {
+        origin.strip_prefix(source).is_some_and(|path| {
+            [&expected, bare].iter().any(|wanted| {
+                path == *wanted
+                    || forge.case_insensitive_slugs() && path.eq_ignore_ascii_case(wanted)
             })
-    });
-    ensure!(requested, mismatch(repo));
-    Ok(())
+        })
+    })
 }
 
 fn mismatch(repo: &Repo) -> String {
@@ -597,6 +697,7 @@ pub struct Checkout {
     pub repo: Repo,
     /// False if the checkout was already there.
     pub created: bool,
+    pub mirror: bool,
     /// The SSH alias it was cloned through.
     pub ssh_alias: Option<String>,
 }
@@ -610,6 +711,12 @@ pub enum CloneIo<'a> {
     /// Carries the SSH program for users who configured none, and collects the folders that
     /// failed clones created. Other clones may still need those.
     Captured(&'a BatchSsh, &'a std::sync::Mutex<Vec<PathBuf>>),
+}
+
+fn mirror_requested(args: &ArgMatches, forge: &Forge) -> bool {
+    // Only the clone command has this argument. Create, fork and restore use working checkouts.
+    args.try_get_one::<bool>("mirror")
+        .is_ok_and(|value| forge.mirror || value == Some(&true))
 }
 
 /// Git resolves GIT_SSH_COMMAND, then core.sshCommand, then GIT_SSH. Only Git can
@@ -913,6 +1020,7 @@ pub fn clone_one(
         r.with_local_spelling(ctx)?
     };
     let f = &ctx.cfg.forges[&r.forge];
+    let mirror = mirror_requested(a, f);
     let ssh_alias = parsed
         .ssh_alias(f)
         .filter(|_| parsed.alias.as_ref() != Some(&r.forge));
@@ -922,8 +1030,11 @@ pub fn clone_one(
     );
     layout::check_clone_destination(ctx, &r)?;
     if r.path.exists() {
+        if mirror || is_mirror(&r.path) {
+            return existing_mirror_target(ctx, r, mirror);
+        }
         ensure!(
-            mode != CloneMode::Discovery || r.path.join(".git").symlink_metadata().is_ok(),
+            r.path.join(".git").symlink_metadata().is_ok(),
             "Clone destination is occupied: {}",
             r.path.display()
         );
@@ -947,6 +1058,7 @@ pub fn clone_one(
         return Ok(Checkout {
             repo: r,
             created: false,
+            mirror: false,
             ssh_alias: None,
         });
     }
@@ -972,6 +1084,7 @@ pub fn clone_one(
         };
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
+            None if mirror && f.kind == "gitlab" => gitlab_mirror_target(ctx, f, &r)?,
             None if !f.uses_git() => r.slug(),
             Some("ssh") if gitea => {
                 // Given an SSH address, gt asks the server for it again and uses the second
@@ -984,6 +1097,20 @@ pub fn clone_one(
             _ => bail!("Invalid clone protocol"),
         }
     };
+    if mirror {
+        return clone_mirror(
+            ctx,
+            r,
+            c,
+            MirrorOrigin {
+                target: &target,
+                alias: alias_url.as_deref(),
+                sources: &sources,
+                announced,
+            },
+            io,
+        );
+    }
     let created = create_parents(&r.path)?;
     if !f.uses_git() {
         c.arg("repo");
@@ -1058,7 +1185,172 @@ pub fn clone_one(
     Ok(Checkout {
         repo: r,
         created: true,
+        mirror: false,
         ssh_alias: ssh_alias.map(str::to_owned),
+    })
+}
+
+fn existing_mirror_target(ctx: &Loaded, repo: Repo, requested: bool) -> Result<Checkout> {
+    let (mut git, mirror) = repository_command(&repo.path)
+        .with_context(|| format!("Clone destination is occupied: {}", repo.path.display()))?;
+    if mirror {
+        verify_mirror_origin(ctx, &repo, &mut git)?;
+    } else {
+        verify_clone_path(ctx, &repo)?;
+    }
+    let path = printable(&repo.path.to_string_lossy());
+    Mark::Info.say(format!("Already cloned at {path}"));
+    if mirror != requested {
+        let kind = if mirror { "mirror" } else { "working checkout" };
+        Mark::Info.say(format!("The existing clone is a {kind}"));
+    }
+    Ok(Checkout {
+        repo,
+        created: false,
+        mirror,
+        ssh_alias: None,
+    })
+}
+
+fn mirror_origin(git: &mut Command, path: &Path) -> Result<String> {
+    git_output(
+        git,
+        path,
+        &["config", "--local", "--get-all", "remote.origin.url"],
+    )
+}
+
+fn verify_mirror_origin(ctx: &Loaded, repo: &Repo, git: &mut Command) -> Result<()> {
+    let origin = mirror_origin(git, &repo.path)?;
+    ensure!(
+        Address::parse(&origin)
+            .is_some_and(|address| !address.has_web_login() && belongs_to(ctx, repo, &address)),
+        mismatch(repo)
+    );
+    Ok(())
+}
+
+struct MirrorOrigin<'a> {
+    target: &'a str,
+    alias: Option<&'a str>,
+    sources: &'a [String],
+    announced: Option<gitea::Addresses>,
+}
+
+fn clone_mirror(
+    ctx: &Loaded,
+    repo: Repo,
+    mut cmd: Command,
+    origin: MirrorOrigin<'_>,
+    io: CloneIo,
+) -> Result<Checkout> {
+    let forge = &ctx.cfg.forges[&repo.forge];
+    let MirrorOrigin {
+        target,
+        alias,
+        sources,
+        announced,
+    } = origin;
+    if alias.is_none() {
+        github_mirror_credentials(&mut cmd, forge)?;
+    }
+    let created = create_parents(&repo.path)?;
+    let mut attempt = || {
+        let stage = tempfile::Builder::new()
+            .prefix(".forgemap-mirror-")
+            .tempdir_in(repo.path.parent().unwrap())?
+            .keep();
+        let bare = stage.join("repository");
+        let mut clone = || -> Result<bool> {
+            if !forge.uses_git() {
+                cmd.arg("repo");
+            }
+            cmd.arg("clone").arg(target).arg(&bare);
+            if matches!(forge.kind.as_str(), "github" | "gitea") {
+                cmd.arg("--no-upstream");
+            }
+            if forge.kind == "gitea" && matches!(io, CloneIo::Captured(..)) {
+                cmd.arg("--no-input");
+            }
+            if !forge.uses_git() {
+                cmd.arg("--");
+            }
+            cmd.args(["--mirror", "--origin=origin"]);
+            match io {
+                CloneIo::Terminal => terminal_clone(&mut cmd, &repo, None)?,
+                CloneIo::Captured(ssh, _) => {
+                    ssh.warn(|| alias.is_some() || announced.is_some() || uses_ssh(forge, target));
+                    captured_clone(&mut cmd, &repo.qualified(), ssh.program())?;
+                }
+            }
+            ensure!(
+                bare.symlink_metadata()?.is_dir(),
+                "Expected a mirror directory"
+            );
+            verify_mirror(&bare, &platform::canonicalize(&bare)?)?;
+            let origin = mirror_origin(&mut local_git(&bare), &repo.path)?;
+            let url = if let Some(alias) = alias.filter(|url| *url != target) {
+                ensure!(
+                    alias_origin_matches(forge, &repo, &origin, sources),
+                    mismatch(&repo)
+                );
+                Some(alias)
+            } else if let Some(addresses) = &announced {
+                ensure!(origin == addresses.web, mismatch(&repo));
+                Some(addresses.ssh.as_str())
+            } else {
+                None
+            };
+            if let Some(url) = url {
+                git_output(
+                    &mut local_git(&bare),
+                    &repo.path,
+                    &["remote", "set-url", "origin", url],
+                )?;
+            }
+            verify_mirror_origin(ctx, &repo, &mut local_git(&bare))?;
+            layout::check_clone_destination(ctx, &repo)?;
+            match fs::create_dir(&repo.path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error).context("Cannot create mirror destination"),
+            }
+            if let Err(error) = platform::rename_new(&bare, &repo.path.join(".git")) {
+                if let Err(cleanup) = fs::remove_dir(&repo.path) {
+                    Mark::Warning.say(format!(
+                        "Cannot clean up {}: {cleanup}",
+                        repo.path.display()
+                    ));
+                }
+                return Err(error).context("Cannot publish mirror");
+            }
+            layout::invalidate();
+            Ok(true)
+        };
+        let result = clone();
+        if let Err(error) = platform::remove_tree(&stage) {
+            Mark::Warning.say(format!("Cannot clean up {}: {error}", stage.display()));
+        }
+        result
+    };
+    let published = attempt();
+    if !matches!(published, Ok(true)) {
+        match io {
+            CloneIo::Terminal => remove_created(created),
+            CloneIo::Captured(_, unused) => unused.lock().unwrap().extend(created),
+        }
+    }
+    if !published? {
+        return existing_mirror_target(ctx, repo, true);
+    }
+    Mark::Success.say(format!("Cloned mirror {}", printable(&repo.qualified())));
+    Ok(Checkout {
+        repo,
+        created: true,
+        mirror: true,
+        ssh_alias: None,
     })
 }
 
@@ -1138,7 +1430,29 @@ pub fn clone_batch(
     mode: CloneMode,
     workers: usize,
 ) -> Result<()> {
-    let hooks = Hooks::load(ctx, a)?;
+    let targets: Vec<_> = slugs
+        .iter()
+        .map(|s| layout::parse(s).and_then(|slug| slug.resolve(ctx)).ok())
+        .collect();
+    if targets
+        .iter()
+        .flatten()
+        .any(|repo| mirror_requested(a, &ctx.cfg.forges[&repo.forge]))
+    {
+        for option in ["submodules", "shallow", "partial"] {
+            ensure!(!flag(a, option), "--{option} cannot be used with a mirror");
+        }
+        ensure!(
+            strarg(a, "branch").is_none(),
+            "--branch cannot be used with a mirror"
+        );
+    }
+    let hooks = targets
+        .iter()
+        .flatten()
+        .any(|repo| !mirror_requested(a, &ctx.cfg.forges[&repo.forge]))
+        .then(|| Hooks::load(ctx, a))
+        .transpose()?;
     let mut failed = 0;
     let mut results = Vec::new();
     let ssh;
@@ -1149,10 +1463,6 @@ pub fn clone_batch(
         ssh = BatchSsh::new();
         CloneIo::Captured(&ssh, &unused)
     };
-    let targets: Vec<_> = slugs
-        .iter()
-        .map(|s| layout::parse(s).and_then(|slug| slug.resolve(ctx)).ok())
-        .collect();
     let groups = if flag(a, "sequential") {
         (0..slugs.len()).map(|i| vec![i]).collect()
     } else {
@@ -1163,7 +1473,9 @@ pub fn clone_batch(
             .iter()
             .map(|&i| {
                 let result = clone_one(ctx, &slugs[i], a, mode, io).and_then(|checkout| {
-                    hooks.run(ctx, &checkout)?;
+                    if let Some(hooks) = &hooks {
+                        hooks.run(ctx, &checkout)?;
+                    }
                     Ok(checkout.repo)
                 });
                 if let Err(e) = &result {
@@ -1249,18 +1561,25 @@ fn divergence(path: &Path) -> Option<(u64, u64)> {
 
 pub fn status(r: &Repo) -> Result<Value> {
     let p = &r.path;
+    let (mut git, mirror) = repository_command(p)?;
+    let last = git_output(&mut git, p, &["log", "-1", "--format=%h|%cr"])
+        .ok()
+        .and_then(|v| {
+            v.split_once('|')
+                .map(|(sha, date)| json!({"sha":sha,"relativeDate":date}))
+        });
+    if mirror {
+        return Ok(json!({
+            "mirror": true, "branch": null, "detached": null, "dirty": null,
+            "ahead": null, "behind": null, "stashes": null, "lastCommit": last,
+        }));
+    }
     let branch = checkout_git(p, &["branch", "--show-current"])?;
     let dirty = dirty(p)?;
     let stashes = checkout_git(p, &["stash", "list", "--format=%gd"])?
         .lines()
         .count();
     let (ahead, behind) = divergence(p).unzip();
-    let last = checkout_git(p, &["log", "-1", "--format=%h|%cr"])
-        .ok()
-        .and_then(|v| {
-            v.split_once('|')
-                .map(|(sha, date)| json!({"sha":sha,"relativeDate":date}))
-        });
     Ok(
         json!({"branch":if branch.is_empty(){"HEAD"}else{&branch},"detached":branch.is_empty()||branch=="HEAD","dirty":dirty,"ahead":ahead,"behind":behind,"stashes":stashes,"lastCommit":last}),
     )
@@ -1278,6 +1597,19 @@ pub fn summary(name: Style, path: &Path, state: &Result<Value>) -> String {
             return line.join("  ");
         }
     };
+    if s["mirror"] == true {
+        line.push(out(color::PLAIN, "mirror"));
+    } else {
+        checkout_summary(&mut line, s);
+    }
+    if let Some(sha) = s["lastCommit"]["sha"].as_str() {
+        let date = s["lastCommit"]["relativeDate"].as_str().unwrap();
+        line.push(out(color::DIM, format!("{sha} {date}")));
+    }
+    line.join("  ")
+}
+
+fn checkout_summary(line: &mut Vec<String>, s: &Value) {
     let arrows = [("↑", "ahead"), ("↓", "behind")]
         .into_iter()
         .filter_map(|(arrow, k)| match s[k].as_u64() {
@@ -1299,11 +1631,6 @@ pub fn summary(name: Style, path: &Path, state: &Result<Value>) -> String {
         line.push(out(color::WARN, format!("⚑{}", s["stashes"])));
     }
     line.push(out(color::PLAIN, s["branch"].as_str().unwrap()));
-    if let Some(sha) = s["lastCommit"]["sha"].as_str() {
-        let date = s["lastCommit"]["relativeDate"].as_str().unwrap();
-        line.push(out(color::DIM, format!("{sha} {date}")));
-    }
-    line.join("  ")
 }
 
 pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -1409,8 +1736,13 @@ fn changes_branches(path: &Path) -> Result<Option<&'static str>> {
     Ok((!safe).then_some("its Git settings let a fetch change local branches"))
 }
 
-fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
+fn sync_repo(repo: &Repo, forge: &Forge, slug: &str, a: &ArgMatches) -> Result<Synced> {
+    let (mut git, mirror) = repository_command(&repo.path)?;
     let pull = flag(a, "pull");
+    let skip_mirrors = flag(a, "skip-mirrors");
+    if mirror && (pull || skip_mirrors) {
+        return Ok(Synced::Skipped("mirror"));
+    }
     if pull {
         // Read last, so that it is as close to the pull as possible.
         let dirty = dirty(&repo.path)?;
@@ -1422,15 +1754,27 @@ fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
         }
     }
 
+    let prune = if flag(a, "no-prune") {
+        "--no-prune"
+    } else {
+        "--prune"
+    };
     let mut args = if pull {
         vec!["pull", "--ff-only"]
-    } else if flag(a, "no-prune") {
-        // The option also overrules fetch.prune in the Git config.
-        vec!["fetch", "--all", "--no-prune"]
+    } else if mirror {
+        vec![
+            "fetch",
+            prune,
+            "--no-recurse-submodules",
+            "--refmap=",
+            "--",
+            "origin",
+            MIRROR_REFS,
+        ]
     } else {
-        vec!["fetch", "--all", "--prune"]
+        vec!["fetch", "--all", prune]
     };
-    if flag(a, "skip-mirrors") {
+    if skip_mirrors {
         if let Some(reason) = changes_branches(&repo.path)? {
             return Ok(Synced::Skipped(reason));
         }
@@ -1438,15 +1782,13 @@ fn sync_repo(repo: &Repo, slug: &str, a: &ArgMatches) -> Result<Synced> {
         args.push("--no-recurse-submodules");
     }
     if flag(a, "dry-run") {
-        if !pull {
-            checkout_command(&repo.path)?;
-        }
         return Ok(Synced::Ran(args[0]));
     }
-
+    if mirror {
+        github_mirror_credentials(&mut git, forge)?;
+    }
     let result = network(
-        checkout_command(&repo.path)?
-            .env("GIT_TERMINAL_PROMPT", "0")
+        git.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_SSH_COMMAND", BATCH_SSH)
             // The hint below is recognized by the untranslated text.
             .env("LANGUAGE", "en")
@@ -1486,7 +1828,7 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         } else {
             r.slug()
         };
-        let result = sync_repo(r, &slug, a);
+        let result = sync_repo(r, &ctx.cfg.forges[&r.forge], &slug, a);
         (slug, result)
     });
     let mut report = vec![];
