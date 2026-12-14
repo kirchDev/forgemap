@@ -142,7 +142,13 @@ class Mcp(collection.Fixture):
 
     def wait_for(self, done):
         deadline = time.monotonic() + 20
-        while not done():
+        while True:
+            try:
+                if done():
+                    return
+            except PermissionError:
+                # Windows refuses to open a file while another process writes it.
+                pass
             self.assertLess(time.monotonic(), deadline, "nothing happened")
             time.sleep(0.02)
 
