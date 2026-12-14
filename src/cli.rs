@@ -596,11 +596,13 @@ fn move_command() -> Command {
 fn list() -> Command {
     Command::new("list").about("List cloned repos; with a query, fuzzy-match by owner/repo and print matches").visible_alias("ls")
 .arg(flag("worktrees", "Show every linked worktree below its project"))
+.arg(flag("gone", "Check origins and report repositories that are gone or moved"))
         .arg(Arg::new("query").help("Optional search term (matched fuzzily against <owner>/<repo>). Omit to list every repo."))
-.arg(option("format","Output format: auto (default), pretty, path, slug, json, or yaml. auto picks pretty in a TTY, path when piped."))
+.arg(option("format","Output format: auto (default), pretty, path, slug, json, or yaml. auto picks pretty in a TTY, path when piped.")
+    .value_parser(["auto", "pretty", "path", "slug", "json", "yaml"]))
 .arg(option("filter","filter").action(ArgAction::Append))
 .arg(tag_filter())
-.arg(option("limit","Maximum number of matches to print (default: unlimited)"))
+.arg(option("limit","Maximum number of matches to print (default: unlimited)").value_parser(value_parser!(usize)))
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
 }
 

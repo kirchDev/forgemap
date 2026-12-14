@@ -28,7 +28,7 @@ impl Fixture {
         fixture.tool(
             "gh",
             r#"printf '%s\n' "$@" >> "$HOME/calls"
-case "$1" in api) echo "${2#repos/}"; exit ;; esac
+case "$1" in api) github_repo "${2#repos/}"; exit ;; esac
 git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git""#,
         );
         fixture
@@ -43,7 +43,12 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git""#,
     }
 
     fn tool(&self, name: &str, body: &str) {
-        shim::tool(&self.dir.path().join("tools").join(name), body);
+        let path = self.dir.path().join("tools").join(name);
+        if name == "gh" {
+            shim::github_tool(&path, body);
+        } else {
+            shim::tool(&path, body);
+        }
     }
 
     fn calls(&self) -> String {
@@ -474,7 +479,7 @@ fn a_repository_that_appears_late_keeps_its_worktree() {
             "gh",
             r#"[ ! -e "$HOME/asked" ] || git init -q --bare "$HOME/../external/vendor/tool"
 touch "$HOME/asked"
-echo "${2#repos/}""#,
+github_repo "${2#repos/}""#,
         );
         let mut run = f.forgemap();
         run.current_dir(&repo).arg(command).args(args);

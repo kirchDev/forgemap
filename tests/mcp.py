@@ -142,7 +142,13 @@ class Mcp(collection.Fixture):
 
     def wait_for(self, done):
         deadline = time.monotonic() + 20
-        while not done():
+        while True:
+            try:
+                if done():
+                    return
+            except PermissionError:
+                # Windows refuses to open a file while another process writes it.
+                pass
             self.assertLess(time.monotonic(), deadline, "nothing happened")
             time.sleep(0.02)
 
@@ -223,6 +229,8 @@ exec /usr/bin/git "$@" """)
             {tool["name"]: (list(tool["inputSchema"]["properties"]), tool["annotations"]) for tool in tools},
             {
                 "list_repositories": (["query", "owner", "tag", "worktrees"], READ),
+                "list_gone_repositories": (["query", "owner", "tag", "worktrees", "limit"],
+                                          {**READ, "openWorldHint": True}),
                 "get_repository_path": (["repository"], READ),
                 "get_repository_status": (["query", "owner", "tag", "worktrees"], READ),
                 "get_disk_usage": (["query", "owner", "tag"], READ),
@@ -558,6 +566,29 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
         every = client.report("list_uncloned_repositories", archived=True, owner="team", forge="github")
         self.assertEqual(every, ["github:team/new", "github:team/old"])
         self.assertEqual(client.report("list_uncloned_repositories", owner="absent"), [])
+
+    def test_gone_repositories_reports_a_move_with_its_worktree(self):
+        repo = self.repo("comGithub/team/backup", "https://github.com/original/old.git")
+        linked = self.root / "linked"
+        self.git(repo, "worktree", "add", "-qb", "topic", str(linked))
+        self.cli("tag", "add", "archive", "team/backup")
+        self.repo("comGithub/team/unselected")
+        self.repo("comGithub/other/backup")
+        self.tool("gh", """
+test "$1 $2 $3" = 'api repos/original/old --include' || exit 9
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n{"full_name":"new-owner/new-repo"}'
+""")
+        client = self.client()
+        [result] = client.report("list_gone_repositories", query="backup", tag="archive",
+                                 owner="team", worktrees=True, limit=1)
+        self.assertEqual(result, {"forge": "github", "owner": "team", "repo": "backup",
+                                  "localPath": str(repo), "status": "moved",
+                                  "origin": "github:original/old", "destination": "github:new-owner/new-repo",
+                                  "worktrees": [{"forge": "github", "owner": "team", "repo": "backup",
+                                                 "localPath": str(linked), "branch": "topic",
+                                                 "head": self.git(repo, "rev-parse", "HEAD"),
+                                                 "locked": False, "prunable": False}]})
+        self.assertEqual(self.git(repo, "remote", "get-url", "origin"), "https://github.com/original/old.git")
 
     def test_worktrees_tags_and_fetch(self):
         origin = self.repo("origin/team/app")

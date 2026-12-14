@@ -16,12 +16,17 @@ impl Fixture {
     fn new() -> Self {
         let dir = shim::tempdir();
         let fixture = Self { dir };
-        fixture.tool("gh", "echo \"${2#repos/}\"");
+        fixture.tool("gh", "github_repo \"${2#repos/}\"");
         fixture
     }
 
     fn tool(&self, name: &str, body: &str) {
-        shim::tool(&self.dir.path().join(name), body);
+        let path = self.dir.path().join(name);
+        if name == "gh" {
+            shim::github_tool(&path, body);
+        } else {
+            shim::tool(&path, body);
+        }
     }
 
     fn command(&self, program: &str) -> Command {
@@ -848,7 +853,7 @@ fn a_checkout_that_appears_before_removal_blocks_it() {
         "gh",
         r#"[ ! -e "$HOME/asked" ] || mkdir -p "$HOME/comGithub/tools/parent/late/.git"
 touch "$HOME/asked"
-echo "${2#repos/}""#,
+github_repo "${2#repos/}""#,
     );
     let delete = f.cli(&["delete", "github:tools/parent", "--yes"]);
     assert_eq!(delete.status.code(), Some(1));
@@ -953,7 +958,7 @@ if [ "$(wc -l < "$HOME/asked")" -eq {round} ]; then
 {{ {change}
 }} >&2
 fi
-echo "${{2#repos/}}""#
+github_repo "${{2#repos/}}""#
             ),
         );
     }
