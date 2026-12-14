@@ -5,6 +5,12 @@ use std::{ffi::OsString, fs, path::Path};
 
 use forgemap::platform::canonicalize;
 
+pub fn github_tool(path: &Path, body: &str) {
+    const REPLY: &str = r#"github_repo() { printf 'HTTP/2.0 200 OK\r\n\r\n{"full_name":"%s"}' "$1"; }
+"#;
+    tool(path, &format!("{REPLY}{body}"));
+}
+
 /// Write a shell script that can be started by its name.
 #[cfg(unix)]
 pub fn tool(path: &Path, body: &str) {
