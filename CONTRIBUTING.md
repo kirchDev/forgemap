@@ -29,7 +29,7 @@ Husky lints and formats staged files on commit; if a hook fails, fix it and comm
 
 ## Releases
 
-Once the `dev` → `main` promotion PR is merged, release-please opens a release PR on `main`, and merging it cuts the release, so you never bump a version or edit `CHANGELOG.md` yourself. How releases are signed and published is in [Release and distribution](https://forgemap.dev/contributing/release-and-distribution).
+Once the `dev` → `main` promotion PR is merged, release-please opens a release PR on `main`, and merging it cuts the release, so you never bump a version or edit `CHANGELOG.md` yourself. How releases are signed and published is in [Releases](https://forgemap.dev/contributing/releases).
 
 ## Agent instructions
 

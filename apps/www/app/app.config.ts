@@ -1,7 +1,14 @@
+import schema from '../../../forgemap.schema.json';
+
+// The schema accepts Codeberg as a reserved type. It uses the Git adapter.
+const forgeAdapterCount = schema.$defs.forge.properties.type.enum.filter(
+  (type) => type !== 'codeberg'
+).length;
+
 export default defineAppConfig({
   duxt: {
     title: 'forgemap',
-    // The /f/orgemap wordmark of the README, from docs/_assets/brand.
+    // Generated from docs/_assets/brand/brand.json.
     logo: {
       src: '/wordmark.svg',
       srcDark: '/wordmark-dark.svg',
@@ -56,6 +63,12 @@ export default defineAppConfig({
       copyright: `© ${new Date().getFullYear()} IT-Dienstleistungen Titus Kirch`
     },
     landing: {
+      badge: {
+        label: '{version} released',
+        icon: 'lucide:rocket',
+        variant: 'default',
+        to: '/releases'
+      },
       headline: 'Every repository in its place',
       description:
         'forgemap clones each repository to <root>/<forge>/<namespace>/<repo>, across GitHub, GitLab, Gitea, Azure DevOps and plain Git, and finds it again from anywhere.',
@@ -96,24 +109,127 @@ export default defineAppConfig({
           variant: 'outline'
         }
       ],
+      stats: [
+        {
+          value: String(forgeAdapterCount),
+          label: 'forge adapters',
+          icon: 'lucide:git-branch'
+        }
+      ],
       demo: {
-        height: '16rem',
+        height: 'auto',
         tabs: [
           {
             label: 'Terminal',
             terminal: [
-              { prompt: '~ $' },
-              { command: 'forgemap clone kirchDev/laravel-pbac' },
-              {
-                output:
-                  '\u001B[32m✔\u001B[39m Cloned kirchDev/laravel-pbac → ~/projects/comGithub/kirchDev/laravel-pbac'
-              },
-              { command: 'forgemap cd pbac' },
-              { prompt: '~/projects/comGithub/kirchDev/laravel-pbac $' }
+              { prompt: '~/projects $' },
+              { command: 'forgemap list --format slug' },
+              { output: 'acme/api\nacme/docs\nplatform/web' },
+              { command: 'forgemap cd api' },
+              { prompt: '~/projects/github/acme/api $' },
+              { command: 'git status -sb' },
+              { output: '## main...origin/main' },
+              { command: 'forgemap open --print' },
+              { output: 'https://github.com/acme/api' }
             ]
           }
         ]
       },
+      showcase: [
+        {
+          badge: 'Configuration',
+          icon: 'lucide:settings',
+          title: 'Choose where your repositories go',
+          description:
+            'Keep checkouts from different forges under one root. Map each forge to a local directory in your config.',
+          bullets: [
+            {
+              label: 'Resolve the root relative to the config file.',
+              icon: 'lucide:folder-tree'
+            },
+            {
+              label: 'Use GitHub by default for slugs such as acme/api.',
+              icon: 'lucide:git-branch'
+            },
+            {
+              label: 'Put work:platform/web under gitlab/platform/web.',
+              icon: 'lucide:folder-git-2'
+            }
+          ],
+          action: { label: 'Configure forges', to: '/configuration/forges' },
+          demo: {
+            type: 'code',
+            files: [
+              {
+                name: 'forgemap.config.yaml',
+                language: 'yaml',
+                code: `root: .
+defaultForge: github
+forges:
+  github:
+    type: github
+    host: github.com
+    dir: github
+  work:
+    type: gitlab
+    host: gitlab.example.com
+    dir: gitlab`
+              }
+            ]
+          }
+        },
+        {
+          badge: 'Collection',
+          icon: 'lucide:layers',
+          title: 'Work across your collection',
+          description:
+            'Inspect, sync, and search repositories across your configured forges from a single directory.',
+          bullets: [
+            {
+              label: 'See the branch and local changes in each checkout.',
+              icon: 'lucide:git-branch'
+            },
+            {
+              label: 'Preview fetches before contacting remotes.',
+              icon: 'lucide:download'
+            },
+            {
+              label: 'Find matches in tracked files.',
+              icon: 'lucide:search'
+            }
+          ],
+          action: {
+            label: 'Check status and sync',
+            to: '/collection/status-and-sync'
+          },
+          demo: {
+            type: 'terminal',
+            title: 'Terminal',
+            terminal: [
+              { prompt: '~/projects $' },
+              { command: 'forgemap status' },
+              {
+                output: `  ├─github
+  │  └─acme
+  │    └─api  ✓  main  0f73ba0 2 hours ago
+  └─work
+    └─platform
+      └─web  ●  main  c11d2b8 3 hours ago`
+              },
+              { command: 'forgemap sync --dry-run' },
+              { output: 'Would fetch acme/api\nWould fetch platform/web' },
+              { command: 'forgemap grep TODO' },
+              {
+                output: `==> github:acme/api <==
+README.md:3:TODO: Add a health check.
+==> work:platform/web <==
+README.md:3:TODO: Add a status page.`
+              }
+            ]
+          }
+        }
+      ],
+      featuresTitle: 'Manage your repositories',
       features: [
         {
           title: 'Predictable layout',
@@ -140,10 +256,10 @@ export default defineAppConfig({
           icon: 'lucide:git-branch'
         },
         {
-          title: 'Sync and status',
+          title: 'Linked worktrees',
           description:
-            'sync fetches every clone in parallel; status shows branch, dirty state and divergence per repository.',
-          icon: 'lucide:refresh-cw'
+            'Check out another branch in a linked worktree and find it from the same collection.',
+          icon: 'lucide:git-fork'
         },
         {
           title: 'Safe cleanup',
@@ -158,10 +274,37 @@ export default defineAppConfig({
           icon: 'lucide:folder-input'
         },
         {
-          title: 'Signed releases',
+          title: 'Tags and freeze',
           description:
-            'One native binary for Linux, macOS and Windows; self-update checks its signature before replacing anything.',
+            'Tag repositories to filter collection commands. Freeze a checkout to skip it when pulling updates or cleaning up.',
+          icon: 'lucide:tags'
+        }
+      ],
+      highlightsTitle: 'More tools for your collection',
+      highlights: [
+        {
+          title: 'Find and fetch repositories through MCP',
+          icon: 'lucide:cable'
+        },
+        {
+          title: 'Complete commands and repository slugs in your shell',
+          icon: 'lucide:terminal'
+        },
+        {
+          title: 'Verify and install signed standalone updates',
           icon: 'lucide:file-lock'
+        },
+        {
+          title: 'Set Git identities by forge or namespace',
+          icon: 'lucide:user-cog'
+        },
+        {
+          title: 'Back up and restore your clone list',
+          icon: 'lucide:archive-restore'
+        },
+        {
+          title: 'See disk usage by forge and namespace',
+          icon: 'lucide:hard-drive'
         }
       ]
     }

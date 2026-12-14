@@ -1,5 +1,5 @@
 :root {
-  /* The ember of the wordmark's slashes, from docs/_assets/brand/theme.json. */
+  /* The light and dark accents from docs/_assets/brand/brand.json. */
   --primary: #c2410c;
   --primary-foreground: oklch(1 0 0);
   --ring: var(--primary);
@@ -11,8 +11,12 @@
   --ring: var(--primary);
 }
 
-/* The terminal's lines are short. duxt has no setting for the window's width. */
-section:has(> #duxt-demo) > :not(h2) {
-  max-width: 48rem;
-  margin-inline: auto;
+/* Keep long install commands readable on narrow screens. */
+[data-duxt-landing] [data-duxt-sync='install'] [data-duxt-tab-panel],
+[data-duxt-landing]
+  [data-duxt-sync='install']
+  [data-duxt-tab-panel]
+  :is(pre, code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
