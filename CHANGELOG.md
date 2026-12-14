@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.26.0](https://github.com/kirchDev/forgemap/compare/v0.25.0...v0.26.0) (2026-12-14)
+
+
+### Features
+
+* **clone:** add repository mirrors ([#276](https://github.com/kirchDev/forgemap/issues/276)) ([dd22ab6](https://github.com/kirchDev/forgemap/commit/dd22ab6366a54535de2c4bf56ab8a18a937d6b68))
+* **list:** report gone and moved repositories ([#275](https://github.com/kirchDev/forgemap/issues/275)) ([779a37b](https://github.com/kirchDev/forgemap/commit/779a37b8adf757e7593415ab1c3565e927e269e1))
+* **sync:** report repository ref changes ([#279](https://github.com/kirchDev/forgemap/issues/279)) ([9b98df5](https://github.com/kirchDev/forgemap/commit/9b98df52de86778e5ce16b2f2e6cde8c23d313d2))
+
 ## [0.25.0](https://github.com/kirchDev/forgemap/compare/v0.24.1...v0.25.0) (2026-12-14)
 
 
