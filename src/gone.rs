@@ -35,8 +35,7 @@ impl Finding {
 }
 
 fn origin(repo: &Repo) -> Result<String> {
-    let url = git::checkout_git(&repo.path, &["remote", "get-url", "origin"])
-        .context("Cannot read the checkout's origin")?;
+    let url = git::repository_origin(&repo.path).context("Cannot read the repository's origin")?;
     ensure!(!url.chars().any(char::is_control), "Invalid origin URL");
     Ok(url)
 }

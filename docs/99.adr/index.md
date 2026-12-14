@@ -22,8 +22,9 @@ it.
 | [ADR-5](/adr/agent-integration)  | Coding agents use the CLI                            | accepted | 2026-12-05 |
 | [ADR-6](/adr/homebrew-tap)       | Publish to Homebrew through a shared tap             | accepted | 2026-12-07 |
 | [ADR-8](/adr/mcp-server)         | Serve programs without a shell over MCP              | accepted | 2026-12-08 |
+| [ADR-9](/adr/mirrors)            | Keep bare mirrors under the Git marker               | accepted | 2026-12-14 |
 
-These records predate the log's current format, and keep their own. Their files carry
-no status or date, so each date here is that of the commit that added the record. ADR-8
+ADR-1 through ADR-8 predate the log's current format. Their dates come from the commits
+that added the records. ADR-8
 partly supersedes ADR-5: the CLI and the skill stay the way for agents with a shell.
 There is no ADR-7; it was removed together with the local web interface it described.

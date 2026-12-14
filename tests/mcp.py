@@ -428,6 +428,31 @@ exec /usr/bin/git "$@" """)
         # No match is an answer.
         self.assertEqual(client.report("search_code", pattern="absent", query="good"), [])
 
+    def test_configured_mirror_clone_status_and_safe_fetch(self):
+        self.config.write_text(json.dumps({
+            "defaultForge": "backup",
+            "forges": {"backup": {"type": "git", "host": "git.example.test", "dir": "backup",
+                                  "protocol": "https", "mirror": True}},
+        }))
+        origin = self.repo("origin/team/app.git")
+        self.git(origin, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://git.example.test/")
+        self.git(origin, "branch", "old")
+        client = self.client()
+        path = self.root / "backup/team/app"
+        self.assertEqual(client.report("clone_repository", repository="backup:team/app"),
+                         [{"slug": "backup:team/app", "path": str(path)}])
+        row, = client.report("get_repository_status", query="team/app")
+        self.assertTrue(row["status"]["mirror"])
+        self.assertIsNone(row["status"]["branch"])
+        self.git(origin, "branch", "-D", "old")
+        self.git(origin, "branch", "new")
+        row, = client.report("fetch_repositories", query="team/app")
+        self.assertEqual((row["action"], row["reason"]), ("skip", "mirror"))
+        self.assertEqual(self.git(path / ".git", "for-each-ref", "--format=%(refname)"),
+                         "refs/heads/main\nrefs/heads/old")
+        self.assertIn("--branch", client.fail("clone_repository", repository="backup:team/app", branch="main"))
+        client.close()
+
     def test_clone_runs_no_hooks_and_asks_nothing(self):
         directory = self.home / ".config/forgemap"
         directory.mkdir(parents=True)

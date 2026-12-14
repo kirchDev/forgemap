@@ -63,6 +63,8 @@ pub struct Forge {
     pub web_base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirror: bool,
 }
 pub fn parse_web_base(value: &str) -> Result<url::Url> {
     let url = url::Url::parse(value).context("Invalid HTTPS endpoint")?;

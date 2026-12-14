@@ -165,6 +165,12 @@ class Fixture(unittest.TestCase):
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")
         return p
 
+    def mirror(self, path, origin):
+        mirror = self.root / path
+        mirror.mkdir(parents=True)
+        self.git(self.root, "clone", "--mirror", str(origin), str(mirror / ".git"))
+        return mirror
+
 
 class Collection(Fixture):
     def test_list_gone_keeps_findings_when_a_lookup_fails(self):
@@ -196,6 +202,18 @@ esac
         self.assertIn("Origin changed during the check", out.stderr)
         self.assertEqual((missing / "notes").read_text(), "keep this")
         self.assertEqual(self.git(missing, "remote", "get-url", "origin"), "git@github.com:team/old.git")
+
+    def test_list_gone_reads_the_origin_of_a_mirror(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        mirror = self.mirror("comGithub/team/backup", self.repo("origin"))
+        self.git(mirror / ".git", "remote", "set-url", "origin", "git@github.com:team/old.git")
+        self.tool("gh", """
+test "$1" = api && test "$2" = repos/team/old && test "$3" = --include || exit 9
+printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n{"message":"Not Found"}'; exit 1
+""")
+        out = self.cli("list", "--gone", "--format", "json")
+        self.assertEqual(json.loads(out.stdout), [{"forge": "github", "owner": "team",
+                         "repo": "backup", "localPath": str(mirror), "status": "gone"}])
 
     def test_list_gone_distinguishes_git_transport_failures_from_missing_repositories(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "plain", "forges": {
@@ -279,6 +297,198 @@ esac
                                    ("lab", "missing", "gone", None)])
         self.assertIn("lab:team/sub/ambiguous", out.stderr)
         self.assertIn("status: gone", self.cli("list", "--gone", "--filter=tea", "--format", "yaml").stdout)
+
+    def test_mirror_clone_checks_origins_before_publishing_each_target(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        origin = self.repo("origin/team/good.git")
+        self.git(origin, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://github.com/")
+        self.tool("gh", """
+[ "$1 $2 $5 $6 $7" = 'repo clone --no-upstream -- --mirror' ] || exit 5
+exec /usr/bin/git clone --mirror https://github.com/team/good.git "$4"
+""")
+        occupied = self.root / "comGithub/team/occupied"
+        occupied.mkdir(parents=True)
+        (occupied / "keep").write_text("keep this")
+        result = self.cli("clone", "--mirror", "team/bad", "team/good", "team/occupied", "--format=json", code=1)
+        bad, good, existing = json.loads(result.stdout)
+        self.assertIn("Origin", bad["error"])
+        self.assertIn("occupied", existing["error"])
+        self.assertEqual(good["path"], str(self.root / "comGithub/team/good"))
+        self.assertEqual(sorted(p.name for p in occupied.parent.iterdir()), ["good", "occupied"])
+        self.assertEqual((occupied / "keep").read_text(), "keep this")
+        self.assertIn("mirror", self.cli("clone", "team/good").stderr)
+
+    def test_gitlab_and_gitea_mirror_clones_use_their_forge_clients(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "lab",
+            "forges": {
+                "lab": {"type": "gitlab", "host": "gitlab.example.test", "dir": "lab"},
+                "tea": {"type": "gitea", "host": "gitea.example.test", "dir": "tea", "protocol": "https"},
+            },
+        }))
+        origin = self.repo("origin/team/app.git")
+        for prefix in ("ssh://git@gitlab.example.test:2222/", "https://gitea.example.test/"):
+            self.git(origin, "config", "--global", "--add", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", prefix)
+        self.tool("glab", r"""
+[ "$GITLAB_HOST" = gitlab.example.test ] || exit 5
+case "$1 $2 $3" in
+  'config get git_protocol') [ "$4 $5" = '--host gitlab.example.test' ] && echo ssh ;;
+  'api projects/team%2Fapp --include')
+    printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n%s' '{"path_with_namespace":"team/app","ssh_url_to_repo":"ssh://git@gitlab.example.test:2222/team/app.git"}' ;;
+  'repo clone ssh://git@gitlab.example.test:2222/team/app.git')
+    [ "$5 $6" = '-- --mirror' ] && exec /usr/bin/git clone --mirror "$3" "$4" ;;
+  *) exit 6 ;;
+esac
+""")
+        self.tool("gt", r"""
+if [ "$1" = --version ]; then printf 'gt version 2.1.0 (2026-12-01)\nbuilt with go1.27\n'; exit; fi
+[ "$1 $2" = '--host gitea.example.test' ] || exit 5
+shift 2
+[ "$1 $2 $3 $5 $6 $7 $8" = 'repo clone https://gitea.example.test/team/app.git --no-upstream --no-input -- --mirror' ] || exit 6
+exec /usr/bin/git clone --mirror "$3" "$4"
+""")
+        self.cli("clone", "--mirror", "lab:team/app", "tea:team/app")
+        for place, url in (("lab", "ssh://git@gitlab.example.test:2222/team/app.git"),
+                           ("tea", "https://gitea.example.test/team/app.git")):
+            mirror = self.root / place / "team/app/.git"
+            self.assertEqual(self.git(mirror, "remote"), "origin")
+            self.assertEqual(self.git(mirror, "config", "remote.origin.url"), url)
+
+    def test_archived_github_mirror_job_uses_a_token_and_is_idempotent(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "forges": {"github": {"type": "github", "host": "github.com", "dir": "comGithub",
+                                  "protocol": "https", "mirror": True}},
+        }))
+        origin = self.repo("origin/team/archived.git")
+        self.repo("comGithub/team/keep", "https://github.com/team/keep.git")
+        self.git(origin, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://github.com/")
+        self.env["GH_TOKEN"] = "fixture-read-token"
+        credential = r"""check_token() {
+    result=$(printf 'protocol=https\nhost=github.com\n\n' | /usr/bin/git credential fill) || exit 5
+    case "$result" in *"password=$GH_TOKEN"*) ;; *) exit 5 ;; esac
+}
+"""
+        self.tool("gh", credential + r"""
+[ "$GH_TOKEN" = fixture-read-token ] || exit 9
+case "$1 $2 $3" in
+  'auth git-credential get')
+    cat >/dev/null
+    printf 'username=x-access-token\npassword=%s\n' "$GH_TOKEN" ;;
+  'repo clone https://github.com/team/archived.git')
+    [ "$5 $6 $7" = '--no-upstream -- --mirror' ] || exit 6
+    check_token
+    exec /usr/bin/git clone --mirror "$3" "$4" ;;
+  api\ user/repos\?*)
+    printf 'HTTP/2 200 OK\r\n\r\n[{"full_name":"team/archived","archived":true,"fork":true},{"full_name":"team/keep","archived":false}]' ;;
+  *) exit 8 ;;
+esac
+""")
+        self.tool("git", credential + """
+if [ "$1" = fetch ]; then check_token; fi
+exec /usr/bin/git "$@"
+""")
+        args = ("clone", "--all", "--yes", "--archived", "--namespace", "team", "--format=json")
+        first = self.cli(*args)
+        mirror = self.root / "comGithub/team/archived"
+        self.assertEqual(json.loads(first.stdout), [{"slug": "github:team/archived", "path": str(mirror)}])
+        self.assertEqual(json.loads(self.cli(*args).stdout), [])
+        self.assertEqual(self.git(mirror / ".git", "remote"), "origin")
+        self.cli("sync", "--query", "archived")
+        config = (mirror / ".git/config").read_text()
+        self.assertIn("url = https://github.com/team/archived.git", config)
+        self.assertNotIn("fixture-read-token", config + first.stdout + first.stderr)
+
+    def test_sync_mirror_overwrites_and_prunes_refs_with_the_existing_safeguards(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        origin = self.repo("origin")
+        self.git(origin, "branch", "old")
+        self.git(origin, "tag", "old")
+        mirror = self.mirror("comGithub/team/backup", origin) / ".git"
+        self.git(origin, "branch", "-D", "old")
+        self.git(origin, "tag", "-d", "old")
+        self.git(origin, "commit", "-qm", "second", "--allow-empty")
+        self.git(origin, "update-ref", "refs/notes/backup", "HEAD")
+        fork = self.git(mirror, "commit-tree", "HEAD^{tree}", "-m", "diverged")
+        self.git(mirror, "update-ref", "refs/heads/main", fork)
+
+        for options in (("--pull", "--dry-run"), ("--pull",), ("--skip-mirrors",)):
+            row, = json.loads(self.cli("sync", *options, "--format=json").stdout)
+            self.assertEqual((row["action"], row["reason"]), ("skip", "mirror"))
+            self.assertEqual(self.git(mirror, "rev-parse", "refs/heads/main"), fork)
+        self.cli("sync", "--no-prune")
+        self.assertEqual(self.git(mirror, "rev-parse", "refs/heads/main"), self.git(origin, "rev-parse", "HEAD"))
+        self.assertEqual(self.git(mirror, "for-each-ref", "--format=%(refname)"),
+                         "refs/heads/main\nrefs/heads/old\nrefs/notes/backup\nrefs/tags/old")
+        self.cli("sync")
+        self.assertEqual(self.git(mirror, "for-each-ref", "--format=%(refname)"), "refs/heads/main\nrefs/notes/backup")
+
+    def test_status_distinguishes_mirrors_from_checkouts_and_plain_bare_repositories(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        origin = self.repo("origin")
+        mirror = self.mirror("comGithub/team/backup", origin)
+        empty = self.root / "empty"
+        empty.mkdir()
+        self.git(empty, "init", "--bare", "-q")
+        self.mirror("comGithub/team/empty", empty)
+        self.repo("comGithub/team/checkout")
+
+        rows = {r["repo"]: r["status"] for r in json.loads(self.cli("status", "--strict", "--format=json").stdout)}
+        last_commit = rows["backup"].pop("lastCommit")
+        self.assertEqual(last_commit["sha"], self.git(origin, "rev-parse", "--short", "HEAD"))
+        self.assertEqual(rows["backup"], {
+            "mirror": True, "branch": None, "detached": None, "dirty": None,
+            "ahead": None, "behind": None, "stashes": None,
+        })
+        self.assertIsNone(rows["empty"]["lastCommit"])
+        self.assertEqual(rows["checkout"]["branch"], "main")
+        self.assertIn("mirror", self.cli("status", "--strict", "--query", "backup").stdout)
+        yaml = self.cli("status", "--strict", "--query", "backup", "--format=yaml").stdout
+        self.assertIn("mirror: true", yaml)
+        self.assertIn("branch: null", yaml)
+
+        self.git(mirror / ".git", "config", "--unset", "remote.origin.mirror")
+        row, = json.loads(self.cli("status", "--query", "backup", "--format=json", code=1).stdout)
+        self.assertIsNone(row["status"])
+        self.assertTrue(row["error"])
+
+    def test_configured_mirror_mode_rejects_checkout_options_for_the_whole_batch(self):
+        (self.root / "forgemap.config.yaml").write_text(
+            "defaultForge: plain\nforges:\n"
+            "  plain: {type: git, host: plain.example.test, dir: plain}\n"
+            "  backup: {type: git, host: git.example.test, dir: backup, mirror: true}\n"
+        )
+        remote = self.repo("remote/team/project.git")
+        for host in ("plain.example.test", "git.example.test"):
+            self.git(remote, "config", "--global", "--add", f"url.{(self.root / 'remote').as_uri()}/.insteadOf",
+                     f"https://{host}/")
+
+        rejected = self.cli("clone", "--https", "--submodules", "plain:team/project", "backup:team/project", code=1)
+        self.assertIn("--submodules", rejected.stderr)
+        self.assertFalse((self.root / "plain").exists())
+        self.assertFalse((self.root / "backup").exists())
+        self.cli("clone", "--https", "plain:team/project", "backup:team/project")
+        self.assertEqual(self.git(self.root / "plain/team/project", "rev-parse", "--is-bare-repository"), "false")
+        self.assertEqual(self.git(self.root / "backup/team/project/.git", "rev-parse", "--is-bare-repository"), "true")
+
+    def test_clone_mirror_keeps_all_refs_in_the_repository_layout(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "local",
+            "forges": {"local": {"type": "git", "host": "git.example.test", "dir": "local"}},
+        }))
+        remote = self.repo("remote/team/project.git")
+        self.git(remote, "update-ref", "refs/notes/backup", "HEAD")
+        self.git(remote, "tag", "v1")
+        self.git(remote, "config", "--global", f"url.{(self.root / 'remote').as_uri()}/.insteadOf",
+                 "https://git.example.test/")
+
+        result = self.cli("clone", "--mirror", "--https", "local:team/project", "--format=json")
+        mirror = self.root / "local/team/project"
+        self.assertEqual(json.loads(result.stdout), [{"slug": "local:team/project", "path": str(mirror)}])
+        self.assertEqual(sorted(p.name for p in mirror.iterdir()), [".git"])
+        self.assertEqual(self.git(mirror / ".git", "rev-parse", "--is-bare-repository"), "true")
+        self.assertEqual(self.git(mirror / ".git", "for-each-ref", "--format=%(refname)"),
+                         "refs/heads/main\nrefs/notes/backup\nrefs/tags/v1")
+        self.assertEqual(self.cli("path", "--cloned", "local:team/project").stdout.strip(), str(mirror))
 
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
@@ -2661,6 +2871,17 @@ exec /usr/bin/git "$@\"""")
         self.assertIn("already", self.cli("move", cwd=path).stdout)
         self.cli("delete", "az:org/My Project/app", "--yes")
         self.assertFalse(path.exists())
+
+    def test_azure_mirror_accepts_encoded_clone_addresses(self):
+        base = self.azure_config()
+        remote = self.repo("origin/org/My Project/_git/Shared Repo")
+        self.git(remote, "config", "--global", f"url.{(self.root / 'origin').as_uri()}/.insteadOf", "https://dev.azure.com/")
+        origin = "https://dev.azure.com/org/My%20Project/_git/Shared%20Repo"
+        path = base / "org/My Project/Shared Repo"
+
+        self.assertEqual(self.cli("clone", "--mirror", "--https", origin).stdout, f"{path}\n")
+        self.assertEqual(self.git(path / ".git", "config", "remote.origin.url"), origin)
+        self.assertEqual(self.cli("clone", "--mirror", "--https", origin).stdout, f"{path}\n")
 
     def test_azure_import_and_move_follow_both_origin_forms(self):
         tree = self.root / "collection"
@@ -6069,6 +6290,18 @@ git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
         # Nothing is missing any more, so there is nothing to confirm or clone.
         self.cli("restore", "../repos.json", cwd=other)
         self.assertEqual(len(self.cloned()), 4)
+
+    def test_backup_records_checkouts_and_mirrors(self):
+        self.backup_config()
+        checkout = self.repo("hub/team/api", "git@github.com:team/api.git")
+        mirror = self.mirror("hub/team/copy", checkout)
+        self.git(mirror / ".git", "remote", "set-url", "origin", "https://github.com/team/project.git")
+
+        self.cli("backup", "repos.json")
+        self.assertEqual(json.loads((self.root / "repos.json").read_text()), {"version": 1, "repositories": [
+            {"host": "github.com", "namespace": "team", "name": "api"},
+            {"host": "github.com", "namespace": "team", "name": "project"},
+        ]})
 
     def test_backup_and_restore_azure_names_with_spaces(self):
         config = {"defaultForge": "az", "forges": {
