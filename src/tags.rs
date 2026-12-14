@@ -74,7 +74,13 @@ pub fn select(repos: Vec<Repo>, a: &ArgMatches, query: Option<&str>) -> Result<V
         return Ok(repos);
     };
     let wanted: Vec<_> = tags.collect();
-    let states = git::parallel(&repos, 16, |repo| read(&repo.path));
+    let states = git::parallel(&repos, 16, |repo| {
+        if git::is_mirror(&repo.path) {
+            Ok(State::default())
+        } else {
+            read(&repo.path)
+        }
+    });
     let mut selected = Vec::new();
     for (repo, state) in repos.into_iter().zip(states) {
         let state =

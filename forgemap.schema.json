@@ -119,7 +119,8 @@
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/namespace" }
         },
-        "protocol": { "$ref": "#/$defs/protocol" }
+        "protocol": { "$ref": "#/$defs/protocol" },
+        "mirror": { "type": "boolean", "default": false }
       }
     }
   }

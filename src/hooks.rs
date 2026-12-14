@@ -46,7 +46,7 @@ impl Hooks {
     /// Run the matching hooks in order, if this invocation created the checkout.
     /// The first failure ends them and keeps the checkout.
     pub fn run(&self, ctx: &Loaded, checkout: &git::Checkout) -> Result<()> {
-        if !checkout.created || self.0.hooks.is_empty() {
+        if !checkout.created || checkout.mirror || self.0.hooks.is_empty() {
             return Ok(());
         }
         let repo = &checkout.repo;
