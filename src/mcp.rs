@@ -318,11 +318,11 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "fetch_repositories",
         title: "Fetch from the remotes",
-        about: "Run git fetch in cloned repositories. Without filters: in all of them. Files and \
-                local branches stay as they are. Remote-tracking branches move to the state of \
-                the remote, also after a force-push there. None is deleted. Skips repositories \
-                whose Git settings let a fetch change local branches. Replaces local tags if the \
-                repository is configured that way.",
+        about: "Run git fetch in cloned repositories, without filters in all. Files and local \
+                branches stay. Remote-tracking branches follow the remote, even after a \
+                force-push. None is deleted. Skips repositories whose Git settings let a fetch \
+                change local branches. Replaces local tags if the repository is configured that \
+                way. Reports changed refs per repository.",
         command: &["sync", "--no-prune", "--skip-mirrors"],
         effect: Effect::Change {
             destructive: true,
