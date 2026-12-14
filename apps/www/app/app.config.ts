@@ -117,10 +117,21 @@ export default defineAppConfig({
         }
       ],
       demo: {
+        height: 'auto',
         tabs: [
           {
-            label: 'Installation',
-            to: '/getting-started/installation'
+            label: 'Terminal',
+            terminal: [
+              { prompt: '~/projects $' },
+              { command: 'forgemap list --format slug' },
+              { output: 'acme/api\nacme/docs\nplatform/web' },
+              { command: 'forgemap cd api' },
+              { prompt: '~/projects/github/acme/api $' },
+              { command: 'git status -sb' },
+              { output: '## main...origin/main' },
+              { command: 'forgemap open --print' },
+              { output: 'https://github.com/acme/api' }
+            ]
           }
         ]
       },
@@ -276,7 +287,7 @@ README.md:3:TODO: Add a status page.`
           icon: 'lucide:cable'
         },
         {
-          title: 'Jump to checkouts with shell integration',
+          title: 'Complete commands and repository slugs in your shell',
           icon: 'lucide:terminal'
         },
         {
