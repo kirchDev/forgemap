@@ -23,6 +23,7 @@ it.
 | [ADR-6](/adr/homebrew-tap)       | Publish to Homebrew through a shared tap             | accepted | 2026-12-07 |
 | [ADR-8](/adr/mcp-server)         | Serve programs without a shell over MCP              | accepted | 2026-12-08 |
 | [ADR-9](/adr/mirrors)            | Keep bare mirrors under the Git marker               | accepted | 2026-12-14 |
+| [ADR-10](/adr/backup-archives)   | Leave backup archives to dedicated tools             | accepted | 2026-12-14 |
 
 ADR-1 through ADR-8 predate the log's current format. Their dates come from the commits
 that added the records. ADR-8
