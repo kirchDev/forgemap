@@ -238,6 +238,15 @@ pub fn checkout_git(path: &Path, args: &[impl AsRef<OsStr>]) -> Result<String> {
     git_output(&mut checkout_command(path)?, path, args)
 }
 
+pub fn repository_origin(path: &Path) -> Result<String> {
+    let (mut git, mirror) = repository_command(path)?;
+    if mirror {
+        mirror_origin(&mut git, path)
+    } else {
+        git_output(&mut git, path, &["remote", "get-url", "origin"])
+    }
+}
+
 pub fn checkout_bytes(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
     git_stdout(&mut checkout_command(path)?, path, args)
 }

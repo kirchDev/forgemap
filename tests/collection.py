@@ -6159,6 +6159,18 @@ git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
         self.cli("restore", "../repos.json", cwd=other)
         self.assertEqual(len(self.cloned()), 4)
 
+    def test_backup_records_checkouts_and_mirrors(self):
+        self.backup_config()
+        checkout = self.repo("hub/team/api", "git@github.com:team/api.git")
+        mirror = self.mirror("hub/team/copy", checkout)
+        self.git(mirror / ".git", "remote", "set-url", "origin", "https://github.com/team/project.git")
+
+        self.cli("backup", "repos.json")
+        self.assertEqual(json.loads((self.root / "repos.json").read_text()), {"version": 1, "repositories": [
+            {"host": "github.com", "namespace": "team", "name": "api"},
+            {"host": "github.com", "namespace": "team", "name": "project"},
+        ]})
+
     def test_backup_and_restore_azure_names_with_spaces(self):
         config = {"defaultForge": "az", "forges": {
             "az": {"type": "azure-devops", "host": "dev.azure.com", "dir": "az"},
