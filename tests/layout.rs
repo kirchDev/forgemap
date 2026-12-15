@@ -19,6 +19,8 @@ fn nested_gitlab_web_url_and_first_git_marker() {
             "path",
             "https://user:token@lab.test/group/sub/tool/-/issues/42",
         ],
+        vec!["path", "/work:group/sub/tool/"],
+        vec!["path", "--cloned", "/work:group/sub/tool/"],
         vec!["list", "--format", "path"],
     ] {
         let r = Command::new(env!("CARGO_BIN_EXE_forgemap"))

@@ -16,8 +16,8 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::IsTerminal,
-    path::{Path, PathBuf},
+    io::{ErrorKind, IsTerminal},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Debug)]
@@ -329,8 +329,26 @@ fn select<'a>(
 }
 
 pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
-    if Path::new(query).is_absolute() {
-        let path = platform::canonicalize(Path::new(query))?;
+    resolve_path(ctx, query, true)
+}
+
+fn resolve_path(ctx: &Loaded, query: &str, allow_slug_slashes: bool) -> Result<PathBuf> {
+    let input = Path::new(query);
+    if input.is_absolute() {
+        let path = match platform::canonicalize(input) {
+            Ok(path) => path,
+            Err(error)
+                if allow_slug_slashes
+                    && error.kind() == ErrorKind::NotFound
+                    && query.starts_with('/')
+                    && !matches!(input.components().next(), Some(Component::Prefix(_)))
+                    && fs::symlink_metadata(input)
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+            {
+                return Ok(layout::locate_named(ctx, query, true)?.path);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let layout = layout::scan_quietly(ctx)?;
         for repo in &layout.repos {
             if let Ok(trees) = records(&repo.path)
@@ -346,6 +364,7 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
     if let Some((slug, branch)) = query.split_once('@')
         && slug.contains('/')
         && !slug.contains("://")
+        && (!allow_slug_slashes || !(query.starts_with('/') || query.ends_with('/')))
     {
         // An Azure DevOps name may contain @ itself.
         if let Ok(repo) = layout::locate(ctx, query, true) {
@@ -371,7 +390,12 @@ pub fn path(ctx: &Loaded, query: &str) -> Result<PathBuf> {
         ensure!(tree.accessible(&common), "Worktree is inaccessible");
         return Ok(tree.path.clone());
     }
-    Ok(layout::locate_named(ctx, query, true)?.path)
+    let repo = if allow_slug_slashes {
+        layout::locate_named(ctx, query, true)?
+    } else {
+        layout::locate(ctx, query, true)?
+    };
+    Ok(repo.path)
 }
 
 pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
@@ -414,7 +438,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             && q.split_once('@')
                 .is_some_and(|(slug, _)| slug.contains('/'))
     }) {
-        return crate::output::path(a, &path(ctx, address)?);
+        return crate::output::path(a, &resolve_path(ctx, address, false)?);
     }
     let choice = select(&repo, &trees, filter, true)?;
     crate::output::path(a, &choice.path)
