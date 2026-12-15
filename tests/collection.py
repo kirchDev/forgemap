@@ -1007,6 +1007,41 @@ fi""")
                 self.assertEqual(json.loads(document), {"path": str(repo)})
                 self.assertEqual(cwd, str(self.root))
 
+    def test_slash_prefixed_repository_lookups(self):
+        repo = self.repo("comGithub/team/infra")
+        for command in [("profile", "show"), ("tag", "show")]:
+            out = self.cli(*command, "--format=json", "/team/infra/")
+            self.assertEqual(json.loads(out.stdout)["path"], str(repo))
+        self.assertEqual(self.cli("open", "--print", "/github:team/infra").stdout.strip(),
+                         "https://github.com/team/infra")
+        self.cli("tag", "add", "new", "/team/infra/", code=1)
+
+        self.link_forgemap()
+        checkout = str(repo)
+        if WINDOWS:
+            checkout = subprocess.check_output(
+                [str(GIT_HOME / "usr/bin/cygpath.exe"), "-u", checkout], env=self.env, text=True,
+            ).strip()
+        trace = (
+            'printf "OSTYPE=%s MSYSTEM=%s\\n" "$OSTYPE" "${MSYSTEM-}" >&2; set -x; '
+            if WINDOWS else ""
+        )
+        for step in (
+            'forgemap cd "$1"; pwd',
+            "forgemap path /infra",
+            "forgemap path --cloned /infra",
+            "forgemap cd /infra; pwd",
+        ):
+            with self.subTest(command=step):
+                out = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-ec",
+                     PWD + 'wrapper=$(command forgemap shell-init bash); eval "$wrapper"; ' + trace + step,
+                     "bash", checkout],
+                    env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+                self.assertEqual(out.stdout.splitlines(), [str(repo)])
+
     def test_agent_management_reports(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

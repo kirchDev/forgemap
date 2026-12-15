@@ -4,19 +4,35 @@
 # Changes directory here after cd, worktree selection, or a successful single-repository clone.
 
 FORGEMAP_WRAPPER() {
-  local option
-  for option in "$@"; do
-    case "$option" in
-      --) break ;;
-      --format|--format=*) command forgemap "$@"; return $? ;;
-    esac
-  done
-  # Put the command first if --color is in front of it.
-  local color="" name="${1-}"
+  local option color="" name="${1-}"
   case "${1-}" in
     --color) color="--color=${2-}" name="${3-}" ;;
     --color=*) color="${1-}" name="${2-}" ;;
   esac
+  local -a invoke=(command forgemap)
+  local exclusions="${MSYS2_ARG_CONV_EXCL-}"
+  # Recent MSYS Bash reports cygwin and still sets MSYSTEM through the launcher.
+  if [[ ( $name == cd || $name == path ) && $exclusions != '*' &&
+        ( ${OSTYPE-} == msys* || ( ${OSTYPE-} == cygwin* && -n ${MSYSTEM-} ) ) ]]; then
+    local previous=""
+    for option in "$@"; do
+      if [[ $option == /* && $option != *';'* && $previous != --config && ! -e "$option" && ! -L "$option" ]]; then
+        exclusions="${exclusions:+$exclusions;}$option"
+      fi
+      previous=$option
+    done
+    if [[ $exclusions != "${MSYS2_ARG_CONV_EXCL-}" ]]; then
+      # MSYS reads exclusions from the process that launches the native executable.
+      invoke=(command /usr/bin/env "MSYS2_ARG_CONV_EXCL=$exclusions" forgemap)
+    fi
+  fi
+  for option in "$@"; do
+    case "$option" in
+      --) break ;;
+      --format|--format=*) "${invoke[@]}" "$@"; return $? ;;
+    esac
+  done
+  # Put the command first if --color is in front of it.
   case "$color:$name" in
     --color=*:cd|--color=*:wt|--color=*:worktree|--color=*:clone)
       [ "${1-}" != "--color" ] || shift
@@ -29,7 +45,7 @@ FORGEMAP_WRAPPER() {
     local target code=0
     case "$#:${1-}" in
       0:*|1:--color=*|2:--color) target=$(command forgemap pick --worktrees "$@") || code=$? ;;
-      *) target=$(command forgemap path --cloned "$@") || code=$? ;;
+      *) target=$("${invoke[@]}" path --cloned "$@") || code=$? ;;
     esac
     # A missing root makes the search exit 1, but the other roots can have a match.
     [ -z "$target" ] || builtin cd "$target" || return $?
@@ -55,5 +71,5 @@ FORGEMAP_WRAPPER() {
     [ -z "$target" ] || printf '%s\n' "$target"
     return "$code"
   fi
-  command forgemap "$@"
+  "${invoke[@]}" "$@"
 }
