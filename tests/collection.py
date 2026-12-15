@@ -1022,15 +1022,21 @@ fi""")
             checkout = subprocess.check_output(
                 [str(GIT_HOME / "usr/bin/cygpath.exe"), "-u", checkout], env=self.env, text=True,
             ).strip()
-        out = subprocess.run(
-            [BASH, "--noprofile", "--norc", "-ec",
-             PWD + 'eval "$(command forgemap shell-init bash)"; (forgemap cd "$1"; pwd); '
-             'forgemap path --cloned /infra; forgemap cd /infra; pwd',
-             "bash", checkout],
-            env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.splitlines(), [str(repo)] * 3)
+        for step in (
+            'forgemap cd "$1"; pwd',
+            "forgemap path /infra",
+            "forgemap path --cloned /infra",
+            "forgemap cd /infra; pwd",
+        ):
+            with self.subTest(command=step):
+                out = subprocess.run(
+                    [BASH, "--noprofile", "--norc", "-ec",
+                     PWD + 'wrapper=$(command forgemap shell-init bash); eval "$wrapper"; ' + step,
+                     "bash", checkout],
+                    env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+                self.assertEqual(out.stdout.splitlines(), [str(repo)])
 
     def test_agent_management_reports(self):
         config = self.root / "forgemap.config.json"

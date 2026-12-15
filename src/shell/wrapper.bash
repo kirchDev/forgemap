@@ -9,20 +9,25 @@ FORGEMAP_WRAPPER() {
     --color) color="--color=${2-}" name="${3-}" ;;
     --color=*) color="${1-}" name="${2-}" ;;
   esac
-  if [[ ( $name == cd || $name == path ) && ${OSTYPE-} == msys* && ${MSYS2_ARG_CONV_EXCL-} != '*' ]]; then
+  local -a invoke=(command forgemap)
+  local exclusions="${MSYS2_ARG_CONV_EXCL-}"
+  if [[ ( $name == cd || $name == path ) && ${OSTYPE-} == msys* && $exclusions != '*' ]]; then
     local previous=""
     for option in "$@"; do
-      # Git Bash rebases slash-prefixed slugs onto its installation directory.
       if [[ $option == /* && $option != *';'* && $previous != --config && ! -e "$option" && ! -L "$option" ]]; then
-        local -x MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}$option"
+        exclusions="${exclusions:+$exclusions;}$option"
       fi
       previous=$option
     done
+    if [[ $exclusions != "${MSYS2_ARG_CONV_EXCL-}" ]]; then
+      # MSYS reads exclusions from the process that launches the native executable.
+      invoke=(command /usr/bin/env "MSYS2_ARG_CONV_EXCL=$exclusions" forgemap)
+    fi
   fi
   for option in "$@"; do
     case "$option" in
       --) break ;;
-      --format|--format=*) command forgemap "$@"; return $? ;;
+      --format|--format=*) "${invoke[@]}" "$@"; return $? ;;
     esac
   done
   # Put the command first if --color is in front of it.
@@ -38,7 +43,7 @@ FORGEMAP_WRAPPER() {
     local target code=0
     case "$#:${1-}" in
       0:*|1:--color=*|2:--color) target=$(command forgemap pick --worktrees "$@") || code=$? ;;
-      *) target=$(command forgemap path --cloned "$@") || code=$? ;;
+      *) target=$("${invoke[@]}" path --cloned "$@") || code=$? ;;
     esac
     # A missing root makes the search exit 1, but the other roots can have a match.
     [ -z "$target" ] || builtin cd "$target" || return $?
@@ -64,5 +69,5 @@ FORGEMAP_WRAPPER() {
     [ -z "$target" ] || printf '%s\n' "$target"
     return "$code"
   fi
-  command forgemap "$@"
+  "${invoke[@]}" "$@"
 }
