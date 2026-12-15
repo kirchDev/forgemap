@@ -408,6 +408,21 @@ fn spawn(command: &mut Command) -> std::process::Child {
     }
 }
 
+/// Windows can hold the program that just exited for a moment longer.
+#[cfg(windows)]
+fn rename_when_released(from: &Path, to: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::rename(from, to) {
+            // ERROR_SHARING_VIOLATION
+            Err(e) if e.raw_os_error() == Some(32) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -440,7 +455,7 @@ fn a_valid_release_replaces_the_standalone_binary() {
         let old = fixture.binary.with_extension("exe.old");
         let original = fs::read(std::env::current_exe().unwrap()).unwrap();
         assert!(fs::read(&old).unwrap() == original);
-        fs::rename(&fixture.binary, &old).unwrap();
+        rename_when_released(&fixture.binary, &old);
         fs::write(&fixture.binary, &original).unwrap();
         let output = fixture.run("--yes", &server, &release.key);
         assert!(output.status.success(), "{}", stderr(&output));
