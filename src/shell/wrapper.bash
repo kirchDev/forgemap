@@ -4,7 +4,21 @@
 # Changes directory here after cd, worktree selection, or a successful single-repository clone.
 
 FORGEMAP_WRAPPER() {
-  local option
+  local option color="" name="${1-}"
+  case "${1-}" in
+    --color) color="--color=${2-}" name="${3-}" ;;
+    --color=*) color="${1-}" name="${2-}" ;;
+  esac
+  if [[ ( $name == cd || $name == path ) && ${OSTYPE-} == msys* && ${MSYS2_ARG_CONV_EXCL-} != '*' ]]; then
+    local previous=""
+    for option in "$@"; do
+      # Git Bash rebases slash-prefixed slugs onto its installation directory.
+      if [[ $option == /* && $option != *';'* && $previous != --config && ! -e "$option" && ! -L "$option" ]]; then
+        local -x MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}$option"
+      fi
+      previous=$option
+    done
+  fi
   for option in "$@"; do
     case "$option" in
       --) break ;;
@@ -12,11 +26,6 @@ FORGEMAP_WRAPPER() {
     esac
   done
   # Put the command first if --color is in front of it.
-  local color="" name="${1-}"
-  case "${1-}" in
-    --color) color="--color=${2-}" name="${3-}" ;;
-    --color=*) color="${1-}" name="${2-}" ;;
-  esac
   case "$color:$name" in
     --color=*:cd|--color=*:wt|--color=*:worktree|--color=*:clone)
       [ "${1-}" != "--color" ] || shift

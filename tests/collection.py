@@ -1017,13 +1017,20 @@ fi""")
         self.cli("tag", "add", "new", "/team/infra/", code=1)
 
         self.link_forgemap()
+        checkout = str(repo)
+        if WINDOWS:
+            checkout = subprocess.check_output(
+                [str(GIT_HOME / "usr/bin/cygpath.exe"), "-u", checkout], env=self.env, text=True,
+            ).strip()
         out = subprocess.run(
             [BASH, "--noprofile", "--norc", "-ec",
-             PWD + 'eval "$(command forgemap shell-init bash)"; forgemap cd /infra; pwd'],
+             PWD + 'eval "$(command forgemap shell-init bash)"; (forgemap cd "$1"; pwd); '
+             'forgemap path --cloned /infra; forgemap cd /infra; pwd',
+             "bash", checkout],
             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.strip(), str(repo))
+        self.assertEqual(out.stdout.splitlines(), [str(repo)] * 3)
 
     def test_agent_management_reports(self):
         config = self.root / "forgemap.config.json"
