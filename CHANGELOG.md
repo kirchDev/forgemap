@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.26.1](https://github.com/kirchDev/forgemap/compare/v0.26.0...v0.26.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **path:** accept outer slashes in repository lookups ([#284](https://github.com/kirchDev/forgemap/issues/284)) ([25fba2d](https://github.com/kirchDev/forgemap/commit/25fba2dc4c1e2216884a0fa29dd2b748bfc3bf10))
+
 ## [0.26.0](https://github.com/kirchDev/forgemap/compare/v0.25.0...v0.26.0) (2026-12-14)
 
 
