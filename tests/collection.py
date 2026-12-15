@@ -1022,6 +1022,10 @@ fi""")
             checkout = subprocess.check_output(
                 [str(GIT_HOME / "usr/bin/cygpath.exe"), "-u", checkout], env=self.env, text=True,
             ).strip()
+        trace = (
+            'printf "OSTYPE=%s MSYSTEM=%s\\n" "$OSTYPE" "${MSYSTEM-}" >&2; set -x; '
+            if WINDOWS else ""
+        )
         for step in (
             'forgemap cd "$1"; pwd',
             "forgemap path /infra",
@@ -1031,7 +1035,7 @@ fi""")
             with self.subTest(command=step):
                 out = subprocess.run(
                     [BASH, "--noprofile", "--norc", "-ec",
-                     PWD + 'wrapper=$(command forgemap shell-init bash); eval "$wrapper"; ' + step,
+                     PWD + 'wrapper=$(command forgemap shell-init bash); eval "$wrapper"; ' + trace + step,
                      "bash", checkout],
                     env=self.env, cwd=self.root, capture_output=True, text=True, timeout=30,
                 )

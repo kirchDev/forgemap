@@ -11,7 +11,9 @@ FORGEMAP_WRAPPER() {
   esac
   local -a invoke=(command forgemap)
   local exclusions="${MSYS2_ARG_CONV_EXCL-}"
-  if [[ ( $name == cd || $name == path ) && ${OSTYPE-} == msys* && $exclusions != '*' ]]; then
+  # Recent MSYS Bash reports cygwin and still sets MSYSTEM through the launcher.
+  if [[ ( $name == cd || $name == path ) && $exclusions != '*' &&
+        ( ${OSTYPE-} == msys* || ( ${OSTYPE-} == cygwin* && -n ${MSYSTEM-} ) ) ]]; then
     local previous=""
     for option in "$@"; do
       if [[ $option == /* && $option != *';'* && $previous != --config && ! -e "$option" && ! -L "$option" ]]; then
