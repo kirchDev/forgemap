@@ -143,6 +143,123 @@ fn json_and_yaml_describe_the_same_results() {
 }
 
 #[test]
+fn path_accepts_a_leading_slash_in_a_repository_lookup() {
+    let dir = shim::tempdir();
+    let repo = native(dir.path().join("comGithub/team/infra"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let out = cli(dir.path(), &["path", "/infra"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim_end(),
+        repo.to_str().unwrap()
+    );
+}
+
+#[test]
+fn cd_and_cloned_path_fall_back_to_a_slash_prefixed_lookup() {
+    let dir = shim::tempdir();
+    let repo = native(dir.path().join("comGithub/team/infra"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let lookup = "/infra";
+
+    for args in [
+        ["path", "--cloned", lookup],
+        ["cd", "--format=json", lookup],
+    ] {
+        let out = cli(dir.path(), &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args[0] == "cd" {
+            let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(result["path"], repo.to_str().unwrap());
+        } else {
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap().trim_end(),
+                repo.to_str().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn named_lookups_trim_one_outer_slash_and_keep_the_lookup_rules() {
+    let dir = shim::tempdir();
+    fs::create_dir_all(dir.path().join("comGithub/team/infra/.git")).unwrap();
+    fs::create_dir_all(dir.path().join("comGithub/infra-team/infra-tools/.git")).unwrap();
+    let repo = native(dir.path().join("comGithub/team/infra"));
+    let other = native(dir.path().join("comGithub/infra-team/infra-tools"));
+    for (query, expected) in [
+        ("infra/", &repo),
+        ("/team/infra/", &repo),
+        ("/github:team/infra/", &repo),
+        ("/infra-t/", &other),
+    ] {
+        let out = cli(dir.path(), &["path", query]);
+        assert!(
+            out.status.success(),
+            "{query}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim_end(),
+            expected.to_str().unwrap(),
+            "{query}"
+        );
+    }
+
+    fs::create_dir_all(dir.path().join("comGithub/other/infra/.git")).unwrap();
+    let out = cli(dir.path(), &["path", "/infra/"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Multiple matching repos"));
+}
+
+#[test]
+fn malformed_repository_lookups_name_the_supported_forms() {
+    let dir = shim::tempdir();
+    fs::create_dir_all(dir.path().join("comGithub/team/infra/.git")).unwrap();
+    for query in [
+        "/",
+        "//",
+        "//infra",
+        "infra//",
+        "/./",
+        "/../",
+        "/team//infra/",
+        "/github:team/sub/infra/",
+        "/https://github.com/team/infra",
+        "/git@github.com:team/infra",
+    ] {
+        let out = cli(dir.path(), &["path", query]);
+        assert_eq!(out.status.code(), Some(1), "{query}");
+        assert!(out.stdout.is_empty(), "{query}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        for form in ["`repo`", "`owner/repo`", "`forge:owner/repo`"] {
+            assert!(error.contains(form), "{query}: {error}");
+        }
+    }
+}
+
+#[test]
+fn cloned_path_keeps_existing_absolute_paths_outside_the_layout_as_errors() {
+    let dir = shim::tempdir();
+    let outside = dir.path().join("infra");
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir_all(dir.path().join("comGithub/team/infra/.git")).unwrap();
+
+    let out = cli(dir.path(), &["path", "--cloned", outside.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Path is not a configured checkout"));
+}
+
+#[test]
 fn a_failed_lookup_names_the_searched_root_and_the_config() {
     let dir = shim::tempdir();
     let dir = dir.path();

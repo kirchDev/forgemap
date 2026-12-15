@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     env, fs,
     io::{ErrorKind, IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Mutex,
     time::SystemTime,
 };
@@ -1028,10 +1028,34 @@ pub fn resolve_remote(ctx: &Loaded, origin: &str, preferred_forge: Option<&str>)
     parse_remote(origin)?.resolve_host(ctx, preferred_forge)
 }
 
+const LOOKUP_FORMS: &str = "Expected `repo`, `owner/repo`, or `forge:owner/repo`";
+
 /// `locate` for commands that change nothing: an exact repository name beats fuzzy matches.
 pub fn locate_named(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
-    if q.contains('/') || q.trim().is_empty() {
-        return locate(ctx, q, cloned);
+    let input = q.trim();
+    let term = input.strip_prefix('/').unwrap_or(input);
+    let term = term.strip_suffix('/').unwrap_or(term);
+    // A qualified slug starts with a configured forge key. Leave URLs, SSH
+    // authorities and OS paths to their existing parsing rules.
+    let q = if term != input
+        && !input.contains("://")
+        && !term.starts_with('~')
+        && !term.contains('\\')
+        && !matches!(
+            Path::new(term).components().next(),
+            Some(Component::Prefix(_))
+        )
+        && term
+            .split_once(':')
+            .is_none_or(|(key, _)| !key.contains('@') && ctx.cfg.forges.contains_key(key))
+    {
+        term
+    } else {
+        q
+    };
+    ensure!(!matches!(q.trim(), "" | "." | ".."), LOOKUP_FORMS);
+    if q.contains(['/', ':', '\\']) {
+        return locate_slug(ctx, q, cloned, Some(LOOKUP_FORMS));
     }
     pick(ctx, &candidates(ctx, Some(q))?)
 }
@@ -1057,45 +1081,61 @@ pub fn locate_to_change(ctx: &Loaded, q: &str) -> Result<Repo> {
 
 pub fn locate(ctx: &Loaded, q: &str, cloned: bool) -> Result<Repo> {
     if q.contains('/') || q.trim().is_empty() {
-        let slug = match parse(q) {
-            Ok(slug) => slug,
-            Err(error) => return find_refused(ctx, q)?.ok_or(error),
-        };
-        let result = slug.resolve(ctx);
-        if !cloned {
-            return result?.with_local_spelling(ctx);
-        }
-        let layout = scan_quietly(ctx)?;
-        if let Ok(expected) = &result
-            && let Some(repo) = expected.find_in(ctx, &layout.repos)?
-        {
-            return Ok(repo);
-        }
-        if slug.alias.is_some() || slug.host.is_some() {
-            let forge = result?.forge;
-            check_root(ctx, &forge)?;
-            return Err(no_match_in(
-                ctx,
-                [&ctx.forge_root(&ctx.cfg.forges[&forge])?],
-            )?);
-        }
-        layout.report_unavailable(None);
-        let requested = |r: &Repo| {
-            let (owner, name) = slug.address_for(&ctx.cfg.forges[&r.forge]).ok()?;
-            Some(format!("{owner}/{name}"))
-        };
-        return pick(
-            ctx,
-            &layout
-                .repos
-                .into_iter()
-                .filter(|r| {
-                    requested(r).is_some_and(|slug| {
-                        r.identity_slug(ctx, r.slug()) == r.identity_slug(ctx, slug)
-                    })
-                })
-                .collect::<Vec<_>>(),
-        );
+        return locate_slug(ctx, q, cloned, None);
     }
     pick(ctx, &rank(scan(ctx)?.repos, q))
+}
+
+fn locate_slug(ctx: &Loaded, q: &str, cloned: bool, hint: Option<&'static str>) -> Result<Repo> {
+    let slug = match parse(q) {
+        Ok(slug) => slug,
+        Err(error) => {
+            let error = if let Some(hint) = hint {
+                error.context(hint)
+            } else {
+                error
+            };
+            return find_refused(ctx, q)?.ok_or(error);
+        }
+    };
+    let result = slug.resolve(ctx);
+    let result = if let Some(hint) = hint {
+        result.context(hint)
+    } else {
+        result
+    };
+    if !cloned {
+        return result?.with_local_spelling(ctx);
+    }
+    let layout = scan_quietly(ctx)?;
+    if let Ok(expected) = &result
+        && let Some(repo) = expected.find_in(ctx, &layout.repos)?
+    {
+        return Ok(repo);
+    }
+    if slug.alias.is_some() || slug.host.is_some() {
+        let forge = result?.forge;
+        check_root(ctx, &forge)?;
+        return Err(no_match_in(
+            ctx,
+            [&ctx.forge_root(&ctx.cfg.forges[&forge])?],
+        )?);
+    }
+    layout.report_unavailable(None);
+    let requested = |r: &Repo| {
+        let (owner, name) = slug.address_for(&ctx.cfg.forges[&r.forge]).ok()?;
+        Some(format!("{owner}/{name}"))
+    };
+    pick(
+        ctx,
+        &layout
+            .repos
+            .into_iter()
+            .filter(|r| {
+                requested(r).is_some_and(|slug| {
+                    r.identity_slug(ctx, r.slug()) == r.identity_slug(ctx, slug)
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
 }
