@@ -546,6 +546,7 @@ fn shell_init() -> Command {
     Command::new("shell-init").about("Print (or --install) a shell wrapper that adds `forgemap cd <slug>` as a real cd. Source it via `eval \"$(forgemap shell-init)\"`.")
 .arg(Arg::new("shell").help("shell"))
 .arg(option("name","Name of the generated wrapper function (default: forgemap)"))
+.arg(flag("aliases","Also define fm for forgemap and fcd for forgemap cd"))
 .arg(flag("install","install"))
 }
 
