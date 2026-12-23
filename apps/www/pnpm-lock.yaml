@@ -189,8 +189,8 @@ importers:
   .:
     dependencies:
       '@kirchdev/duxt':
-        specifier: ^0.25.0
-        version: 0.25.0(43b63a04f64b43d4cf39e5e275ef9e47)
+        specifier: ^0.28.0
+        version: 0.28.0(43b63a04f64b43d4cf39e5e275ef9e47)
       nuxt:
         specifier: ^4.7.1
         version: 4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.21(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.21(supports-color@10.2.2)))(@oxc-project/types@0.160.0)(@types/node@26.6.12)(@vue/compiler-sfc@3.5.48)(acorn@8.19.2)(bare-buffer@3.7.4)(confbox@0.3.2)(db0@0.3.4)(dotenv@17.4.2)(esbuild@0.28.2)(giget@3.3.2)(lightningcss@1.33.0)(mlly@1.8.2)(oxc-parser@0.163.0)(rolldown@1.5.1)(rollup-plugin-visualizer@7.3.0(rolldown@1.5.1)(rollup@4.71.1))(rollup@4.71.1)(srvx@1.0.8)(supports-color@10.2.2)(terser@5.51.4)(typescript@5.9.3)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(yaml@2.9.1)
@@ -1104,8 +1104,8 @@ packages:
   '@jridgewell/trace-mapping@0.3.9':
     resolution: {integrity: sha512-3Belt6tdc8bPgAtbcmdtNJlirVoTmEb5e2gC94PnkwEW9jI6CAHUeoG85tjWP5WquqfavoMtMwiG4P926ZKKuQ==}
 
-  '@kirchdev/duxt@0.25.0':
-    resolution: {integrity: sha512-8Ppk+XRjpxQgPswkRIXMFedfXCJx++U2NA6YirOaFlA7jdafQkppEMhwJvhL7rwGZckE1g8/7REk+3J1eeTxpA==}
+  '@kirchdev/duxt@0.28.0':
+    resolution: {integrity: sha512-XE8+eo6PrXiJDs4zJkVXFtXL92A1o8653aPPcma3Ss0HjFX0Mgdwmz7PtAuwGtXjV5RLORnGHlGzAj/1MxFigA==}
     engines: {node: '>=24.15.0'}
     hasBin: true
     peerDependencies:
@@ -5380,6 +5380,11 @@ packages:
   pkg-types@2.4.0:
     resolution: {integrity: sha512-07Fys7iVx0X6TcviMOgogM1Lk33ZyqOezMnU79S+kffWqwolG/5W9V8EgQSeYCIfFTYVgssRbnH630Oa2+soBA==}
 
+  playwright-core@1.66.1:
+    resolution: {integrity: sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==}
+    engines: {node: '>=20'}
+    hasBin: true
+
   points-on-curve@0.2.0:
     resolution: {integrity: sha512-0mYKnYYe9ZcqMCWhUjItv/oHjvgEsfKvnUTg8sAtnHr3GVy7rGkXCb6d5cSyqrWqL4k81b9CPg3urd+T7aop3A==}
 
@@ -7323,7 +7328,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@kirchdev/duxt@0.25.0(43b63a04f64b43d4cf39e5e275ef9e47)':
+  '@kirchdev/duxt@0.28.0(43b63a04f64b43d4cf39e5e275ef9e47)':
     dependencies:
       '@iconify-json/flag': 1.2.18
       '@iconify-json/lucide': 1.2.168
@@ -7352,11 +7357,12 @@ snapshots:
       micromark-util-character: 2.1.1
       nuxt: 4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.21(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.21(supports-color@10.2.2)))(@oxc-project/types@0.160.0)(@types/node@26.6.12)(@vue/compiler-sfc@3.5.48)(acorn@8.19.2)(bare-buffer@3.7.4)(confbox@0.3.2)(db0@0.3.4)(dotenv@17.4.2)(esbuild@0.28.2)(giget@3.3.2)(lightningcss@1.33.0)(mlly@1.8.2)(oxc-parser@0.163.0)(rolldown@1.5.1)(rollup-plugin-visualizer@7.3.0(rolldown@1.5.1)(rollup@4.71.1))(rollup@4.71.1)(srvx@1.0.8)(supports-color@10.2.2)(terser@5.51.4)(typescript@5.9.3)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(yaml@2.9.1)
       nuxt-link-checker: 6.1.0(@nuxt/schema@4.7.1)(confbox@0.3.2)(db0@0.3.4)(dotenv@17.4.2)(giget@3.3.2)(jiti@2.7.0)(mlly@1.8.2)(nuxt@4.7.1(@babel/plugin-syntax-jsx@7.29.17(@babel/core@7.29.21(supports-color@10.2.2)))(@babel/plugin-syntax-typescript@7.29.17(@babel/core@7.29.21(supports-color@10.2.2)))(@oxc-project/types@0.160.0)(@types/node@26.6.12)(@vue/compiler-sfc@3.5.48)(acorn@8.19.2)(bare-buffer@3.7.4)(confbox@0.3.2)(db0@0.3.4)(dotenv@17.4.2)(esbuild@0.28.2)(giget@3.3.2)(lightningcss@1.33.0)(mlly@1.8.2)(oxc-parser@0.163.0)(rolldown@1.5.1)(rollup-plugin-visualizer@7.3.0(rolldown@1.5.1)(rollup@4.71.1))(rollup@4.71.1)(srvx@1.0.8)(supports-color@10.2.2)(terser@5.51.4)(typescript@5.9.3)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))(yaml@2.9.1))(oxc-parser@0.163.0)(rolldown@1.5.1)(unplugin@3.8.0(esbuild@0.28.2)(rolldown@1.5.1)(rollup@4.71.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1)))(vue@3.5.48(typescript@5.9.3))(zod@4.6.7)
-      nuxt-og-image: 7.4.1(21d68b29178234a7c748afd32d023d01)
+      nuxt-og-image: 7.4.1(ddf06a7ce2cca6581121e30ce86a231e)
       nuxt-schema-org: 7.2.0(ed7e0a2acfda4818b2c1987fc028af94)
       nuxt-seo-utils: 9.2.1(ae209d95d00a80555a4de320e56113d9)
       nuxt-site-config: 5.2.0(f72a6c143c6a6211a8b436ec71728326)
       parse5: 8.1.1
+      playwright-core: 1.66.1
       reka-ui: 2.12.0(vue@3.5.48(typescript@5.9.3))
       satori: 0.64.3
       shadcn-nuxt: 2.9.0(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)(magicast@0.5.5)
@@ -7430,7 +7436,6 @@ snapshots:
       - oxc-parser
       - petite-vue-i18n
       - pinia
-      - playwright-core
       - rolldown
       - rollup
       - secure-exec
@@ -12005,7 +12010,7 @@ snapshots:
       - vue
       - zod
 
-  nuxt-og-image@7.4.1(21d68b29178234a7c748afd32d023d01):
+  nuxt-og-image@7.4.1(ddf06a7ce2cca6581121e30ce86a231e):
     dependencies:
       '@clack/prompts': 1.9.0
       '@nuxt/kit': 4.7.1(@nuxt/schema@4.7.1)(confbox@0.3.2)(dotenv@17.4.2)(giget@3.3.2)(jiti@2.7.0)(magic-string@1.5.1)(mlly@1.8.2)(oxc-parser@0.163.0)(rolldown@1.5.1)(unplugin@3.8.0(esbuild@0.28.2)(rolldown@1.5.1)(rollup@4.71.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1)))
@@ -12041,6 +12046,7 @@ snapshots:
       unstorage: 1.17.6(db0@0.3.4)
     optionalDependencies:
       '@resvg/resvg-js': 2.6.2
+      playwright-core: 1.66.1
       satori: 0.64.3
       sharp: 0.35.6(@types/node@26.6.12)
       tailwindcss: 4.3.5
@@ -12728,6 +12734,8 @@ snapshots:
       confbox: 0.3.2
       exsolve: 1.3.1
       pathe: 2.0.3
+
+  playwright-core@1.66.1: {}
 
   points-on-curve@0.2.0: {}
 
