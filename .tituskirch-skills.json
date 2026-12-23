@@ -1,6 +1,5 @@
 {
   "$schema": "https://raw.githubusercontent.com/TitusKirch/skills/main/tituskirch-skills.schema.json",
-  "forge": "github",
   "language": "en",
   "verify": "pnpm check && pnpm typecheck && pnpm test && pnpm build",
   "trustedBots": [
@@ -36,22 +35,13 @@
     }
   },
   "docs": {
-    "preset": "cli",
-    "render": "duxt",
     "url": "https://forgemap.dev"
   },
   "work": {
     "tracker": "github",
-    "parallel": true,
     "labels": {
       "repo": false
     },
-    "priorityLabels": [
-      "priority: urgent",
-      "priority: high",
-      "priority: medium",
-      "priority: low"
-    ],
     "refine": {
       "append": true
     }
