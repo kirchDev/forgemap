@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.27.0](https://github.com/kirchDev/forgemap/compare/v0.26.1...v0.27.0) (2026-12-23)
+
+
+### Features
+
+* **shell:** offer the short forms fm and fcd ([#299](https://github.com/kirchDev/forgemap/issues/299)) ([45a253e](https://github.com/kirchDev/forgemap/commit/45a253e6ede3f338e3486cfc728ed75f14cfc03c))
+* **skill:** add a skill that updates forgemap ([#300](https://github.com/kirchDev/forgemap/issues/300)) ([01f367d](https://github.com/kirchDev/forgemap/commit/01f367dc35a0b5112474f5090653bc26c3742ae5))
+
+
+### Bug Fixes
+
+* **deps:** update dependencies ([#302](https://github.com/kirchDev/forgemap/issues/302)) ([35f8fd7](https://github.com/kirchDev/forgemap/commit/35f8fd7e8cc10870a733896081d202b95af5cd04))
+
 ## [0.26.1](https://github.com/kirchDev/forgemap/compare/v0.26.0...v0.26.1) (2026-12-15)
 
 
