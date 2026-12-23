@@ -2632,6 +2632,170 @@ fm() { printf '%s\\n' "$@" >> completed; }
                           "status", "--config=team settings [draft].json",
                           "config", "init", "--out", "work area/new project/"])
 
+    def aliased(self, shell, lines, *options, before=""):
+        """Runs lines in a shell that loads the integration as an rc file does."""
+        exe = find_shell("pwsh" if shell == "powershell" else shell)
+        if not exe:
+            return None
+        command = " ".join(["forgemap shell-init", shell, "--aliases", *options])
+        script = self.root / ("check.ps1" if shell == "powershell" else "check")
+        if shell == "powershell":
+            load, option = f"& (Get-Command forgemap -CommandType Application) {command[9:]} | Out-String | Invoke-Expression", ["-NoProfile", "-File"]
+        elif shell == "fish":
+            load, option = f"{command} | source", ["--no-config"]
+        else:
+            load, option = f'eval "$({command})"', ["-f"] if shell == "zsh" else []
+        setup = PWD if shell == "bash" else ""
+        script.write_text(f"{setup}{before}\n{load}\n{lines}\n")
+        return subprocess.run([exe, *option, script], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_short_forms_act_like_the_wrapper(self):
+        main, trees, *_ = self.worktree_layout()
+        docs = str(trees["docs"])
+        self.link_forgemap()
+        for shell in ("bash", "zsh", "fish", "powershell"):
+            where, code = "pwd", 'echo "code $status"' if shell == "fish" else 'echo "code $?"'
+            if shell == "powershell":
+                where, code = "(Get-Location).Path", '"code $LASTEXITCODE"'
+            for line, cwd, status in [
+                ("fcd app-docs", docs, 0),
+                ("fcd --color never app-docs", docs, 0),
+                ("fm cd app-docs", docs, 0),
+                ("forgemap cd app-docs", docs, 0),
+                ("fcd no/such", self.root, 1),
+                ("fcd 'no such'", self.root, 1),
+                ("fcd", self.root, 1),
+                ("fm path 'a b'", self.root, 1),
+                ("fm no-such-command", self.root, 2),
+            ]:
+                with self.subTest(shell=shell, line=line):
+                    out = self.aliased(shell, f"{line}\n{code}\n{where}")
+                    if not out:
+                        continue
+                    self.assertEqual(out.stdout.splitlines()[-2:], [f"code {status}", str(cwd)], out.stderr)
+                    if line == "fcd":
+                        self.assertIn("Multiple matching worktrees", out.stderr)
+                    self.assertEqual(out.stderr == "", status == 0, out.stderr)
+
+    def test_short_forms_replace_what_has_their_name(self):
+        repo = self.repo("comGithub/team/project")
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.link_forgemap()
+        for name in ("fm", "fcd"):
+            self.tool(name, "echo old")
+        old = {
+            "bash": ["shopt -s expand_aliases\nalias fm='echo old' fcd='echo old'",
+                     "fm() { echo old; }\nfcd() { echo old; }"],
+            "zsh": ["alias fm='echo old' fcd='echo old'", "fm() { echo old; }\nfcd() { echo old; }"],
+            "fish": ["alias fm 'echo old'\nalias fcd 'echo old'"],
+            "powershell": ["Set-Alias fm Get-Date\nSet-Alias fcd Get-Date",
+                           "function fm { 'old' }\nfunction fcd { 'old' }"],
+        }
+        for shell, definitions in old.items():
+            where = "(Get-Location).Path" if shell == "powershell" else "pwd"
+            for before in ["", *definitions]:
+                for options in [(), ("--name", "fm"), ("--name", "f-map")]:
+                    with self.subTest(shell=shell, before=before, options=options):
+                        lines = f"fm path --cloned team/project\nfcd team/project\n{where}"
+                        out = self.aliased(shell, lines, *options, before=before)
+                        if out:
+                            self.assertEqual((out.stdout.splitlines(), out.stderr), ([str(repo)] * 2, ""))
+
+    def test_short_forms_are_opt_in_and_leave_the_name_fcd(self):
+        for shell in ("bash", "zsh", "fish", "powershell"):
+            with self.subTest(shell=shell):
+                plain = self.cli("shell-init", shell).stdout
+                self.assertNotIn("fcd", plain)
+                self.assertNotIn("alias", plain)
+                script = self.cli("shell-init", shell, "--aliases").stdout
+                report = json.loads(self.cli("shell-init", shell, "--aliases", "--format=json").stdout)
+                self.assertEqual(report["script"], script)
+                names = ["fcd", "FCD"] if shell == "powershell" else ["fcd"]
+                for name in names:
+                    for install in ((), ("--install",)):
+                        out = self.cli("shell-init", shell, "--name", name, "--aliases", *install, code=1)
+                        self.assertIn("--aliases already uses fcd", out.stderr)
+                self.cli("shell-init", shell, "--name", "fcd")
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_install_adds_and_removes_the_short_forms(self):
+        self.tool("pwsh", 'printf %s "$TEST_PROFILE"')
+        profile = self.home / "profile.ps1"
+        self.env["TEST_PROFILE"] = str(profile)
+        for shell, file in [("bash", ".bashrc"), ("zsh", ".zshrc"), ("fish", ".config/fish/config.fish"),
+                            ("powershell", profile.name)]:
+            with self.subTest(shell=shell):
+                rc = self.home / file
+                self.cli("shell-init", shell, "--install")
+                plain = rc.read_text()
+                self.cli("shell-init", shell, "--aliases", "--install")
+                aliased = rc.read_text()
+                self.assertEqual(aliased, plain.replace(f"shell-init {shell}", f"shell-init {shell} --aliases"))
+                self.cli("shell-init", shell, "--aliases", "--install")
+                self.assertEqual(rc.read_text(), aliased)
+                self.cli("shell-init", shell, "--name", "x", "--aliases", "--install")
+                self.assertIn(f"shell-init {shell} --name x --aliases", rc.read_text())
+                self.cli("shell-init", shell, "--install")
+                self.assertEqual(rc.read_text(), plain)
+
+    @unittest.skipUnless(os.name == "posix", "interactive shells require a terminal")
+    def test_short_forms_complete_in_an_interactive_bash_and_zsh(self):
+        import pty
+
+        self.link_forgemap()
+        (self.root / "forgemap.config.json").write_text("{}")
+        (self.root / "comGithub/team/tool/.git").mkdir(parents=True)
+        for shell, options in [("bash", ["--noprofile", "-i"]), ("zsh", ["-i"])]:
+            if not find_shell(shell):
+                continue
+            for name in ((), ("--name", "fm")):
+                with self.subTest(shell=shell, name=name):
+                    rc = self.home / f".{shell}rc"
+                    rc.unlink(missing_ok=True)
+                    (self.root / "completed").unlink(missing_ok=True)
+                    self.cli("shell-init", shell, "--aliases", *name, "--install")
+                    # Show the completed words instead of running them.
+                    rc.write_text(rc.read_text() + """
+fm() { printf 'fm:%s\\n' "$@" >> completed; }
+fcd() { printf 'fcd:%s\\n' "$@" >> completed; }
+""")
+                    master, slave = pty.openpty()
+                    try:
+                        with subprocess.Popen([shell, *options], stdin=slave, stdout=slave, stderr=slave,
+                                              cwd=self.root, env=dict(self.env, TERM="dumb")) as process:
+                            os.write(master, b"fm valid\t\nfm path github:team/t\t\nfcd team/t\t\n"
+                                             b":; fcd github:team/t\t\nfcd --col\t never\nexit\n")
+                            try:
+                                process.wait(timeout=30)
+                            finally:
+                                process.kill()
+                    finally:
+                        os.close(master)
+                        os.close(slave)
+                    self.assertEqual((self.root / "completed").read_text().split(),
+                                     ["fm:validate", "fm:path", "fm:github:team/tool", "fcd:team/tool",
+                                      "fcd:github:team/tool", "fcd:--color", "fcd:never"])
+
+    def test_short_forms_complete_in_fish_and_powershell(self):
+        self.link_forgemap()
+        (self.root / "forgemap.config.json").write_text("{}")
+        (self.root / "comGithub/team/tool/.git").mkdir(parents=True)
+        for shell, complete in [
+            ("fish", "complete -C '{}'"),
+            ("powershell", "(TabExpansion2 '{0}' '{0}'.Length).CompletionMatches.CompletionText"),
+        ]:
+            for name in ((), ("--name", "fm")):
+                for line, expected in [("fm valid", "validate"), ("fcd team/t", "team/tool"), ("fcd ", "team/tool"),
+                                       ("fm cd team/t", "team/tool"), ("fcd --col", "--color")]:
+                    with self.subTest(shell=shell, name=name, line=line):
+                        out = self.aliased(shell, complete.format(line), *name)
+                        if out:
+                            found = [row.split("\t")[0] for row in out.stdout.splitlines()]
+                            self.assertIn(expected, found, out.stderr)
+                            if line.startswith("fcd"):
+                                self.assertNotIn("validate", found)
+
     def test_completion_values_follow_command_and_config(self):
         cfg = self.root / "other.json"
         cfg.write_text(json.dumps({"forges": {"lab": {"type": "gitlab", "dir": "lab", "host": "git.example"}}}))

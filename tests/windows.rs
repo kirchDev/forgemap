@@ -1219,15 +1219,23 @@ fn powershell_enters_a_checkout_with_any_name() {
     let mut path = f.path();
     let binary = Path::new(env!("CARGO_BIN_EXE_forgemap"));
     path.insert(0, binary.parent().unwrap().into());
-    for shell in ["pwsh", "powershell"] {
-        let wrapper = f.cli(&["shell-init", "powershell", "--name", "fm"]);
+    for (shell, options, cd) in [
+        ("pwsh", ["--name", "fm"].as_slice(), "fm cd"),
+        ("powershell", &["--name", "fm"], "fm cd"),
+        ("pwsh", &["--aliases"], "fcd"),
+        ("powershell", &["--aliases"], "fcd"),
+    ] {
+        let wrapper = f.cli(&[&["shell-init", "powershell"], options].concat());
         let script = f.dir.path().join("check.ps1");
         // The code page of an English or German console.
-        let check = "\n[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850)\n\
-            $found = (TabExpansion2 'fm cd team/Gr' 13).CompletionMatches[0].ListItemText\n\
-            fm cd $found.Substring(5)\n\
-            [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n";
-        fs::write(&script, wrapper + check).unwrap();
+        let check = format!(
+            "\n[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850)\n\
+            $found = (TabExpansion2 '{cd} team/Gr' {}).CompletionMatches[0].ListItemText\n\
+            {cd} $found.Substring(5)\n\
+            [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n",
+            cd.len() + " team/Gr".len()
+        );
+        fs::write(&script, wrapper + &check).unwrap();
         let mut command = f.command(shell);
         command.env("PATH", env::join_paths(&path).unwrap()).args([
             "-NoProfile",
@@ -1237,7 +1245,11 @@ fn powershell_enters_a_checkout_with_any_name() {
         ]);
         let out = command.arg(&script).output().unwrap();
         let entered = fs::read_to_string(f.home.join("entered"));
-        assert_eq!(entered.unwrap(), repo.to_str().unwrap(), "{shell}: {out:?}");
+        assert_eq!(
+            entered.unwrap(),
+            repo.to_str().unwrap(),
+            "{shell} {cd}: {out:?}"
+        );
         fs::remove_file(f.home.join("entered")).unwrap();
     }
 }
