@@ -75,7 +75,7 @@ pubkey = "RWRMjvTj3cu1Frih5D4u4rY328gfVMxtlmRGNa+4onyKK2RpDAekUNp3"
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
-minisign = "0.10"
+minisign = "0.11"
 
 [[bench]]
 name = "scan"
