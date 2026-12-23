@@ -36,6 +36,32 @@ fn completion(shell: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// PowerShell ignores the case of a function name.
+fn same_name(shell: &str, a: &str, b: &str) -> bool {
+    a == b || shell == "powershell" && a.eq_ignore_ascii_case(b)
+}
+
+/// `fm` and `fcd`, which call the wrapper under its chosen name.
+fn aliases(shell: &str, name: &str, out: &mut Vec<u8>) -> Result<()> {
+    if !same_name(shell, name, "fm") {
+        let function = match shell {
+            "fish" => "function fm --description forgemap\n  FORGEMAP_WRAPPER $argv\nend",
+            "powershell" => "function fm { FORGEMAP_WRAPPER @args }",
+            _ => "function fm {\n  \\FORGEMAP_WRAPPER \"$@\"\n}",
+        };
+        writeln!(out, "{}", function.replace("FORGEMAP_WRAPPER", name))?;
+        completion(shell, "fm", out)?;
+    }
+    let fcd = match shell {
+        "bash" => include_str!("shell/fcd.bash"),
+        "fish" => include_str!("shell/fcd.fish"),
+        "powershell" => include_str!("shell/fcd.ps1"),
+        _ => include_str!("shell/fcd.zsh"),
+    };
+    write!(out, "{}", fcd.replace("FORGEMAP_WRAPPER", name))?;
+    Ok(())
+}
+
 pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
     let default = env::var("SHELL").unwrap_or_default();
     let exe = Path::new(&default).file_name().and_then(|v| v.to_str());
@@ -62,6 +88,11 @@ pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
         "Invalid shell function name"
     );
+    let short = flag(a, "aliases");
+    ensure!(
+        !short || !same_name(shell, name, "fcd"),
+        "--aliases already uses fcd for `forgemap cd`. Choose another --name."
+    );
     let rc = match shell {
         "bash" => ".bashrc",
         "zsh" => ".zshrc",
@@ -79,9 +110,29 @@ pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
             } else {
                 include_str!("shell/wrapper.bash")
             };
-            write!(script, "{}", wrapper.replace("FORGEMAP_WRAPPER", name))?;
+            let mut wrapper = wrapper.replace("FORGEMAP_WRAPPER", name);
+            if short {
+                match shell {
+                    "fish" => {}
+                    "powershell" => writeln!(
+                        script,
+                        "Remove-Item Alias:fm, Alias:fcd -Force -ErrorAction SilentlyContinue"
+                    )?,
+                    _ => {
+                        writeln!(script, "builtin unalias fm fcd 2>/dev/null || :")?;
+                        // The shell expands an alias in `fm() {` while it reads the script,
+                        // in zsh even before it runs the line above.
+                        wrapper = wrapper
+                            .replace(&format!("\n{name}() {{"), &format!("\nfunction {name} {{"));
+                    }
+                }
+            }
+            write!(script, "{wrapper}")?;
         }
         completion(shell, name, &mut script)?;
+        if short {
+            aliases(shell, name, &mut script)?;
+        }
         if crate::output::structured(a) {
             return crate::output::report(
                 a,
@@ -118,11 +169,13 @@ pub fn run(action: &str, a: &ArgMatches) -> Result<()> {
     };
     let mut lines = vec![];
     if label == "shell" {
-        let opt = if name == "forgemap" {
-            String::new()
-        } else {
-            format!(" --name {name}")
-        };
+        let mut opt = String::new();
+        if name != "forgemap" {
+            opt = format!(" --name {name}");
+        }
+        if short {
+            opt.push_str(" --aliases");
+        }
         lines.push(loader(format!("shell-init {shell}{opt}")));
     }
     lines.push(loader(format!("completion {shell}")));
