@@ -38,13 +38,13 @@ Run `forgemap self-update --json`. It changes nothing. Read `current`, `latest`,
 
 Collect every release after `current` up to and including `latest`, for example with `gh release list --repo kirchDev/forgemap --limit 100` or from the [releases page](https://github.com/kirchDev/forgemap/releases). Compare versions as numbers, so 0.9.0 comes before 0.15.0.
 
-1. Read `upgrades/X.Y.Z.md` for each of these versions that has a file, in ascending order. A release without a file needs no work from the user.
+1. Read `upgrades/X.Y.Z.md` for each of these versions that has a file, in ascending order. A release without a file has no migration.
 2. Read the release notes of each of these versions. If they name a breaking change that no guide covers, stop and name the gap. If they cannot be read, say so and ask before you update.
 3. Guides start at 0.15.0. If the range contains an older version, say that there is no guide for it and show its breaking changes from the release notes. They do not stop the update.
 
 ## 4. Show the preview
 
-Show the current and the target version, `install.kind`, the command from step 5, the breaking changes, what the notes list as worth knowing before the update, and each guide that applies. Check first whether the guide's steps are already done.
+Show the current and the target version, `install.kind`, the command from step 5, the breaking changes, and each guide that applies. Add every notice at the top of the notes, such as an important warning or what is worth knowing before the update, if it can concern this user. Show what it asks the user to do, but do not do it yourself. Check first whether the guide's steps are already done.
 
 The request to update Forgemap is the consent for the update. Each migration in a guide is a separate write and needs its own consent. If a step that must come before the update is declined, unanswered or failed, do not update.
 
