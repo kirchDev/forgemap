@@ -9,10 +9,12 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
+  # Keep every waiting run: only the run of the release PR's merge can release it.
+  queue: max
   cancel-in-progress: false
 
-# THE ORDER IS THE POINT. release-please cuts a DRAFT release; nobody sees it
-# and `releases/latest` still names the previous one. Then, each job waiting
+# THE ORDER IS THE POINT. bumpthis creates the tag and a DRAFT release; nobody
+# sees it and `releases/latest` still names the previous one. Then, each job waiting
 # for the one before:
 #
 #   1. preflight  signing key and matching versions
@@ -26,32 +28,84 @@ concurrency:
 # of the others.
 #
 # A run that stops leaves only a draft. Re-running failed jobs of the same run
-# skips what a registry already holds.
+# skips what a registry already holds. Until the draft is public, bumpthis
+# prepares no other release and later runs stop.
 
 env:
-  # The kirchDev Release App, as in _release-please.yml. Not a secret.
+  # The kirchDev Release App. Not a secret.
   RELEASE_APP_CLIENT_ID: Iv23li3hNqtsZ8fDlwqH
 
 jobs:
-  release-please:
-    name: Release Please
+  # Any other merge into main opens or refreshes the release PR. The merge of
+  # that PR creates the tag and the draft. The reusable workflow of bumpthis
+  # reports no tag for a draft, so this job calls the Action itself.
+  release:
+    name: Prepare or draft the release
     if: github.ref_name == 'main'
+    runs-on: ubuntu-24.04
+    # Holds the Release App key and admits only `main`.
+    environment:
+      name: release
+      deployment: false
     permissions:
-      contents: write
-      pull-requests: write
-    uses: kirchDev/workflows/.github/workflows/_release-please.yml@794ad086b9cf6f31d468d3c8db3439153a351bda # v0.27.0
-    with:
-      major-alias: false
-      environment: release
-    # From the `release` environment, which admits only `main`. GitHub hands a
-    # called workflow an environment secret only if the caller names it.
-    secrets:
-      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      contents: read
+      pull-requests: read
+    outputs:
+      tag-name: ${{ steps.draft.outputs.tag-name }}
+    steps:
+      - name: Find the release PR merged at this commit
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Every push to main merges a PR, but GitHub can list it a moment later.
+          for delay in 5 10 20 40 0; do
+            pulls=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+              jq -c '.[] | select(.merged_at and .merge_commit_sha == env.GITHUB_SHA and .base.ref == "main")')
+            [ -z "$pulls" ] || break
+            sleep "$delay"
+          done
+          if [ -z "$pulls" ]; then
+            echo "::error::No merged pull request found for $GITHUB_SHA. Re-run this job."
+            exit 1
+          fi
+          jq -r 'select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == "bumpthis/release/main") | "pr=\(.number)"' <<< "$pulls" >> "$GITHUB_OUTPUT"
+      # The Release App opens the PR, so its checks start.
+      - name: Mint a Release App token for this repository
+        id: token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ env.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: ${{ steps.merge.outputs.pr == '' && 'write' || 'read' }}
+      - name: Prepare the release PR, or create the tag and the draft
+        id: bumpthis
+        uses: kirchDev/bumpthis@eed2a9529184aa00c9c9586d55875d38a0f526e7 # bumpthis-v0.12.0
+        env:
+          GITHUB_TOKEN: ${{ steps.token.outputs.token }}
+        with:
+          # Raise this tag together with the commit above.
+          version: bumpthis-v0.12.0
+          command: >-
+            ${{ steps.merge.outputs.pr == '' && 'release-pr' || format('release --json --pr {0}', steps.merge.outputs.pr) }}
+            --write --github-release-only --github-app-signing 287319172+kirchdev-release
+            --project ${{ github.repository }} --target main
+      - name: Name the tag for the next jobs
+        id: draft
+        if: steps.merge.outputs.pr != ''
+        env:
+          RESULT: ${{ steps.bumpthis.outputs.result }}
+        run: |
+          set -euo pipefail
+          tag=$(jq -er 'if (.data.releases | length) == 1 then .data.releases[0].tag else error("Expected one release") end' <<< "$RESULT")
+          echo "tag-name=$tag" >> "$GITHUB_OUTPUT"
 
   preflight:
     name: Preflight
-    needs: release-please
-    if: needs.release-please.outputs.release-created == 'true'
+    needs: release
+    if: needs.release.outputs.tag-name != ''
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
     environment:
@@ -60,7 +114,7 @@ jobs:
     permissions:
       contents: read
     env:
-      TAG: ${{ needs.release-please.outputs.tag-name }}
+      TAG: ${{ needs.release.outputs.tag-name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +132,6 @@ jobs:
           version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "forgemap") | .version')
           test "$TAG" = "v$version" || fail "$TAG does not match the crate version $version."
           test "$(jq -r .version package.json)" = "$version" || fail "package.json differs from the crate version."
-          test "$(jq -r '."."' .release-please-manifest.json)" = "$version" || fail "The release-please manifest differs from the crate version."
           key=$(sed -n 2p minisign.pub)
           case "$key" in *PLACEHOLDER*) fail "minisign.pub still holds the placeholder key." ;; esac
           test "$(printf '%s' "$key" | base64 -d | wc -c)" -eq 42 || fail "minisign.pub is not a minisign public key."
@@ -87,16 +140,16 @@ jobs:
 
   binaries:
     name: Build binaries
-    needs: [release-please, preflight]
+    needs: [release, preflight]
     permissions:
       contents: read
     uses: ./.github/workflows/binaries.yml
     with:
-      tag: ${{ needs.release-please.outputs.tag-name }}
+      tag: ${{ needs.release.outputs.tag-name }}
 
   assets:
     name: Sign, attach and publish the release
-    needs: [release-please, binaries]
+    needs: [release, binaries]
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
     environment:
@@ -107,7 +160,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      TAG: ${{ needs.release-please.outputs.tag-name }}
+      TAG: ${{ needs.release.outputs.tag-name }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -193,7 +246,7 @@ jobs:
 
   crate:
     name: Publish to crates.io
-    needs: [release-please, assets]
+    needs: [release, assets]
     runs-on: ubuntu-24.04
     # The Trusted Publisher is bound to this environment.
     environment: crates-io
@@ -201,7 +254,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      TAG: ${{ needs.release-please.outputs.tag-name }}
+      TAG: ${{ needs.release.outputs.tag-name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,7 +277,7 @@ jobs:
 
   npm:
     name: Publish to npm
-    needs: [release-please, assets]
+    needs: [release, assets]
     runs-on: ubuntu-24.04
     # The Trusted Publishers are bound to this environment.
     environment: npm
@@ -232,7 +285,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      TAG: ${{ needs.release-please.outputs.tag-name }}
+      TAG: ${{ needs.release.outputs.tag-name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -327,7 +380,7 @@ jobs:
   # takes the formula back to an older version.
   homebrew:
     name: Update the Homebrew formula
-    needs: [release-please, assets]
+    needs: [release, assets]
     runs-on: ubuntu-24.04
     # Holds the Release App key and admits only `main`.
     environment:
@@ -336,7 +389,7 @@ jobs:
     permissions:
       contents: read
     env:
-      TAG: ${{ needs.release-please.outputs.tag-name }}
+      TAG: ${{ needs.release.outputs.tag-name }}
       TAP: kirchDev/homebrew-tap
       FORMULA: Formula/forgemap.rb
     steps:
@@ -417,7 +470,7 @@ jobs:
   # After the release is public, because the site shows the docs of the latest one.
   site:
     name: Site
-    needs: [release-please, assets]
+    needs: [release, assets]
     permissions:
       contents: read
     uses: ./.github/workflows/site.yml
