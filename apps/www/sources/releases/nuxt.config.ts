@@ -52,7 +52,7 @@ writeFileSync(
 // Keep them on the tagged files when publishing those immutable versions.
 const archiveRefs = new Map(
   duxtSourceManifest(releaseSources)
-    .filter(({ ref }) => ref && /^v0\.(?:1\d|20)\./.test(ref))
+    .filter(({ ref }) => ref && /^v0\.(?:1\d|2[0-7])\./.test(ref))
     .map(({ collection, ref }) => [collection, ref])
 );
 const repositoryFiles = new Set([
@@ -68,6 +68,9 @@ const repositoryFiles = new Set([
   'skills/forgemap/SKILL.md'
 ]);
 const relativeFileLink = /(\]\(|^\[[^\]\n]+\]:[ \t]+)(?:\.\.\/)+([^#)\s]+)/gm;
+// These versions link the release-please config on main, which bumpthis.toml
+// replaced after v0.27.
+const releasePleaseConfig = '/blob/main/release-please-config.json';
 const parityReportRef = '71995e64b9b9a04abbf562827c82dd0aecb2ded8';
 
 // Workers serves the generated files directly. Export the same tag aliases
@@ -93,6 +96,10 @@ export default defineNuxtConfig({
         const revision = path === 'rust/PARITY.md' ? parityReportRef : ref;
         return `${lead}https://github.com/${source.repo}/blob/${revision}/${path}`;
       });
+      file.body = file.body.replaceAll(
+        releasePleaseConfig,
+        releasePleaseConfig.replace('main', ref)
+      );
     },
     'nitro:init'(nitro) {
       nitro.hooks.hook('prerender:done', () => {
