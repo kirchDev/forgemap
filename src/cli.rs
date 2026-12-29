@@ -20,6 +20,12 @@ fn no_hooks() -> Arg {
         "Skip the hooks of your user-level config for new clones",
     )
 }
+fn t3_help(action: &str) -> String {
+    format!(
+        "With t3 on PATH and T3 Code running locally, {action}\n\
+         Set integrations.t3code to false to disable automatic registration."
+    )
+}
 pub fn command() -> Command {
     Command::new("forgemap")
         .about("Manage a local repository layout")
@@ -97,6 +103,9 @@ fn backup() -> Command {
 fn restore() -> Command {
     Command::new("restore")
         .about("Clone the repositories from a backup file that are missing in the layout")
+        .after_long_help(t3_help(
+            "restore can add newly cloned checkouts as projects.",
+        ))
         .arg(
             Arg::new("file")
                 .help("File written by forgemap backup")
@@ -372,6 +381,10 @@ fn validate() -> Command {
 fn sync() -> Command {
     Command::new("sync")
         .about("Run git fetch (or --pull) across every cloned repo, in parallel")
+        .after_long_help(t3_help(
+            "sync can add every selected main checkout as a project.\n\
+             --changed limits only the report. A dry run skips registration.",
+        ))
         .arg(flag(
             "dry-run",
             "Show which repositories would be fetched, pulled or skipped",
@@ -624,6 +637,10 @@ fn mcp() -> Command {
              cannot delete or move repositories, run other commands or change the config. An \
              agent with a shell should use the CLI and the agent skill instead.",
         )
+        .after_long_help(t3_help(
+            "the clone, create, fork and fetch tools can add projects.\n\
+             An unfiltered fetch can register every main checkout.",
+        ))
         .arg(
             option(
                 "config",
@@ -647,6 +664,8 @@ fn info() -> Command {
 
 fn import() -> Command {
     Command::new("import").about("Adopt an existing repo tree: reconcile folders against git remotes and derive a config")
+.after_long_help(t3_help("import can add checkouts as projects,\n\
+    even with --no-write-config and --no-remote-check. It uses the paths after any --fix moves."))
 .arg(Arg::new("path").help("Directory laid out as <server>/<owner>/<repo>").required(true).value_parser(value_parser!(PathBuf)))
 .arg(option("type","Layout type (currently only \"forgemap\")"))
 .arg(option("format","Output format: pretty (default), json, or yaml"))
@@ -681,6 +700,10 @@ fn completion() -> Command {
 fn create() -> Command {
     Command::new("create")
         .about("Create a forge repository and clone it into the configured layout")
+        .after_long_help(t3_help(
+            "create can register the new checkout.\n\
+             With --no-clone there is no checkout to register.",
+        ))
         .arg(
             Arg::new("slug")
                 .help("Repository to create (same forms as clone)")
@@ -707,6 +730,7 @@ fn fork() -> Command {
         .about(
             "Fork a repository into your namespace and clone the fork into the configured layout",
         )
+        .after_long_help(t3_help("forgemap can add your local fork as a project."))
         .arg(
             Arg::new("slug")
                 .help("Repository to fork (same forms as clone)")
@@ -718,6 +742,8 @@ fn fork() -> Command {
 
 fn clone() -> Command {
     Command::new("clone").about("Clone one or more repos into the local layout, or discover uncloned repos")
+.after_long_help(t3_help("clone can add new and existing checkouts as projects.\n\
+    Mirrors and linked worktrees are skipped."))
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL — several, space-separated, are cloned in parallel").num_args(1..).conflicts_with_all(["all","forge","namespace","owned","filter","archived","no-forks"]))
 .arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules","shallow","partial","no-hooks"]))
 .arg(flag("mirror","Clone every ref into a bare mirror").conflicts_with_all(["list","branch","submodules","shallow","partial"]))

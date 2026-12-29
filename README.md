@@ -47,6 +47,8 @@ forgemap clone kirchDev/laravel-pbac
 forgemap cd laravel
 ```
 
+With `t3` on PATH and [T3 Code](https://forgemap.dev/integrations/t3-code) running locally, forgemap can automatically add checkouts as projects. An unfiltered `forgemap sync` can register every main checkout, even with `--changed`. To opt out, set `integrations.t3code` to `false` in your config.
+
 Configuration, forges, every command and the integrations for shells, coding agents and MCP are in the **[documentation](https://forgemap.dev)**.
 
 ## 🤝 Contributing
