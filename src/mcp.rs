@@ -115,23 +115,20 @@ const fn optional(name: &'static str, kind: Kind, about: &'static str) -> Param 
     }
 }
 
-const REPOSITORY: &str = "forge:owner/repo, owner/repo or a repository URL";
-const QUERY: Param = optional(
-    "query",
-    Kind::Option("--query"),
-    "Fuzzy search in owner/repo",
-);
-const OWNER: Param = optional(
-    "owner",
-    Kind::Option("--filter"),
-    "Exact owner or forge name",
-);
+const REPOSITORY: &str = "forge:owner/repo, owner/repo or URL";
+const FUZZY: &str = "Fuzzy owner/repo match";
+const QUERY: Param = optional("query", Kind::Option("--query"), FUZZY);
+const FORGE: Param = optional("forge", Kind::Option("--forge"), "Exact forge");
+const OWNER: Param = optional("owner", Kind::Option("--filter"), "Exact owner or forge");
 const TAG: Param = optional("tag", Kind::Option("--tag"), "Exact forgemap tag");
-const WORKTREES: Param = optional(
-    "worktrees",
-    Kind::Flag("--worktrees"),
-    "Include linked worktrees",
-);
+const WORKTREES: Param = optional("worktrees", Kind::Flag("--worktrees"), "Include worktrees");
+const LIST_PARAMS: &[Param] = &[
+    optional("query", Kind::Positional, FUZZY),
+    OWNER,
+    TAG,
+    WORKTREES,
+    optional("limit", Kind::Count("--limit"), "Maximum results"),
+];
 
 static TOOLS: &[Tool] = &[
     Tool {
@@ -140,12 +137,7 @@ static TOOLS: &[Tool] = &[
         about: "List the repositories cloned on this computer, with their folders.",
         command: &["list"],
         effect: Effect::Local,
-        params: &[
-            optional("query", Kind::Positional, "Fuzzy search in owner/repo"),
-            OWNER,
-            TAG,
-            WORKTREES,
-        ],
+        params: LIST_PARAMS,
     },
     Tool {
         name: "list_gone_repositories",
@@ -153,17 +145,7 @@ static TOOLS: &[Tool] = &[
         about: "Find cloned repositories gone from or renamed on their forge.",
         command: &["list", "--gone"],
         effect: Effect::Remote,
-        params: &[
-            optional("query", Kind::Positional, "Fuzzy search in owner/repo"),
-            OWNER,
-            TAG,
-            WORKTREES,
-            optional(
-                "limit",
-                Kind::Count("--limit"),
-                "Maximum number of findings",
-            ),
-        ],
+        params: LIST_PARAMS,
     },
     Tool {
         name: "get_repository_path",
@@ -184,7 +166,7 @@ static TOOLS: &[Tool] = &[
                 branch, uncommitted changes, commits ahead and behind, and stashes.",
         command: &["status"],
         effect: Effect::Local,
-        params: &[QUERY, OWNER, TAG, WORKTREES],
+        params: &[QUERY, FORGE, OWNER, TAG, WORKTREES],
     },
     Tool {
         name: "get_disk_usage",
@@ -192,7 +174,7 @@ static TOOLS: &[Tool] = &[
         about: "Measure the disk usage of cloned repositories, by forge and owner.",
         command: &["stats"],
         effect: Effect::Local,
-        params: &[QUERY, OWNER, TAG],
+        params: &[QUERY, FORGE, OWNER, TAG],
     },
     Tool {
         name: "search_code",
@@ -215,6 +197,7 @@ static TOOLS: &[Tool] = &[
                 "Ignore upper and lower case",
             ),
             QUERY,
+            FORGE,
             OWNER,
             TAG,
         ],
@@ -222,23 +205,16 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "list_uncloned_repositories",
         title: "List repositories that are not cloned",
-        about: "Ask the forges for the repositories of the user's accounts that are not cloned \
-                on this computer. Clones nothing.",
+        about: "Ask the user's forges for repositories missing locally. Clones nothing.",
         command: &["clone", "--list"],
         effect: Effect::Remote,
         params: &[
-            optional(
-                "query",
-                Kind::Option("--filter"),
-                "Fuzzy search in owner/repo",
-            ),
-            optional("forge", Kind::Option("--forge"), "Ask only this forge"),
+            optional("query", Kind::Option("--filter"), FUZZY),
+            FORGE,
             optional("owner", Kind::Option("--namespace"), "Exact owner or group"),
-            optional(
-                "archived",
-                Kind::Flag("--archived"),
-                "Include archived repositories",
-            ),
+            optional("archived", Kind::Flag("--archived"), "Include archived"),
+            optional("owned", Kind::Flag("--owned"), "Personal namespace only"),
+            optional("no_forks", Kind::Flag("--no-forks"), "Exclude forks"),
         ],
     },
     Tool {
@@ -257,7 +233,7 @@ static TOOLS: &[Tool] = &[
             optional(
                 "branch",
                 Kind::Option("--branch"),
-                "Check out this branch instead of the default one (working checkouts only)",
+                "Branch to check out (non-mirrors only)",
             ),
             optional(
                 "history",
@@ -266,16 +242,14 @@ static TOOLS: &[Tool] = &[
                     ("partial", "--partial"),
                     ("shallow", "--shallow"),
                 ]),
-                "full (default), partial to load old file contents on demand, or shallow for the \
-                 latest commit only",
+                "full (default), partial for on-demand files, shallow for latest commit",
             ),
         ],
     },
     Tool {
         name: "create_repository",
         title: "Create a repository on a forge",
-        about: "Create a new repository on the forge with the user's account, and clone it. The \
-                hooks of the forgemap config do not run.",
+        about: "Create on the forge and clone locally. Skips forgemap hooks.",
         command: &["create", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,
@@ -291,7 +265,7 @@ static TOOLS: &[Tool] = &[
                     ("internal", "--internal"),
                     ("public", "--public"),
                 ]),
-                "private (default), internal (GitLab only), or public for everyone to see",
+                "private (default), internal (GitLab only) or public",
             ),
             optional(
                 "description",
@@ -304,9 +278,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "fork_repository",
         title: "Fork a repository",
-        about: "Fork a repository into the user's account on the forge, clone the fork and add \
-                the original as the remote upstream. Uses an existing fork. The hooks of the \
-                forgemap config do not run.",
+        about: "Create or reuse a fork in the user's account, clone it and add the original \
+                as upstream. Skips forgemap hooks.",
         command: &["fork", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,
@@ -318,24 +291,31 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "fetch_repositories",
         title: "Fetch from the remotes",
-        about: "Run git fetch in cloned repositories, without filters in all. Files and local \
-                branches stay. Remote-tracking branches follow the remote, even after a \
-                force-push. None is deleted. Skips repositories whose Git settings let a fetch \
-                change local branches. Replaces local tags if the repository is configured that \
-                way. Reports changed refs per repository.",
+        about: "Fetch selected repositories (default all) without pruning. Skips mirrors and \
+                repositories where fetch could change local branches. Can overwrite remote-tracking \
+                refs and, if configured, local tags.",
         command: &["sync", "--no-prune", "--skip-mirrors"],
         effect: Effect::Change {
             destructive: true,
             idempotent: true,
             open_world: true,
         },
-        params: &[QUERY, OWNER, TAG],
+        params: &[
+            QUERY,
+            FORGE,
+            OWNER,
+            TAG,
+            optional(
+                "changed",
+                Kind::Flag("--changed"),
+                "Fetch the same repositories but report only ref changes and errors",
+            ),
+        ],
     },
     Tool {
         name: "add_worktree",
         title: "Add a worktree",
-        about: "Check out a branch of a cloned repository in a folder of its own. Creates the \
-                branch if neither the repository nor its remotes have it. Git hooks do not run.",
+        about: "Check out a branch in its own folder. Creates it if absent locally and on remotes.",
         command: &["worktree", "add"],
         effect: Effect::Change {
             destructive: false,
@@ -349,15 +329,14 @@ static TOOLS: &[Tool] = &[
             optional(
                 "base",
                 Kind::Option("--base"),
-                "Revision at which a new branch starts (default: HEAD)",
+                "New branch start (default HEAD)",
             ),
         ],
     },
     Tool {
         name: "tag_repository",
         title: "Add or remove a tag",
-        about: "Add or remove a forgemap tag of a cloned repository. The tags are labels on this \
-                computer to select repositories by. Git tags stay as they are.",
+        about: "Change a local forgemap label for filtering. Leaves Git tags alone.",
         command: &["tag"],
         effect: Effect::Change {
             destructive: true,

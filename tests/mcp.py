@@ -228,20 +228,20 @@ exec /usr/bin/git "$@" """)
         self.assertEqual(
             {tool["name"]: (list(tool["inputSchema"]["properties"]), tool["annotations"]) for tool in tools},
             {
-                "list_repositories": (["query", "owner", "tag", "worktrees"], READ),
+                "list_repositories": (["query", "owner", "tag", "worktrees", "limit"], READ),
                 "list_gone_repositories": (["query", "owner", "tag", "worktrees", "limit"],
                                           {**READ, "openWorldHint": True}),
                 "get_repository_path": (["repository"], READ),
-                "get_repository_status": (["query", "owner", "tag", "worktrees"], READ),
-                "get_disk_usage": (["query", "owner", "tag"], READ),
-                "search_code": (["pattern", "regex", "ignore_case", "query", "owner", "tag"], READ),
-                "list_uncloned_repositories": (["query", "forge", "owner", "archived"],
+                "get_repository_status": (["query", "forge", "owner", "tag", "worktrees"], READ),
+                "get_disk_usage": (["query", "forge", "owner", "tag"], READ),
+                "search_code": (["pattern", "regex", "ignore_case", "query", "forge", "owner", "tag"], READ),
+                "list_uncloned_repositories": (["query", "forge", "owner", "archived", "owned", "no_forks"],
                                                {**READ, "openWorldHint": True}),
                 "clone_repository": (["repository", "branch", "history"], change(False, True, True)),
                 "create_repository": (["repository", "visibility", "description", "readme"],
                                       change(False, False, True)),
                 "fork_repository": (["repository"], change(False, True, True)),
-                "fetch_repositories": (["query", "owner", "tag"], change(True, True, True)),
+                "fetch_repositories": (["query", "forge", "owner", "tag", "changed"], change(True, True, True)),
                 "add_worktree": (["repository", "branch", "base"], change(False, False, True)),
                 "tag_repository": (["action", "tag", "repository"], change(True, True, False)),
             },
@@ -562,14 +562,47 @@ test "$1 $2" = "repo clone" || exit 1
 
     def test_uncloned_repositories(self):
         self.repo("comGithub/team/here", "https://github.com/team/here.git")
-        rows = [{"full_name": f"team/{name}", "archived": name == "old"} for name in ("here", "new", "old")]
+        rows = [{"full_name": f"team/{name}", "archived": name == "old", "fork": name == "new"}
+                for name in ("here", "new", "old")]
+        owned = [{"full_name": "me/mine", "archived": False}]
         self.tool("gh", f"""test "$1" = api || exit 9
-printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
+case "$2" in *affiliation=owner*) rows='{json.dumps(owned)}';; *) rows='{json.dumps(rows)}';; esac
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$rows" """)
         client = self.client()
         self.assertEqual(client.report("list_uncloned_repositories"), ["github:team/new"])
         every = client.report("list_uncloned_repositories", archived=True, owner="team", forge="github")
         self.assertEqual(every, ["github:team/new", "github:team/old"])
         self.assertEqual(client.report("list_uncloned_repositories", owner="absent"), [])
+        self.assertEqual(client.report("list_uncloned_repositories", archived=True, no_forks=True), ["github:team/old"])
+        self.assertEqual(client.report("list_uncloned_repositories", owned=True), ["github:me/mine"])
+        local, = client.report("list_repositories")
+        self.assertEqual(local["repo"], "here")
+
+    def test_limit_and_forge_filters_narrow_the_existing_commands(self):
+        self.config.write_text(json.dumps({"defaultForge": "one", "forges": {
+            key: {"type": "git", "host": f"{key}.example", "dir": key} for key in ("one", "two")}}))
+        origin = self.repo("origin/team/app")
+        for key in ("one", "two"):
+            repo = self.repo(f"{key}/team/app")
+            self.git(repo, "remote", "add", "origin", origin.as_uri())
+            (repo / "file").write_text("needle\n")
+            self.git(repo, "add", "file")
+        client = self.client()
+        self.assertEqual(len(client.report("list_repositories")), 2)
+        self.assertEqual(len(client.report("list_repositories", limit=1, worktrees=True)), 1)
+        self.assertEqual(client.report("list_repositories", limit=0), [])
+        self.assertIn("nonnegative integer", client.fail("list_repositories", limit=-1))
+        status, = client.report("get_repository_status", forge="one", owner="team")
+        self.assertEqual(status["forge"], "one")
+        usage, = client.report("get_disk_usage", forge="one")["forges"]
+        self.assertEqual(usage["forge"], "one")
+        found, = client.report("search_code", pattern="needle", forge="one")
+        self.assertEqual(found["slug"], "one:team/app")
+        fetched, = client.report("fetch_repositories", forge="one", changed=True)
+        self.assertEqual((fetched["forge"], fetched["status"]), ("one", "updated"))
+        self.assertEqual(client.report("fetch_repositories", forge="one", changed=True), [])
+        self.assertEqual(self.git(self.root / "two/team/app", "for-each-ref", "refs/remotes"), "")
+        client.close()
 
     def test_gone_repositories_reports_a_move_with_its_worktree(self):
         repo = self.repo("comGithub/team/backup", "https://github.com/original/old.git")
