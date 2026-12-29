@@ -559,6 +559,28 @@ class AgentMoves(collection.Fixture):
             self.assertIn("ambiguous", self.move(*args).stdout)
             self.assertEqual([f.read_bytes() for f in (state, main, a, b)], before)
 
+    def test_claude_session_without_a_directory_blocks_only_the_claude_move(self):
+        state = self.home / ".claude.json"
+        state.write_text(json.dumps({"projects": {str(self.old): {"hasTrustDialogAccepted": False}}}))
+        known = self.claude_session(self.old, {"cwd": str(self.old)}, name="a.jsonl")
+        unknown = self.claude_session(self.old, {"type": "notification"}, name="b.jsonl")
+        self.assertEqual(known.parent, unknown.parent)
+        rollout = self.transcript(self.legacy_root())
+        self.thread(rollout)
+        claude = (known, unknown, state)
+        before = {path: path.read_bytes() for path in (*claude, rollout, self.index, self.config)}
+        for args in (("--dry-run",), ()):
+            self.assertIn("! Claude Code state left in place: ambiguous session", self.move(*args).stdout)
+            self.assertEqual(self.old.exists(), bool(args))
+            self.assertEqual(self.new.exists(), not args)
+            self.assertFalse(self.claude_folder(self.new).exists())
+            for path in (before if args else claude):
+                self.assertEqual(path.read_bytes(), before[path], path)
+        self.assertEqual(json.loads(rollout.read_text())["payload"]["cwd"], str(self.new))
+        self.assertEqual(self.config.read_text(), f'[projects.{json.dumps(str(self.new))}]\ntrust_level = "untrusted"\n')
+        with contextlib.closing(sqlite3.connect(self.index)) as db:
+            self.assertEqual(db.execute("SELECT cwd FROM threads").fetchall(), [(str(self.new),)])
+
     def test_an_unreadable_sibling_does_not_block_an_identified_claude_project(self):
         current = self.claude_session(self.old, {"cwd": str(self.old)})
         state = self.home / ".claude.json"
