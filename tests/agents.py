@@ -455,6 +455,112 @@ class AgentMoves(collection.Fixture):
         self.assert_skipped("sqlite_home", path, self.index)
         self.assertFalse(outside.exists())
 
+    def test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together(self):
+        path = self.transcript(self.legacy_root())
+        outside = self.root / "external"
+        outside.mkdir()
+        self.index = outside / self.index.name
+        self.thread(path)
+        self.env["CODEX_SQLITE_HOME"] = str(self.codex)
+        self.config.write_text('developer_instructions = """\n[review]\n"""\n'
+                               f'sqlite_home = {json.dumps(str(outside))}\n' + self.config.read_text())
+        self.assert_skipped("sqlite_home must be", path, self.index)
+
+    def assert_sqlite_subdirectory_selected(self, config, environment):
+        path = self.transcript(self.legacy_root())
+        self.thread(path)
+        unused = self.index
+        self.index = self.codex / "sqlite" / unused.name
+        self.index.parent.mkdir()
+        self.thread(path)
+        self.env["CODEX_SQLITE_HOME"] = environment
+        self.config.write_text(config + self.config.read_text())
+        before = {p: p.read_bytes() for p in (unused, self.index, self.config, path)}
+        self.assertIn("1 thread(s)", self.move("--dry-run").stdout)
+        for p, contents in before.items():
+            self.assertEqual(p.read_bytes(), contents)
+        self.assertIn("1 thread(s)", self.move().stdout)
+        self.assertEqual(unused.read_bytes(), before[unused])
+        self.assertEqual(json.loads(path.read_text())["payload"]["cwd"], str(self.new))
+        with contextlib.closing(sqlite3.connect(self.index)) as db:
+            self.assertEqual(db.execute("SELECT cwd FROM threads").fetchall(), [(str(self.new),)])
+
+    def test_escaped_sqlite_home_resolves_relative_to_the_config(self):
+        self.assert_sqlite_subdirectory_selected(
+            'developer_instructions = """\n[review]\nsqlite_home = "external"\n"""\n'
+            '"sqlite\\u005fhome" = "prior/../sqlite" # local\n', "home/codex-fixture")
+
+    def test_sqlite_home_expands_the_home_directory(self):
+        self.assert_sqlite_subdirectory_selected("sqlite_home = '~/codex-fixture/sqlite'\n", str(self.codex))
+
+    def test_only_top_level_sqlite_home_overrides_the_trimmed_absolute_environment(self):
+        self.assert_sqlite_subdirectory_selected(
+            "instructions = '''\nsqlite_home = 'external'\n'''\n[profile]\nsqlite_home = 'other'\n",
+            f"  {self.codex / 'sqlite'}  ")
+
+    def test_sqlite_home_environment_expands_the_home_directory(self):
+        self.assert_sqlite_subdirectory_selected("", "  ~//codex-fixture/sqlite  ")
+
+    def test_mixed_separators_after_tilde_do_not_select_a_local_index(self):
+        path = self.transcript(self.legacy_root())
+        self.thread(path)
+        self.config.write_text("sqlite_home = '~/\\codex-fixture/sqlite'\n" + self.config.read_text())
+        self.assert_skipped("sqlite_home must be", path, self.index)
+
+    def assert_relative_sqlite_home_skipped(self, local_index):
+        path = self.transcript(self.legacy_root())
+        relative = "home/codex-fixture"
+        self.env["CODEX_SQLITE_HOME"] = f"  {relative}  "
+        files = [path, self.config]
+        if local_index:
+            self.thread(path)
+            files.append(self.index)
+        self.index = self.old / relative / self.index.name
+        self.index.parent.mkdir(parents=True)
+        self.thread(path)
+        before = [p.read_bytes() for p in (*files, self.index)]
+        for args in (("--dry-run",), ()):
+            with self.subTest(args=args):
+                out = self.move(*args)
+                checkout = self.old if args else self.new
+                index = checkout / relative / self.index.name
+                self.assertEqual([p.read_bytes() for p in (*files, index)], before)
+                self.assertIn("relative CODEX_SQLITE_HOME", out.stdout)
+                self.assertNotIn("session transcript(s)", out.stdout)
+
+    def test_relative_sqlite_home_environment_cannot_identify_the_session_index(self):
+        self.assert_relative_sqlite_home_skipped(local_index=False)
+
+    def test_relative_sqlite_home_environment_cannot_select_an_unrelated_local_index(self):
+        self.assert_relative_sqlite_home_skipped(local_index=True)
+
+    def test_default_sqlite_home_leaves_an_unused_subdirectory_index_alone(self):
+        path = self.transcript(self.legacy_root())
+        self.thread(path)
+        unused = self.codex / "sqlite" / self.index.name
+        unused.parent.mkdir()
+        unused.write_bytes(self.index.read_bytes())
+        before = unused.read_bytes()
+        self.env["CODEX_SQLITE_HOME"] = "   "
+        self.assertEqual(self.move("--dry-run").stdout.count("1 thread(s)"), 1)
+        self.assertEqual(self.move().stdout.count("1 thread(s)"), 1)
+        self.assertEqual(unused.read_bytes(), before)
+        with contextlib.closing(sqlite3.connect(self.index)) as db:
+            self.assertEqual(db.execute("SELECT cwd FROM threads").fetchall(), [(str(self.new),)])
+
+    def test_invalid_toml_keeps_all_codex_state_in_place(self):
+        path = self.transcript(self.legacy_root())
+        self.thread(path)
+        self.config.write_text(self.config.read_text() + 'trust_level = "trusted"\n')
+        self.assert_skipped("cannot parse config.toml", path, self.index)
+
+    def test_non_string_sqlite_home_blocks_codex_even_with_a_local_environment(self):
+        path = self.transcript(self.legacy_root())
+        self.thread(path)
+        self.env["CODEX_SQLITE_HOME"] = str(self.codex)
+        self.config.write_text("sqlite_home = [1]\n" + self.config.read_text())
+        self.assert_skipped("cannot determine sqlite_home", path, self.index)
+
     def test_a_stale_local_index_cannot_confirm_the_checkout_thread(self):
         path = self.transcript({"type": "session_meta", "payload": {"id": "missing", "cwd": str(self.old)}})
         other = self.old.with_name("another")
