@@ -92,12 +92,7 @@ fn lists(forge: &Forge) -> bool {
     matches!(forge.kind.as_str(), "github" | "gitlab" | "gitea")
 }
 
-fn list(forge: &Forge, owned: bool) -> Result<Vec<RemoteRepo>> {
-    let endpoint = match (forge.kind.as_str(), owned) {
-        ("github", true) => "user/repos?per_page=100&affiliation=owner",
-        ("github", false) => "user/repos?per_page=100",
-        _ => "projects?per_page=100&membership=true",
-    };
+fn list(forge: &Forge, owned: bool, archived: bool) -> Result<Vec<RemoteRepo>> {
     let username = if owned && forge.kind == "gitlab" {
         let user: serde_json::Value = serde_json::from_slice(&api(forge, "user", None)?)?;
         Some(
@@ -111,11 +106,28 @@ fn list(forge: &Forge, owned: bool) -> Result<Vec<RemoteRepo>> {
     } else {
         None
     };
-    // glab versions can emit one array per page or a single combined array.
+    // gh and glab can emit one array per page or a single combined array.
     let bytes = match forge.kind.as_str() {
-        "github" => github_pages(forge, endpoint)?.concat(),
+        "github" => {
+            let endpoint = if owned {
+                "user/repos?per_page=100&affiliation=owner"
+            } else {
+                "user/repos?per_page=100"
+            };
+            github_pages(forge, endpoint)?.concat()
+        }
         "gitea" => gitea::repositories(forge)?,
-        _ => api(forge, endpoint, Some("--paginate"))?,
+        _ => {
+            let mut endpoint = String::from("projects?per_page=100&membership=true");
+            if owned {
+                // GitLab can count group projects as owned. Still check the namespace below.
+                endpoint.push_str("&owned=true");
+            }
+            if !archived {
+                endpoint.push_str("&archived=false");
+            }
+            api(forge, &endpoint, Some("--paginate"))?
+        }
     };
     ensure!(!bytes.trim_ascii().is_empty(), "Empty API response");
     let mut repos = Vec::new();
@@ -179,7 +191,7 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
         if tty {
             eprint!("Loading repositories from {key}…");
         }
-        let entries = list(forge, flag(args, "owned"));
+        let entries = list(forge, flag(args, "owned"), flag(args, "archived"));
         if tty {
             eprint!("\r\x1b[2K");
         }

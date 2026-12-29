@@ -6344,6 +6344,31 @@ esac
         self.assertEqual(failed.stdout, "")
         self.assertIn("page 3 failed", failed.stderr)
 
+    def test_gitlab_discovery_filters_projects_on_the_server_and_checks_the_result(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "lab",
+            "forges": {"lab": {"type": "gitlab", "host": "lab.example:8443", "dir": "lab"}},
+        }))
+        self.tool("glab", """
+test "$GITLAB_HOST" = lab.example:8443 && test "$1" = api || exit 9
+if [ "$2" = user ]; then echo '{"username":"me"}'; exit; fi
+test "$3" = --paginate || exit 8
+echo "$2" >> "$HOME/listings"
+echo '[{"path_with_namespace":"me/app","archived":false},{"path_with_namespace":"me/old","archived":true}]'
+echo '[{"path_with_namespace":"team/app","archived":false}]'
+""")
+        def listed(*flags):
+            return self.cli("clone", "--list", *flags).stdout.splitlines()
+
+        self.assertEqual(listed(), ["lab:me/app", "lab:team/app"])
+        self.assertEqual(listed("--owned"), ["lab:me/app"])
+        self.assertEqual(listed("--owned", "--archived"), ["lab:me/app", "lab:me/old"])
+        self.assertEqual(listed("--archived"), ["lab:me/app", "lab:me/old", "lab:team/app"])
+        base = "projects?per_page=100&membership=true"
+        self.assertEqual((self.home / "listings").read_text().splitlines(), [
+            base + "&archived=false", base + "&owned=true&archived=false", base + "&owned=true", base,
+        ])
+
     def test_discovery_compares_repository_names_within_each_forge(self):
         forges = {
             "first": {"type": "github", "host": "hub.example", "dir": "first"},
