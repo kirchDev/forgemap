@@ -184,33 +184,6 @@ fn strip_name<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     platform::same_name(start, prefix).then_some(rest)
 }
 
-/// Read a quoted path and leave the following delimiter or comment alone.
-fn quoted_path(s: &str) -> Option<(&str, String, &str)> {
-    let (end, path) = if let Some(literal) = s.strip_prefix('\'') {
-        let (path, _) = literal.split_once('\'')?;
-        (path.len() + 2, path.to_owned())
-    } else {
-        let mut reader = serde_json::Deserializer::from_str(s).into_iter::<String>();
-        let path = reader.next()?.ok()?;
-        (reader.byte_offset(), path)
-    };
-    Some((&s[..end], path, s[end..].trim_start()))
-}
-
-fn project(line: &str) -> Option<(&str, String)> {
-    let s = line.trim_start().strip_prefix('[')?.trim_start();
-    let s = s
-        .strip_prefix("projects")
-        .or_else(|| s.strip_prefix("\"projects\""))
-        .or_else(|| s.strip_prefix("'projects'"))?
-        .trim_start()
-        .strip_prefix('.')?
-        .trim_start();
-    let (key, path, rest) = quoted_path(s)?;
-    let tail = rest.strip_prefix(']')?.trim_start();
-    (tail.is_empty() || tail.starts_with('#')).then_some((key, path))
-}
-
 fn path_key(path: &Path) -> PathBuf {
     platform::folded(&platform::native(path.to_owned()))
 }
@@ -913,6 +886,82 @@ impl Migration<'_> {
             indexes,
         ))
     }
+    fn codex_projects(&self, config: &Document<&str>, reports: &mut Vec<String>) -> Result<String> {
+        const INVALID: &str = "Codex state left in place: unsupported projects in config.toml";
+        const UNSAFE: &str = "Codex state left in place: cannot verify project keys in config.toml";
+        let mut new = config.raw().to_owned();
+        let Some(projects) = config.get("projects") else {
+            return Ok(new);
+        };
+        let projects = projects.as_table_like().context(INVALID)?;
+        let mut paths = BTreeMap::new();
+        for (path, entry) in projects.iter() {
+            let project = entry.as_table_like().context(INVALID)?;
+            if let Some(level) = project.get("trust_level") {
+                ensure!(
+                    matches!(level.as_str(), Some("trusted" | "untrusted")),
+                    INVALID
+                );
+            }
+            *paths.entry(codex_key(Path::new(path))).or_insert(0) += 1;
+        }
+
+        let mut moves = vec![];
+        let mut edits = vec![];
+        for (path, _) in projects.iter() {
+            let Some(next) = self.relocate(path) else {
+                continue;
+            };
+            if path == next {
+                continue;
+            }
+            let span = projects
+                .key(path)
+                .and_then(toml_edit::Key::span)
+                .context(UNSAFE)?;
+            let key = &config.raw()[span.clone()];
+            // A JSON string is a TOML basic key once DEL is escaped too.
+            let quoted = serde_json::to_string(&next)?.replace('\u{7f}', "\\u007f");
+            let source = codex_key(Path::new(path));
+            let target = codex_key(Path::new(&next));
+            if source != target && paths.contains_key(&target) {
+                reports.push(format!(
+                    "! kept config.toml [projects.{key}]: {quoted} exists too"
+                ));
+            } else if paths[&source] > 1 || !source.starts_with(codex_key(Path::new(self.from))) {
+                reports.push(format!(
+                    "! kept config.toml [projects.{key}]: ambiguous project path"
+                ));
+            } else {
+                reports.push(format!("config.toml [projects.{key}] → {quoted}"));
+                edits.push((span, quoted.clone()));
+                moves.push((path, next, quoted));
+            }
+        }
+
+        // A logical project can occur in several dotted keys or subtable
+        // headers. Each parse exposes one span per key. Replace only those
+        // bytes and check the new document before touching any Codex state.
+        while !edits.is_empty() {
+            edits.sort_unstable_by_key(|(span, _)| std::cmp::Reverse(span.start));
+            for (span, quoted) in edits.drain(..) {
+                new.replace_range(span, &quoted);
+            }
+            let updated = Document::parse(&new).context(UNSAFE)?;
+            let table = updated
+                .get("projects")
+                .and_then(toml_edit::Item::as_table_like)
+                .context(UNSAFE)?;
+            for (path, next, quoted) in &moves {
+                ensure!(table.contains_key(next), UNSAFE);
+                if let Some(key) = table.key(path) {
+                    edits.push((key.span().context(UNSAFE)?, quoted.clone()));
+                }
+            }
+        }
+        Ok(new)
+    }
+
     fn codex(&self, changes: &mut Vec<String>) -> Result<()> {
         let dir = env::var_os("CODEX_HOME")
             .map(PathBuf::from)
@@ -933,6 +982,8 @@ impl Migration<'_> {
         let document = Document::parse(old.as_str())
             .context("Codex state left in place: cannot parse config.toml")?;
         let folder = index_dir(&dir, &document)?;
+        let mut reports = vec![];
+        let new = self.codex_projects(&document, &mut reports)?;
         let mut histories = self.histories(&dir)?;
         let (mut db, indexes) = self.open_indexes(&folder)?;
         let tx = db.transaction_with_behavior(if self.dry {
@@ -940,7 +991,6 @@ impl Migration<'_> {
         } else {
             rusqlite::TransactionBehavior::Immediate
         })?;
-        let mut reports = vec![];
         for (file, schema) in indexes {
             let count = self.sqlite(&tx, &schema, &mut histories)?;
             let roots = self.project_roots(&tx, &schema)?;
@@ -967,29 +1017,7 @@ impl Migration<'_> {
                 );
             }
         }
-        if !old.is_empty() {
-            let mut new = String::new();
-            for line in old.split_inclusive('\n') {
-                let mut updated = line.to_owned();
-                if let Some((key, path)) = project(line)
-                    && let Some(next) = self.relocate(&path)
-                {
-                    let quoted = serde_json::to_string(&next)?;
-                    if old.lines().filter_map(project).any(|(_, other)| {
-                        path_key(Path::new(&other)) == path_key(Path::new(&next)) && other != path
-                    }) {
-                        reports.push(format!(
-                            "! kept config.toml [projects.{key}]: {quoted} exists too"
-                        ));
-                    } else {
-                        updated = line.replacen(key, &quoted, 1);
-                        reports.push(format!("config.toml [projects.{key}] → {quoted}"));
-                    }
-                }
-                new += &updated;
-            }
-            self.stage_text(&config, &old, &new, &mut edits)?;
-        }
+        self.stage_text(&config, &old, &new, &mut edits)?;
         apply(edits, || Ok(tx.commit()?))?;
         let count = histories.legacy.len();
         if count > 0 {
