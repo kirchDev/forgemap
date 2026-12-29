@@ -3062,6 +3062,63 @@ Get-Content -LiteralPath $PROFILE
         self.assertIn("No repos found", self.cli("import", empty, "--force").stderr)
         self.assertTrue((empty / "forgemap.config.yaml").exists())
 
+    def test_validate_checks_only_the_configured_github_hosts(self):
+        config = self.root / "forgemap.config.json"
+        forges = {
+            "public": {"type": "github", "host": "github.com", "dir": "public"},
+            "work": {"type": "github", "host": "hub.example", "dir": "work"},
+        }
+        config.write_text(json.dumps({"defaultForge": "public", "forges": forges}))
+        self.env["GH_HOST"] = "elsewhere.example"
+        self.tool("gh", """
+echo "$GH_HOST|$*" >> "$HOME/requests"
+test "$GH_HOST|$*" = "github.com|auth status --hostname github.com"
+""")
+        report = json.loads(self.cli("validate", "--json").stdout)
+        checks = {row["name"]: row for row in report["checks"]}
+        self.assertEqual(checks["gh auth (public)"]["severity"], "ok")
+        self.assertEqual(checks["gh auth (work)"]["severity"], "warn")
+        self.assertIn("gh auth login --hostname hub.example", checks["gh auth (work)"]["message"])
+        self.assertCountEqual((self.home / "requests").read_text().splitlines(), [
+            f"{f['host']}|auth status --hostname {f['host']}" for f in forges.values()
+        ])
+
+    def test_validate_reuses_only_identical_auth_checks_within_one_run(self):
+        forges = {
+            "first": {"type": "github", "host": "hub.example", "dir": "first"},
+            "other": {"type": "github", "host": "hub.example:8443", "dir": "other"},
+            "second": {"type": "github", "host": "hub.example", "dir": "second"},
+            "lab": {"type": "gitlab", "host": "hub.example", "dir": "lab"},
+            "lab2": {"type": "gitlab", "host": "hub.example", "dir": "lab2"},
+        }
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "first", "forges": forges,
+        }))
+        self.tool("gh", """
+echo "gh $GH_HOST $*" >> calls
+test "$*" = "auth status --hostname $GH_HOST" || exit 99
+test "$GH_HOST" = hub.example && test -f signed-in
+""")
+        self.tool("glab", """
+echo "glab $GITLAB_HOST $*" >> calls
+test "$*" = "auth status --hostname $GITLAB_HOST"
+""")
+        for status in ("warn", "ok"):
+            checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+            auth = {row["name"]: row["severity"] for row in checks if " auth (" in row["name"]}
+            self.assertEqual(auth, {
+                "gh auth (first)": status, "gh auth (second)": status,
+                "gh auth (other)": "warn", "glab auth (lab)": "ok", "glab auth (lab2)": "ok",
+            })
+            calls = self.root / "calls"
+            self.assertCountEqual(calls.read_text().splitlines(), [
+                "gh hub.example auth status --hostname hub.example",
+                "gh hub.example:8443 auth status --hostname hub.example:8443",
+                "glab hub.example auth status --hostname hub.example",
+            ])
+            calls.unlink()
+            (self.root / "signed-in").touch()
+
     def test_validating_a_broken_layout_explains_each_failure(self):
         config = self.root / "forgemap.config.json"
         config.write_text(
