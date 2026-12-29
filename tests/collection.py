@@ -654,6 +654,32 @@ exec /usr/bin/git "$@"
                          "refs/heads/main\nrefs/notes/backup\nrefs/tags/v1")
         self.assertEqual(self.cli("path", "--cloned", "local:team/project").stdout.strip(), str(mirror))
 
+    def test_mirror_staging_respects_explicit_bare_repositories_and_ownership(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "local",
+            "forges": {"local": {"type": "git", "host": "git.example.test", "dir": "local"}},
+        }))
+        remote = self.repo("remote/team/project.git")
+        self.git(remote, "config", "--global", f"url.{(self.root / 'remote').as_uri()}/.insteadOf",
+                 "https://git.example.test/")
+        self.git(remote, "config", "--global", "safe.bareRepository", "explicit")
+        mirror = self.root / "local/team/project"
+        args = ("clone", "--mirror", "--https", "local:team/project")
+        self.cli(*args)
+        self.assertEqual(self.git(mirror, "rev-parse", "--is-bare-repository"), "true")
+        self.assertIn("Already cloned", self.cli(*args).stderr)
+        self.cli("status", "--strict")
+        remove_tree(mirror)
+
+        # The clone itself succeeds, but Git refuses the staged directory.
+        self.tool("git", """
+if [ "$1" = clone ]; then unset GIT_TEST_ASSUME_DIFFERENT_OWNER; fi
+exec /usr/bin/git "$@"
+""")
+        self.env["GIT_TEST_ASSUME_DIFFERENT_OWNER"] = "true"
+        self.assertIn("ownership", self.cli(*args, code=1).stderr)
+        self.assertFalse(mirror.exists())
+
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

@@ -227,6 +227,20 @@ fn verify_mirror(path: &Path, git_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A temporary gitfile lets Git discover the staged mirror with
+/// `safe.bareRepository=explicit` and still check ownership. A marker inside
+/// the staging folder would expose an unfinished mirror to the layout scanner.
+fn mirror_check_dir(git_dir: &Path) -> Result<tempfile::TempDir> {
+    use std::io::Write;
+    let check = tempfile::tempdir()?;
+    platform::restrict_dir(check.path())?;
+    let dir = platform::private_dir(check.path())?;
+    let mut marker = fs::File::create_new(dir.join(".git"))?;
+    marker.write_all(b"gitdir: ")?;
+    marker.write_all(git_dir.as_os_str().as_encoded_bytes())?;
+    Ok(check)
+}
+
 /// Whether a checkout is a linked worktree. Fails if it is no checkout at all.
 pub fn is_linked(path: &Path) -> Result<bool> {
     let dirs = checkout_bytes(
@@ -1525,8 +1539,10 @@ fn clone_mirror(
                 bare.symlink_metadata()?.is_dir(),
                 "Expected a mirror directory"
             );
-            verify_mirror(&bare, &platform::canonicalize(&bare)?)?;
-            let origin = mirror_origin(&mut local_git(&bare), &repo.path)?;
+            let git_dir = platform::canonicalize(&bare)?;
+            let check = mirror_check_dir(&git_dir)?;
+            verify_mirror(check.path(), &git_dir)?;
+            let origin = mirror_origin(&mut local_git(check.path()), &repo.path)?;
             let url = if let Some(alias) = alias.filter(|url| *url != target) {
                 ensure!(
                     alias_origin_matches(forge, &repo, &origin, sources),
@@ -1541,12 +1557,12 @@ fn clone_mirror(
             };
             if let Some(url) = url {
                 git_output(
-                    &mut local_git(&bare),
+                    &mut local_git(check.path()),
                     &repo.path,
                     &["remote", "set-url", "origin", url],
                 )?;
             }
-            verify_mirror_origin(ctx, &repo, &mut local_git(&bare))?;
+            verify_mirror_origin(ctx, &repo, &mut local_git(check.path()))?;
             layout::check_clone_destination(ctx, &repo)?;
             match fs::create_dir(&repo.path) {
                 Ok(()) => (),
