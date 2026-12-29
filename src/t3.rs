@@ -490,6 +490,8 @@ impl Removal {
             .unchanged(row)
             .context("removed but receipts changed")?;
         rows.retain(|other| other != row);
+        // Windows cannot replace an open destination. Keep the separate lock through save.
+        drop(self.receipts);
         save(&self.dir, &rows).context("removed but could not update receipts")?;
         Ok("removed".into())
     }

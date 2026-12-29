@@ -446,7 +446,9 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertEqual(self.removals(), ["project remove " + project], out.stderr)
         self.assertIn(project, out.stderr)
         self.assertNotIn(project, out.stdout)
-        self.assertEqual(json.loads(self.receipts.read_text()), [])
+        self.assertFalse((self.home / ("project-" + project)).exists(), out.stderr)
+        self.assertIn(f"T3 Code project {project} for {repo}: removed.", out.stderr)
+        self.assertEqual(json.loads(self.receipts.read_text()), [], out.stderr)
         before, after = self.log.read_text().split("project remove " + project)
         for target in (repo, repo.parent, project):
             self.assertEqual(before.splitlines().count(f"thread list --json --project {target}"), 2)
@@ -641,7 +643,7 @@ command -p git "$@"
         self.assertEqual(self.removals(), ["project remove " + project])
         self.assertIn(project, out.stderr)
         self.assertCountEqual([row["path"] for row in json.loads(self.receipts.read_text())],
-                              [str(beta), str(gamma)])
+                              [str(beta), str(gamma)], out.stderr)
 
     def test_damaged_receipts_warn_without_blocking_local_removal(self):
         one, two = self.removal_checkouts("one", "two")
