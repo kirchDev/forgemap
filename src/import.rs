@@ -127,7 +127,7 @@ impl Fix<'_> {
         }
     }
 
-    fn apply(&self, root: &Path) -> Result<bool> {
+    fn apply(&self, root: &Path, configured: &config::Loaded) -> Result<bool> {
         match self {
             Self::Move(from, to) => {
                 if to.exists() {
@@ -156,7 +156,9 @@ impl Fix<'_> {
                     platform::MORE_SETTINGS
                 );
                 fs::create_dir_all(to.parent().context("missing parent")?)?;
+                let previous = config::physical(from);
                 fs::rename(from, to)?;
+                crate::t3::moved(configured, &previous, to);
             }
             Self::SetOrigin(path, url) => {
                 checkout_git(path, &["remote", "set-url", "origin", url])?;
@@ -362,9 +364,8 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         // Update origins at their current location before moving any folders.
         fixes.sort_by_key(|fix| matches!(fix, Fix::Move(..)));
         for fix in &fixes {
-            if fix.apply(&root)? {
+            if fix.apply(&root, &configured)? {
                 if let Fix::Move(from, to) = fix {
-                    crate::t3::moved(&configured, from, to);
                     moved.insert(*from, to.as_path());
                 }
                 applied.push(fix.report());

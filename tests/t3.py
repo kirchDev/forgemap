@@ -134,6 +134,54 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertEqual(self.adds(), [str(folder / "hub/team/tool")])
         self.assertNotIn("plain", self.log.read_text())
 
+    def test_consecutive_moves_report_only_the_new_checkout_path(self):
+        self.server()
+        first = self.repo("comGithub/team/alpha", "git@github.com:team/alpha.git")
+        self.cli("clone", "team/alpha")
+        [project] = self.home.glob("project-*")
+        self.log.write_text("")
+        for before, after in (("alpha", "beta"), ("beta", "gamma")):
+            self.git(first.with_name(before), "remote", "set-url", "origin",
+                     f"git@github.com:team/{after}.git")
+            out = self.cli("move", "team/" + before, "--no-remote-check")
+            self.assertIn(project.name, out.stderr)
+            self.assertIn(str(first.with_name(after)), out.stderr)
+            self.assertNotIn(str(first.with_name(before)), out.stderr)
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual(project.read_text(), str(first))
+
+    def test_disabled_move_preserves_the_receipt_for_deletion_after_reenabling(self):
+        self.server()
+        self.tool("gh", 'github_repo "${2#repos/}"')
+        old = self.repo("comGithub/team/old", "https://github.com/team/old")
+        self.cli("clone", "team/old")
+        [project] = self.home.glob("project-*")
+        self.log.write_text("")
+        self.config.write_text('{"integrations":{"t3code":false}}')
+        self.git(old, "remote", "set-url", "origin", "https://github.com/team/new")
+        self.cli("move", "team/old", "--no-remote-check")
+        self.config.write_text("{}")
+        self.assertIn(project.name, self.cli("delete", "team/new", "--yes").stderr)
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_case_only_move_follows_the_checkout_but_not_its_replacement(self):
+        self.server()
+        old = self.repo("comGithub/team/tool", "https://github.com/team/tool")
+        self.cli("clone", "team/tool")
+        [project] = self.home.glob("project-*")
+        self.log.write_text("")
+        self.git(old, "remote", "set-url", "origin", "https://github.com/team/Tool")
+        out = self.cli("move", "team/tool", "--no-remote-check")
+        self.assertIn(project.name, out.stderr)
+        new = old.with_name("Tool")
+        [receipt] = json.loads((self.home / ".local/state/forgemap/t3.json").read_text())
+        self.assertEqual(receipt["path"], str(new))
+
+        new.rename(self.root / "kept")
+        self.repo("comGithub/team/Tool", "https://github.com/team/other")
+        self.assertNotIn(project.name, self.cli("move", "team/Tool", "--no-remote-check").stderr)
+        self.assertEqual(self.log.read_text(), "")
+
     def test_receipts_follow_moves_and_protect_replacements(self):
         self.server()
         self.env["XDG_STATE_HOME"] = str(self.root / "state")

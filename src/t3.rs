@@ -232,36 +232,35 @@ fn register_one(path: &Path, environment: &str) -> Result<()> {
 }
 
 pub fn moved(ctx: &Loaded, from: &Path, to: &Path) {
-    if ctx.cfg.integrations.unwrap_or_default().t3code == T3Code::Enabled(false) {
-        return;
-    }
-    let update =
-        || -> Result<()> {
-            let dir = state()?;
-            if !dir.join("t3.json").try_exists()? {
-                return Ok(());
-            }
-            let _lock = lock(&dir)?;
-            let mut rows = read(&dir)?;
-            let identity = git_dir(to)?;
-            let from = crate::config::physical(from);
-            let to = platform::canonicalize(to)?;
-            let mut changed = false;
-            for row in &mut rows {
-                if row.identity == identity && row.path == from {
-                    row.path.clone_from(&to);
-                    changed = true;
+    let report = ctx.cfg.integrations.unwrap_or_default().t3code != T3Code::Enabled(false);
+    let update = || -> Result<()> {
+        let dir = state()?;
+        if !dir.join("t3.json").try_exists()? {
+            return Ok(());
+        }
+        let _lock = lock(&dir)?;
+        let mut rows = read(&dir)?;
+        let identity = git_dir(to)?;
+        let to = platform::canonicalize(to)?;
+        let mut changed = false;
+        for row in &mut rows {
+            if row.identity == identity && row.path == from {
+                row.path.clone_from(&to);
+                changed = true;
+                if report {
                     Mark::Info.say(printable(&format!(
-                    "T3 Code project {} still points to {}. Change its folder to {} in T3 Code.",
-                    row.project, from.display(), to.display()
-                )));
+                        "Checkout moved to {}. Check the folder of T3 Code project {}.",
+                        to.display(),
+                        row.project
+                    )));
                 }
             }
-            if changed {
-                save(&dir, &rows)?;
-            }
-            Ok(())
-        };
+        }
+        if changed {
+            save(&dir, &rows)?;
+        }
+        Ok(())
+    };
     if let Err(e) = update() {
         Mark::Warning.say(format!("T3 Code: cannot update receipts: {e}"));
     }
