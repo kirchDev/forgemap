@@ -24,7 +24,7 @@ use std::{
 
 /// Every request of this version names it. There is no handshake.
 const MODERN: &str = "2026-07-28";
-/// Versions with a handshake, newest first. Older ones have no annotations to base consent on.
+/// Versions with a handshake and structured tool output, newest first.
 const LEGACY: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -508,6 +508,7 @@ struct Cut {
     size: usize,
     dropped: usize,
     shortened: bool,
+    hidden: bool,
 }
 
 impl Cut {
@@ -526,6 +527,7 @@ impl Cut {
             }
             Value::Object(fields) => {
                 let copy = |(key, value): (String, Value)| {
+                    self.hidden |= key.contains(hidden);
                     self.size += key.len() + 4;
                     (key, self.copy(value))
                 };
@@ -537,6 +539,7 @@ impl Cut {
                     text.push('…');
                     self.shortened = true;
                 }
+                self.hidden |= text.contains(hidden);
                 self.size += visible(&json!(text).to_string(), &[]).len() + 1;
                 Value::String(text)
             }
@@ -596,17 +599,33 @@ struct Finished {
     stderr: Vec<u8>,
 }
 
-fn present(tool: &Tool, out: &Finished) -> Value {
+fn present(tool: &Tool, out: &Finished, modern: bool) -> Value {
     let searches = tool.command[0] == "grep";
     // A search exits 1 if nothing matches.
     let failed = !(out.code == Some(0) || searches && out.code == Some(1));
+    let messages = messages(&out.stderr);
     let mut texts = Vec::new();
+    let mut structured = None;
     if out.stdout.len() as u64 > MAX_OUTPUT {
         texts.push("The report is too large to show.".into());
     } else if let Ok(report) = serde_json::from_slice(&out.stdout) {
         let mut cut = Cut::default();
-        texts.push(visible(&cut.copy(report).to_string(), &[]));
-        texts.extend(cut.note());
+        let report = cut.copy(report);
+        let text = visible(&report.to_string(), &[]);
+        let note = cut.note();
+        // Some clients show only structuredContent. Duplicate a report only if it can
+        // stand alone and fits twice. Legacy versions require an object.
+        if !failed
+            && messages.is_empty()
+            && note.is_none()
+            && !cut.hidden
+            && text.len() <= MAX_RESULT / 2
+            && (modern || report.is_object())
+        {
+            structured = Some(report);
+        }
+        texts.push(text);
+        texts.extend(note);
     }
     let partial = !texts.is_empty();
     if failed {
@@ -621,11 +640,14 @@ fn present(tool: &Tool, out: &Finished) -> Value {
         }
         texts.push(text);
     }
-    let messages = messages(&out.stderr);
     if !messages.is_empty() {
         texts.push(format!("Messages of the command:\n{messages}"));
     }
-    tool_result(texts, failed)
+    let mut result = tool_result(texts, failed);
+    if let Some(report) = structured {
+        result["structuredContent"] = report;
+    }
+    result
 }
 
 struct Call {
@@ -775,7 +797,7 @@ impl Server {
         let result = self.wait_for_turn(number).then(|| {
             self.execute(number, tool, args).map_or_else(
                 |error| tool_result(vec![error_text(&format!("{error:#}"))], true),
-                |out| present(tool, &out),
+                |out| present(tool, &out, modern),
             )
         });
         let call = self.calls.lock().unwrap().remove(&number).unwrap();

@@ -101,6 +101,13 @@ class Client:
         self.test.assertTrue(all(part["type"] == "text" for part in result["content"]))
         return [part["text"] for part in result["content"]], result["isError"]
 
+    def text_only(self, name, *, failed=False, **arguments):
+        """A report that must stay in the text even on the latest revision."""
+        result = self.request("tools/call", _meta=META, name=name, arguments=arguments)["result"]
+        self.test.assertEqual(result["isError"], failed)
+        self.test.assertNotIn("structuredContent", result)
+        return [part["text"] for part in result["content"]]
+
     def report(self, name, **arguments):
         texts, failed = self.call(name, **arguments)
         self.test.assertFalse(failed, texts)
@@ -206,6 +213,7 @@ exec /usr/bin/git "$@" """)
         listed = client.request("tools/list", _meta=META)["result"]
         called = client.request("tools/call", _meta=META, name="list_repositories")["result"]
         self.assertEqual(called["content"], [{"type": "text", "text": "[]"}])
+        self.assertEqual(called["structuredContent"], [])
         for result in (found, listed, called):
             self.assertEqual(result["resultType"], "complete")
             self.assertEqual(result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "forgemap")
@@ -221,6 +229,29 @@ exec /usr/bin/git "$@" """)
             self.assertEqual(error["code"], -32602, meta)
         # This version has no ping.
         self.assertEqual(client.request("ping", _meta=META)["error"]["code"], -32601)
+        client.close()
+
+    def test_structured_reports_match_the_text_and_fit_the_revision(self):
+        repo = self.repo("comGithub/team/app")
+        client = Client(self, "--config", str(self.config))
+        for version in ("2025-06-18", "2025-11-25", MODERN):
+            with self.subTest(version=version):
+                if version != MODERN:
+                    client.initialize(version)
+                params = {"_meta": META} if version == MODERN else {}
+                path = client.request("tools/call", name="get_repository_path",
+                                      arguments={"repository": "team/app"}, **params)["result"]
+                self.assertEqual(path["structuredContent"], {"path": str(repo)})
+                self.assertEqual(path["structuredContent"], json.loads(path["content"][0]["text"]))
+                rows = client.request("tools/call", name="list_repositories", **params)["result"]
+                self.assertEqual(json.loads(rows["content"][0]["text"])[0]["localPath"], str(repo))
+                if version == MODERN:
+                    self.assertEqual(rows["structuredContent"], json.loads(rows["content"][0]["text"]))
+                else:
+                    self.assertNotIn("structuredContent", rows)
+                error = client.request("tools/call", name="search_code", **params)["result"]
+                self.assertTrue(error["isError"])
+                self.assertNotIn("structuredContent", error)
         client.close()
 
     def test_tools_and_their_annotations(self):
@@ -375,8 +406,7 @@ exec /usr/bin/git "$@" """)
         (repo / "notes").write_text(f"needle {text}\n", encoding="utf-8")
         self.git(repo, "add", "notes")
         client = self.client()
-        texts, failed = client.call("search_code", pattern="needle")
-        self.assertFalse(failed)
+        texts = client.text_only("search_code", pattern="needle")
         self.assertEqual(json.loads(texts[0])[0]["matches"][0]["text"], f"needle {text}")
         for shown in ("\\u001b", "\\u007f", "\\u009b", "\\u202e", "\\u200b", "\\u3164", "\\udb40\\udc41", "ä 🦀"):
             self.assertIn(shown, texts[0])
@@ -385,11 +415,12 @@ exec /usr/bin/git "$@" """)
     def test_long_results_are_cut_and_say_so(self):
         repo = self.repo("comGithub/team/app")
         (repo / "many").write_text("needle in a line\n" * 5000)
+        (repo / "medium").write_text(("medium" + "x" * 600 + "\n") * 45)
         (repo / "wide").write_text("wide" + "x" * 100_000)
         self.git(repo, "add", ".")
         client = self.client()
-        texts, failed = client.call("search_code", pattern="needle")
-        self.assertFalse(failed)
+
+        texts = client.text_only("search_code", pattern="needle")
         self.assertLess(len(texts[0]), 60_000)
         kept = len(json.loads(texts[0])[0]["matches"])
         self.assertIn(f"{5000 - kept} entries were left out", texts[1])
@@ -397,9 +428,12 @@ exec /usr/bin/git "$@" """)
         every = json.loads(self.cli("grep", "needle", "--format=json").stdout)
         self.assertEqual(len(every[0]["matches"]), 5000)
         self.assertEqual(every[0]["matches"][-1], {"file": "many", "line": 5000, "text": "needle in a line"})
-        texts, _ = client.call("search_code", pattern="wide")
+        texts = client.text_only("search_code", pattern="wide")
         self.assertLess(len(texts[0]), 2000)
         self.assertIn("long texts were shortened", texts[1])
+        # This one fits in the result once. Do not cut it to make a second copy.
+        text, = client.text_only("search_code", pattern="medium")
+        self.assertEqual(len(json.loads(text)[0]["matches"]), 45)
 
     def test_a_search_with_too_many_matches_stops_early(self):
         for name in ("a", "b"):
@@ -425,8 +459,7 @@ exec /usr/bin/git "$@" """)
         good = self.repo("comGithub/team/good")
         (self.repo("comGithub/team/bad") / ".git/HEAD").write_text("broken")
         client = self.client()
-        texts, failed = client.call("get_repository_status")
-        self.assertTrue(failed)
+        texts = client.text_only("get_repository_status", failed=True)
         rows = {row["repo"]: row for row in json.loads(texts[0])}
         self.assertEqual(rows["good"]["localPath"], str(good))
         self.assertIsNone(rows["bad"]["status"])
@@ -465,9 +498,12 @@ exec /usr/bin/git "$@" """)
 
     def test_clone_runs_no_hooks_and_asks_nothing(self):
         directory = self.home / ".config/forgemap"
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, mode=0o700)
         hook = {"host": "github.com", "run": ["note"]}
-        (directory / "forgemap.config.json").write_text(json.dumps({"root": str(self.root), "hooks": [hook]}))
+        config = directory / "forgemap.config.json"
+        config.write_text(json.dumps({"root": str(self.root), "hooks": [hook]}))
+        if not WINDOWS:
+            config.chmod(0o600)
         marker = self.root.as_posix()
         self.tool("note", f"touch '{marker}/hook-ran'")
         self.tool("gh", f"""
@@ -476,11 +512,10 @@ env > '{marker}/environment'
 cat > '{marker}/stdin'
 /usr/bin/git init -qb main "$4" && /usr/bin/git -C "$4" remote add origin "https://github.com/$3.git" &&
     echo printed && shift 4 && echo "options: $*" """)
-        self.env["FORGEMAP_CONFIG"] = str(directory / "forgemap.config.json")
+        self.env["FORGEMAP_CONFIG"] = str(config)
         client = self.client(config=False)
         path = self.root / "comGithub/team/app"
-        texts, failed = client.call("clone_repository", repository="github:team/app", history="shallow")
-        self.assertFalse(failed, texts)
+        texts = client.text_only("clone_repository", repository="github:team/app", history="shallow")
         self.assertEqual(json.loads(texts[0]), [{"slug": "github:team/app", "path": str(path)}])
         self.assertIn("printed\noptions: -- --depth=1", texts[1])
         environment = (self.root / "environment").read_text().splitlines()
