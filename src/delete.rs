@@ -97,8 +97,12 @@ pub(crate) fn git_dir(checkout: &Path) -> Result<Identity> {
         checkout,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
     )?;
+    directory_identity(&dir)
+}
+
+pub(crate) fn directory_identity(dir: &Path) -> Result<Identity> {
     let mut number = DefaultHasher::new();
-    same_file::Handle::from_path(&dir)?.hash(&mut number);
+    same_file::Handle::from_path(dir)?.hash(&mut number);
     Ok((number.finish(), fs::metadata(dir)?.created().ok()))
 }
 

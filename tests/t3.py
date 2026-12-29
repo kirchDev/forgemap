@@ -437,6 +437,86 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
     def test_disabled_integration_reports_each_project(self):
         self.check_two_environments(True)
 
+    def intercept_checkout(self, probe, action):
+        # The second forge response precedes T3 preparation. Intercept just one Git read.
+        for marker in ("first", "pending", "pair", "triggered"):
+            (self.home / marker).unlink(missing_ok=True)
+        self.tool("gh", r"""
+if [ -f "$HOME/first" ]; then touch "$HOME/pending"; else touch "$HOME/first"; fi
+github_repo "${2#repos/}"
+""")
+        self.tool("git", r"""
+if [ -f "$HOME/pending" ] && [ ! -f "$HOME/triggered" ]; then
+    if [ "$*" = "rev-parse --path-format=absolute --git-dir --git-common-dir" ]; then
+        touch "$HOME/pair"
+    fi
+    if """ + probe + r"""; then
+        touch "$HOME/triggered"
+        """ + action + r"""
+    fi
+fi
+exec /usr/bin/git "$@"
+""")
+
+    def check_git_refusal(self, probe, action):
+        one, two = self.removal_checkouts("one", "two")
+        before = self.receipts.read_bytes()
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                self.intercept_checkout(probe, action)
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertTrue((self.home / "triggered").is_file())
+                self.assertFalse(path.exists())
+                self.assertEqual(json.loads(out.stdout)["deleted"], True if path == one else [str(two)])
+                self.assert_t3_unchanged(out, before)
+                project = next(p for p, target in self.projects.items() if target == str(path))
+                self.assertIn(f"T3 Code project {project} for {path}: retained", out.stderr)
+
+    def test_failed_checkout_root_keeps_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ] && [ "$*" = "rev-parse --show-toplevel" ]', "exit 128")
+
+    def test_different_checkout_root_keeps_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ] && [ "$*" = "rev-parse --show-toplevel" ]',
+                               'echo "$HOME"; exit 0')
+
+    def test_empty_git_directories_keep_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ]', "exit 0")
+
+    def test_redirected_git_directories_keep_project(self):
+        other = self.repo("other")
+        self.env["OTHER"] = str(other)
+        self.check_git_refusal('[ -f "$HOME/pair" ]', 'exec /usr/bin/git -C "$OTHER" "$@"')
+
+    def test_incomplete_git_directories_keep_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ]', 'echo "$PWD/.git"; exit 0')
+
+    def test_distinct_worktree_directories_keep_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ]', 'echo "$PWD/.git"; echo "$HOME"; exit 0')
+
+    def test_separate_git_directory_allows_removal(self):
+        one, two = self.removal_checkouts("one", "two")
+        # Git lists the external metadata directory as the worktree. Supply the actual
+        # root to the local deletion gate, leaving every rev-parse to real Git.
+        self.tool("git", r"""
+if [ "$*" = "worktree list --porcelain -z" ]; then
+    printf 'worktree %s\0HEAD %s\0branch refs/heads/main\0\0' "$PWD" "$(/usr/bin/git rev-parse HEAD)"
+    exit 0
+fi
+exec /usr/bin/git "$@"
+""")
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                directory = self.home / (path.name + " metadata")
+                self.git(path, "init", "-q", "--separate-git-dir", directory)
+                self.assertTrue((path / ".git").is_file())
+                project = next(p for p, target in self.projects.items() if target == str(path))
+                self.log.write_text("")
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(self.removals(), ["project remove " + project], out.stderr)
+        self.assertEqual(json.loads(self.receipts.read_text()), [])
+
     def test_delete_uses_only_the_receipt_uuid_after_two_independent_empty_checks(self):
         [repo] = self.removal_checkouts("tool")
         [project] = self.projects

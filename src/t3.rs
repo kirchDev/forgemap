@@ -1,7 +1,7 @@
 use crate::{
     color::Mark,
     config::{Loaded, T3Code},
-    delete::{Identity, git_dir},
+    delete::{Identity, directory_identity, git_dir},
     git,
     output::printable,
     platform, update_files,
@@ -497,6 +497,34 @@ impl Removal {
     }
 }
 
+fn verify_checkout(path: &Path, identity: Identity) -> Result<()> {
+    ensure!(platform::canonicalize(path)? == path, "checkout changed");
+    let pair = git::checkout_bytes(
+        path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let single = git::checkout_bytes(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    // Paths can contain newlines. Match both complete records to the independently
+    // resolved Git directory, including Git's terminating LF.
+    let bytes = single
+        .strip_suffix(b"\n")
+        .context("missing Git directory")?;
+    let dir = platform::git_path(bytes);
+    ensure!(
+        dir.is_absolute()
+            && dir.is_dir()
+            && pair.strip_prefix(single.as_slice()) == Some(single.as_slice())
+            && directory_identity(&dir)? == identity,
+        "checkout changed"
+    );
+    Ok(())
+}
+
 // Drop the pending action on every exit except completed main checkout removal.
 pub fn before_delete(ctx: &Loaded, path: &Path, identity: Identity) -> impl FnOnce() {
     let path = crate::config::physical(path);
@@ -518,13 +546,7 @@ pub fn before_delete(ctx: &Loaded, path: &Path, identity: Identity) -> impl FnOn
                 "checkout moved"
             );
             ensure!(row.identity == identity, "checkout replaced");
-            ensure!(
-                platform::canonicalize(&path)? == path
-                    && git_dir(&path)? == identity
-                    && !git::is_linked(&path)?
-                    && !git::is_mirror(&path),
-                "checkout changed"
-            );
+            verify_checkout(&path, identity)?;
             Removal::prepare(dir, &row)
         };
         let action = prepare();
