@@ -194,7 +194,7 @@ exec /usr/bin/git "$@" """)
         self.assertEqual(client.request("tools/list")["error"]["code"], -32602)
         self.assertEqual(client.request("initialize")["error"]["code"], -32602)
         for asked, agreed in [("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"),
-                              ("2024-11-05", "2025-11-25"), ("2099-01-01", "2025-11-25")]:
+                              ("2024-11-05", "2025-11-25"), (MODERN, "2025-11-25"), ("2099-01-01", "2025-11-25")]:
             answer = client.initialize(asked)
             self.assertEqual(answer["protocolVersion"], agreed)
             self.assertEqual(answer["capabilities"], {"tools": {}})
@@ -224,11 +224,65 @@ exec /usr/bin/git "$@" """)
         error = client.request("tools/list", _meta={**META, version: "1900-01-01"})["error"]
         self.assertEqual(error["code"], -32022)
         self.assertEqual(error["data"], {"supported": [MODERN], "requested": "1900-01-01"})
-        for meta in ({}, {version: MODERN}, {capabilities: {}}, {version: 1, capabilities: {}}, 7):
+        for meta in (None, {}, {version: MODERN}, {capabilities: {}}, {version: 1, capabilities: {}}, 7):
             error = client.request("server/discover", _meta=meta)["error"]
             self.assertEqual(error["code"], -32602, meta)
         # This version has no ping.
         self.assertEqual(client.request("ping", _meta=META)["error"]["code"], -32601)
+        client.close()
+
+    def test_per_request_metadata_and_legacy_handshake_stay_separate(self):
+        client = Client(self, "--config", str(self.config))
+        # A modern request can be the first message. It never establishes a session.
+        tools = client.request("tools/list", _meta=META)["result"]["tools"]
+        info = {"name": "test", "version": "1"}
+        handshake = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": info}
+        self.assertEqual(client.request("initialize", _meta=META, **handshake)["error"]["code"], -32601)
+        self.assertEqual(client.request("tools/list")["error"]["code"], -32602)
+        client.initialize()
+        version, capabilities = META
+        identity = "io.modelcontextprotocol/clientInfo"
+        for meta in ([], {version: None}, {version: MODERN}, {capabilities: {}}, {**META, capabilities: []},
+                     {identity: info}, {**META, identity: {"name": "test"}}):
+            with self.subTest(meta=meta):
+                reply = client.request("tools/call", _meta=meta, name="list_repositories")
+                self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(client.request("tools/list")["result"], {"tools": tools})
+        self.assertEqual(client.request("tools/list", _meta={**META, identity: info})["result"]["tools"], tools)
+        client.close()
+
+    def test_legacy_clients_can_send_null_for_optional_fields(self):
+        client = Client(self, "--config", str(self.config))
+        for version in ("2025-06-18", "2025-11-25"):
+            client.initialize(version)
+            listed = client.request("tools/list")["result"]
+            self.assertEqual(client.request("tools/list", _meta=None, cursor=None)["result"], listed)
+            result = client.request("tools/call", name="list_repositories", _meta={"progressToken": None})
+            self.assertEqual(result["result"]["content"], [{"type": "text", "text": "[]"}])
+            self.assertEqual(client.request("tools/list", _meta={"progressToken": False})["error"]["code"], -32602)
+        client.close()
+
+    def test_task_metadata_is_ignored_when_the_server_offers_no_tasks(self):
+        client = self.client()
+        ordinary = client.request("tools/call", name="list_repositories")["result"]
+        self.assertFalse(ordinary["isError"])
+        self.assertEqual(client.request("tools/call", name="list_repositories", task={})["result"], ordinary)
+        # A modern client can advertise support for tasks and still receive ordinary results.
+        _, capabilities = META
+        meta = {**META, capabilities: {"extensions": {"io.modelcontextprotocol/tasks": {}}}}
+        self.assertNotIn("extensions", client.request("server/discover", _meta=meta)["result"]["capabilities"])
+        result = client.request("tools/call", name="list_repositories", _meta=meta)["result"]
+        self.assertEqual((result["resultType"], result["structuredContent"]), ("complete", []))
+        client.close()
+
+    def test_tool_list_has_one_page(self):
+        client = self.client()
+        self.assertEqual(client.request("tools/list", cursor=None, _meta=META)["error"]["code"], -32602)
+        for params in ({}, {"_meta": META}):
+            self.assertNotIn("nextCursor", client.request("tools/list", **params)["result"])
+            # Even an empty string would ask for another page.
+            for cursor in ("", "invented", 0):
+                self.assertEqual(client.request("tools/list", cursor=cursor, **params)["error"]["code"], -32602)
         client.close()
 
     def test_structured_reports_match_the_text_and_fit_the_revision(self):

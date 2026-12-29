@@ -28,6 +28,7 @@ const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 
 const INSTRUCTIONS: &str = "forgemap manages the Git repositories that are cloned on this \
@@ -830,6 +831,11 @@ struct Session<'scope, 'env> {
     next: u64,
 }
 
+/// JSON-RPC allows more, MCP only text and whole numbers for ids and progress tokens.
+fn identifier(value: &Value) -> bool {
+    value.is_string() || value.is_i64() || value.is_u64()
+}
+
 impl Session<'_, '_> {
     fn receive(&mut self, line: &[u8]) {
         let message: Value = match serde_json::from_slice(line) {
@@ -838,10 +844,7 @@ impl Session<'_, '_> {
                 return send_error(None, PARSE_ERROR, &format!("Parse error: {error}"), None);
             }
         };
-        // JSON-RPC allows more, MCP only text and whole numbers.
-        let id = message
-            .get("id")
-            .filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+        let id = message.get("id").filter(|id| identifier(id));
         let invalid = |text| send_error(id, INVALID_REQUEST, text, None);
         if message["jsonrpc"] != "2.0" {
             return invalid("Invalid request: expected one JSON-RPC 2.0 message");
@@ -877,7 +880,31 @@ impl Session<'_, '_> {
 
     fn request(&mut self, id: &Value, method: &str, params: &Map<String, Value>) {
         let refuse = |code, text: &str| send_error(Some(id), code, text, None);
-        if method == "initialize" {
+        let meta = params.get("_meta");
+        let version = meta.and_then(|meta| meta.get(META_VERSION));
+        let capabilities = meta.and_then(|meta| meta.get(META_CAPABILITIES));
+        let client = meta.and_then(|meta| meta.get(META_CLIENT));
+        // Per-request metadata selects the modern protocol even on a connection that
+        // also serves a legacy client. Never turn a malformed modern call into a legacy one.
+        let per_request = version.is_some() || capabilities.is_some() || client.is_some();
+        let modern = per_request
+            || method == "server/discover"
+            || (!self.initialized && !matches!(method, "initialize" | "ping"));
+        // Some legacy clients serialize absent optional fields as null.
+        let supplied = |value: &Value| modern || !value.is_null();
+        if meta.is_some_and(|meta| supplied(meta) && !meta.is_object()) {
+            return refuse(INVALID_PARAMS, "_meta must be an object");
+        }
+        let token = meta
+            .and_then(|meta| meta.get("progressToken"))
+            .filter(|token| supplied(token));
+        if token.is_some_and(|value| !identifier(value)) {
+            return refuse(
+                INVALID_PARAMS,
+                "progressToken must be a string or an integer",
+            );
+        }
+        if method == "initialize" && !modern {
             let Some(wanted) = params.get("protocolVersion").and_then(Value::as_str) else {
                 return refuse(INVALID_PARAMS, "Missing protocolVersion");
             };
@@ -891,10 +918,7 @@ impl Session<'_, '_> {
             });
             return send_result(id, result, false);
         }
-        let meta = params.get("_meta");
-        let version = meta.and_then(|meta| meta.get(META_VERSION));
-        let modern = version.is_some() || !self.initialized || method == "server/discover";
-        if method == "ping" && version.is_none() {
+        if method == "ping" && !modern {
             return send_result(id, json!({}), false);
         }
         if modern {
@@ -907,9 +931,13 @@ impl Session<'_, '_> {
                 let text = "Unsupported protocol version";
                 return send_error(Some(id), UNSUPPORTED_VERSION, text, Some(data));
             }
-            if !meta.is_some_and(|meta| meta[META_CAPABILITIES].is_object()) {
+            if !capabilities.is_some_and(Value::is_object) {
                 let text = format!("Missing _meta field {META_CAPABILITIES}");
                 return refuse(INVALID_PARAMS, &text);
+            }
+            if client.is_some_and(|info| !info["name"].is_string() || !info["version"].is_string())
+            {
+                return refuse(INVALID_PARAMS, "clientInfo needs a name and version");
             }
         }
         // The answers depend only on the version of forgemap.
@@ -927,9 +955,14 @@ impl Session<'_, '_> {
                 "instructions": INSTRUCTIONS,
             })),
             "tools/list" => {
+                // This list fits on one page. No cursor has ever been issued.
+                if params.get("cursor").is_some_and(supplied) {
+                    return refuse(INVALID_PARAMS, "Invalid cursor");
+                }
                 let tools: Vec<_> = TOOLS.iter().map(Tool::describe).collect();
                 cached(json!({"tools": tools}));
             }
+            // Without a tasks capability, MCP 2025-11-25 requires us to ignore task metadata.
             "tools/call" => self.call(id, params, modern),
             _ => refuse(UNKNOWN_METHOD, "Method not found"),
         }
