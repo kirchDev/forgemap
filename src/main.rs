@@ -28,6 +28,7 @@ mod self_update;
 mod self_update_tests;
 mod shell;
 mod stats;
+mod t3;
 mod tags;
 mod tree;
 mod update_check;

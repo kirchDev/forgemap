@@ -334,7 +334,10 @@ pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
 }
 
 /// Temporary output files avoid a full pipe blocking the child before it exits.
-fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::Result<Output> {
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<Output> {
     use std::{
         io::{Read, Seek},
         time::{Duration, Instant},
@@ -1639,7 +1642,7 @@ pub fn clone_batch(
                     if let Some(hooks) = &hooks {
                         hooks.run(ctx, &checkout)?;
                     }
-                    Ok(checkout.repo)
+                    Ok(checkout)
                 });
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
@@ -1661,8 +1664,16 @@ pub fn clone_batch(
     .collect();
     remove_created(unused.into_inner().unwrap());
     clones.sort_by_key(|(i, _)| *i);
+    crate::t3::register(
+        ctx,
+        clones.iter().filter_map(|(_, result)| {
+            let checkout = result.as_ref().ok()?;
+            (!checkout.mirror && (checkout.created || mode != CloneMode::Restore))
+                .then_some(checkout.repo.path.as_path())
+        }),
+    );
     for (index, result) in clones {
-        match result {
+        match result.map(|checkout| checkout.repo) {
             Ok(repo) if crate::output::structured(a) => {
                 results.push(json!({"slug":repo.qualified(),"path":repo.path.to_str()}))
             }
@@ -2157,6 +2168,9 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .into_iter()
         .flatten(),
     );
+    if !dry_run {
+        crate::t3::register(ctx, repos.iter().map(|repo| repo.path.as_path()));
+    }
     results.sort_unstable_by_key(|(i, _, _)| *i);
     let mut report = vec![];
     let mut failed = false;

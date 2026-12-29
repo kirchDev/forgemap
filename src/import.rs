@@ -356,12 +356,17 @@ pub fn run(a: &ArgMatches) -> Result<()> {
     }
     let mut doc = json!({"path":root.to_str(),"type":"forgemap","derived":cfg,"repos":reports});
     doc["derived"]["root"] = json!(root.to_str());
+    let mut moved = std::collections::HashMap::new();
     if flag(a, "fix") {
         let mut applied = vec![];
         // Update origins at their current location before moving any folders.
         fixes.sort_by_key(|fix| matches!(fix, Fix::Move(..)));
         for fix in &fixes {
             if fix.apply(&root)? {
+                if let Fix::Move(from, to) = fix {
+                    crate::t3::moved(&configured, from, to);
+                    moved.insert(*from, to.as_path());
+                }
                 applied.push(fix.report());
             }
         }
@@ -414,5 +419,12 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         }
         config::save_derived(&cfg, &out, flag(a, "force"), true)?;
     }
+    let paths = repos.iter().map(|repo| {
+        moved
+            .get(repo.path.as_path())
+            .copied()
+            .unwrap_or(&repo.path)
+    });
+    crate::t3::register(&configured, paths.filter(|path| path.join(".git").exists()));
     Ok(())
 }

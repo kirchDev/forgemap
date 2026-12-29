@@ -52,7 +52,7 @@ struct Evaluation {
 
 /// Tells a folder from a later one at the same path. The number of a deleted folder can
 /// return, so the time of its creation counts too, where the file system has one.
-type Identity = (u64, Option<SystemTime>);
+pub(crate) type Identity = (u64, Option<SystemTime>);
 
 /// A removal that ended after some worktrees were gone.
 #[derive(Debug)]
@@ -92,7 +92,7 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-fn git_dir(checkout: &Path) -> Result<Identity> {
+pub(crate) fn git_dir(checkout: &Path) -> Result<Identity> {
     let dir = checkout_path(
         checkout,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
@@ -510,6 +510,7 @@ impl Evaluation {
                     path.display()
                 )
             })?;
+            crate::t3::deleted(ctx, path, last.git_dir);
             Ok(true)
         };
         for removed in 0..targets.len() {
