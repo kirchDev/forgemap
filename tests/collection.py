@@ -4375,7 +4375,12 @@ case "$1 $2" in
     "repo list") cat "$HOME/page$8" 2>/dev/null || echo '[]';;
     "repo create") echo "https://git.example:3000/$3";;
     "repo fork") [ "$GITEA_CLI_HTTP_TIMEOUT" = 0 ] || exit 97; cat "$HOME/fork";;
-    "auth status") cat "$HOME/accounts";;
+    "auth status")
+        if [ "$3" = --active ] && ! grep -q '"active": true' "$HOME/accounts"; then
+            echo '[]'
+        else
+            cat "$HOME/accounts"
+        fi;;
     "repo clone")
         # gt takes the protocol from the argument or its settings, and the address from the server.
         case "$3" in
@@ -4446,6 +4451,19 @@ esac""")
         self.assertEqual(self.gitea_calls(), [])
         self.assertTrue(repo.exists())
         self.assertFalse((self.root / "tea/me/new").exists())
+
+    def test_gitea_stops_if_the_version_command_fails_after_printing_a_version(self):
+        self.gitea()
+        self.tool("gt", r"""
+if [ "$1" = --version ]; then
+    printf 'gt version 2.3.0\nbuilt with go1.27.5\n'
+    exit 1
+fi
+echo "$*" >> "$HOME/calls"
+""")
+        failed = self.cli("create", "me/new", "--no-clone", code=1)
+        self.assertIn("gt --version", failed.stderr)
+        self.assertEqual(self.gitea_calls(), [])
 
     def test_gitea_clones_with_every_option_and_never_prompts_in_parallel(self):
         tea = self.gitea()
@@ -4809,6 +4827,48 @@ cat "$HOME/project"
         self.cli("move", cwd=repo)
         self.assertEqual(self.git(tea / "team/tool", "remote", "get-url", "origin"),
                          "https://git.example:3000/team/tool.git")
+
+    def test_gitea_only_verifies_the_active_account_when_supported(self):
+        self.gitea()
+        self.gitea_accounts({"user": "me", "active": True, "verified": False, "error": "expired"})
+        for version, option in (("2.2.0", ""), ("2.3.0-rc1", ""), ("2.3.0", " --active"),
+                                ("2.10.0+5-g9cf7d40", " --active")):
+            with self.subTest(version=version):
+                self.gitea_version(f"gt version {version}\nbuilt with go1.27.5")
+                report = json.loads(self.cli("validate", "--json").stdout)
+                [check] = [row for row in report["checks"] if row["name"] == "gt auth (tea)"]
+                self.assertEqual((check["severity"], check["message"]), ("warn", "expired"))
+                self.assertEqual(self.gitea_calls(), [
+                    f"--no-input auth status{option} --verify --json user,active,verified,error"
+                ])
+
+    def test_gitea_verifies_the_selected_account_even_if_it_is_not_active(self):
+        tea = self.gitea()
+        self.gitea_version("gt version 2.3.0\nbuilt with go1.27.5")
+        self.env["GITEA_CLI_USER"] = "  WORK  "
+        self.gitea_accounts({"user": "work", "active": False, "verified": True})
+        (self.home / "page1").write_text(json.dumps([
+            {"full_name": f"{user}/app", "archived": False} for user in ("work", "me")
+        ]))
+        checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+        self.assertIn("ok", [row["severity"] for row in checks if row["name"] == "gt auth (tea)"])
+        self.assertEqual(self.cli("clone", "--owned", "--list").stdout, "tea:work/app\n")
+        self.gitea_repo("team/app", id=7)
+        self.gitea_repo("work/app")
+        (self.home / "fork").write_text(json.dumps({"full_name": "work/app", "parent": {"id": 7}}))
+        self.assertEqual(self.cli("fork", "team/app").stdout, f"{tea / 'work/app'}\n")
+        auth = [call for call in self.gitea_calls() if "auth status" in call]
+        self.assertEqual(auth, ["--no-input auth status --verify --json user,active,verified,error"] * 3)
+
+        self.gitea_accounts({"user": "work", "active": False, "verified": False, "error": "expired"})
+        self.assertIn("expired", self.cli("clone", "--owned", "--list", code=1).stderr)
+        self.gitea_accounts({"user": "me", "active": True, "verified": True})
+        self.assertIn("GITEA_CLI_USER", self.cli("clone", "--owned", "--list", code=1).stderr)
+        self.gitea_calls()
+        self.env["GITEA_CLI_USER"] = "   "
+        self.assertEqual(self.cli("clone", "--owned", "--list").stdout, "tea:me/app\n")
+        self.assertIn("--no-input auth status --active --verify --json user,active,verified,error",
+                      self.gitea_calls())
 
     def test_gitea_account_and_config(self):
         self.gitea()
