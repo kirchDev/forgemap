@@ -125,6 +125,33 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                               ("Me/tool", "team/created", "team/new", "team/existing", "team/restored")])
         self.assertEqual(self.log.read_text().count("mcp url --json"), 4)
 
+    def test_duplicate_clone_skips_registration_after_hook_failure(self):
+        self.server()
+        self.tool("gh", 'git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git"')
+        collection.Collection.hooks(self, {"host": "github.com", "namespace": "bad",
+                                           "run": ["note", "fail"]})
+        for flags in ([], ["--sequential"]):
+            for prefix in ("", "https://github.com/"):
+                with self.subTest(flags=flags, prefix=prefix):
+                    name = ("serial" if flags else "default") + ("-url" if prefix else "-slug")
+                    failed = "bad/" + name
+                    good = "good/" + name
+                    existing = "bad/existing-" + name
+                    present = self.repo("comGithub/" + existing, "https://github.com/" + existing)
+                    self.log.write_text("")
+                    out = self.cli("clone", failed, prefix + failed, good, existing,
+                                   "--format=json", *flags, code=1)
+                    error, duplicate, new, old = json.loads(out.stdout)
+                    self.assertIn("Hook note failed", error["error"])
+                    self.assertEqual(collection.Collection.noted(self), [name + " fail"])
+                    self.assertEqual(duplicate["path"], str(self.root / "comGithub" / failed))
+                    self.assertEqual(new["path"], str(self.root / "comGithub" / good))
+                    self.assertEqual(old["path"], str(present))
+                    self.assertCountEqual(self.adds(), [new["path"], old["path"]])
+                    self.assertNotIn(duplicate["path"], self.log.read_text())
+                    receipts = json.loads((self.home / ".local/state/forgemap/t3.json").read_text())
+                    self.assertNotIn(duplicate["path"], [row["path"] for row in receipts])
+
     def test_registration_opt_out_for_existing_mcp_clones_and_import_without_config_writes(self):
         self.server()
         existing = self.repo("comGithub/team/tool", "https://github.com/team/tool")
