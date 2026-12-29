@@ -231,8 +231,7 @@ fn register_one(path: &Path, environment: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn moved(ctx: &Loaded, from: &Path, to: &Path) {
-    let report = ctx.cfg.integrations.unwrap_or_default().t3code != T3Code::Enabled(false);
+pub fn moved(from: &Path, to: &Path) {
     let update = || -> Result<()> {
         let dir = state()?;
         if !dir.join("t3.json").try_exists()? {
@@ -247,13 +246,11 @@ pub fn moved(ctx: &Loaded, from: &Path, to: &Path) {
             if row.identity == identity && row.path == from {
                 row.path.clone_from(&to);
                 changed = true;
-                if report {
-                    Mark::Info.say(printable(&format!(
-                        "Checkout moved to {}. Check the folder of T3 Code project {}.",
-                        to.display(),
-                        row.project
-                    )));
-                }
+                Mark::Info.say(printable(&format!(
+                    "Checkout moved to {}. Check the folder of T3 Code project {}.",
+                    to.display(),
+                    row.project
+                )));
             }
         }
         if changed {
@@ -266,10 +263,7 @@ pub fn moved(ctx: &Loaded, from: &Path, to: &Path) {
     }
 }
 
-pub fn deleted(ctx: &Loaded, path: &Path, identity: Identity) {
-    if ctx.cfg.integrations.unwrap_or_default().t3code == T3Code::Enabled(false) {
-        return;
-    }
+pub fn deleted(path: &Path, identity: Identity) {
     // Atomic replacement lets a deletion read the last complete file without
     // acquiring a writer lock or creating any state.
     match state().and_then(|dir| read(&dir)) {

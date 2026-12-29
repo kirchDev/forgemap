@@ -176,7 +176,9 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.log.write_text("")
         self.config.write_text('{"integrations":{"t3code":false}}')
         self.git(old, "remote", "set-url", "origin", "https://github.com/team/new")
-        self.cli("move", "team/old", "--no-remote-check")
+        out = self.cli("move", "team/old", "--no-remote-check")
+        self.assertIn(project.name, out.stderr)
+        self.assertIn(str(old.with_name("new")), out.stderr)
         self.config.write_text("{}")
         self.assertIn(project.name, self.cli("delete", "team/new", "--yes").stderr)
         self.assertEqual(self.log.read_text(), "")
@@ -231,6 +233,30 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.repo("comGithub/team/new", (self.root / "origin").as_uri())
         self.cli("sync")
         self.assertEqual(self.adds(), [str(new)])
+
+    def test_disabled_registration_still_reports_retained_projects(self):
+        self.server()
+        self.tool("gh", 'github_repo "${2#repos/}"')
+        old = self.repo("comGithub/team/old", "https://github.com/team/old")
+        idle = self.repo("comGithub/team/idle", "https://github.com/team/idle")
+        self.cli("clone", "team/old", "team/idle")
+        projects = {p.read_text(): p.name for p in self.home.glob("project-*")}
+        self.log.write_text("")
+        self.config.write_text('{"integrations":{"t3code":false}}')
+
+        self.git(old, "remote", "set-url", "origin", "https://github.com/team/new")
+        moved = self.cli("move", "team/old", "--no-remote-check")
+        deleted = self.cli("delete", "team/new", "--yes")
+        cleaned = self.cli("cleanup", "--yes", "--format=json")
+        self.assertEqual(len(json.loads(cleaned.stdout)["deleted"]), 1)
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual({p.read_text(): p.name for p in self.home.glob("project-*")}, projects)
+        for command, out, path in (("move", moved, old), ("delete", deleted, old),
+                                   ("cleanup", cleaned, idle)):
+            with self.subTest(command=command):
+                expected = projects[str(path)]
+                self.assertIn(expected, out.stderr)
+                self.assertNotIn(expected, out.stdout)
 
     def test_removal_only_reports_receipts_for_deleted_checkouts(self):
         self.server()

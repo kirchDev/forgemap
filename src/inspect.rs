@@ -294,7 +294,7 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if moves::confirm(a)? {
             for p in plans {
                 let (severity, message) =
-                    match p.apply(ctx, false, true, flag(a, "agents"), &mut std::io::stderr()) {
+                    match p.apply(false, true, flag(a, "agents"), &mut std::io::stderr()) {
                         Ok(false) => ("warn", left_frozen(&p)),
                         Ok(true) => (
                             "ok",

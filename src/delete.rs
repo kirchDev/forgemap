@@ -510,7 +510,7 @@ impl Evaluation {
                     path.display()
                 )
             })?;
-            crate::t3::deleted(ctx, path, last.git_dir);
+            crate::t3::deleted(path, last.git_dir);
             Ok(true)
         };
         for removed in 0..targets.len() {

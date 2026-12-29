@@ -226,7 +226,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     }
     let mut done = vec![];
     for (p, row) in plans.into_iter().zip(moves) {
-        if !p.apply(ctx, dry, all, flag(a, "agents"), &mut out)? {
+        if !p.apply(dry, all, flag(a, "agents"), &mut out)? {
             writeln!(
                 out,
                 "{} {}  frozen — not moved by --all",
@@ -277,7 +277,6 @@ impl Plan {
     /// Returns false if the checkout stays because `keep_frozen` is set and it is frozen.
     pub fn apply(
         &self,
-        ctx: &Loaded,
         dry: bool,
         keep_frozen: bool,
         carry_agents: bool,
@@ -326,7 +325,7 @@ impl Plan {
                         to.display()
                     )));
                 }
-                crate::t3::moved(ctx, &previous, to);
+                crate::t3::moved(&previous, to);
             } else {
                 self.update_origin()?;
             }
