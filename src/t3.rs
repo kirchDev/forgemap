@@ -500,9 +500,10 @@ pub fn before_delete(ctx: &Loaded, path: &Path, identity: Identity) -> impl FnOn
         let Some(row) = matching.next() else {
             return Ok(None);
         };
+        let others: std::collections::BTreeSet<_> = matching.map(|r| r.project).collect();
         let prepare = || {
             ensure!(enabled, "integration disabled");
-            ensure!(matching.next().is_none(), "ambiguous receipts");
+            ensure!(others.is_empty(), "ambiguous receipts");
             ensure!(
                 !row.moved && row.path.as_os_str() == path.as_os_str(),
                 "checkout moved"
@@ -518,19 +519,21 @@ pub fn before_delete(ctx: &Loaded, path: &Path, identity: Identity) -> impl FnOn
             Removal::prepare(dir, &row)
         };
         let action = prepare();
-        Ok(Some((row, action)))
+        Ok(Some((row, others, action)))
     });
     move || match pending {
-        Ok(Some((row, action))) => {
+        Ok(Some((row, mut others, action))) => {
             let message = match action {
                 Ok(removal) => removal.remove(&row).unwrap_or_else(|e| e.to_string()),
                 Err(error) => format!("retained ({error})"),
             };
-            Mark::Info.say(printable(&format!(
-                "T3 Code project {} for {}: {message}.",
-                row.project,
-                path.display()
-            )));
+            others.insert(row.project);
+            for project in others {
+                Mark::Info.say(printable(&format!(
+                    "T3 Code project {project} for {}: {message}.",
+                    path.display()
+                )));
+            }
         }
         Ok(None) => (),
         Err(e) => Mark::Warning.say(format!("T3 Code: cannot read receipts: {e}")),

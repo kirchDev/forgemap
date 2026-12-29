@@ -399,6 +399,40 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
     def removals(self):
         return [line for line in self.log.read_text().splitlines() if line.startswith("project remove ")]
 
+    def check_two_environments(self, disabled):
+        one, two = self.removal_checkouts("one", "two")
+        # Give the second server an empty project list, keeping ForgeMap's receipts.
+        for project in self.projects:
+            (self.home / ("project-" + project)).rename(self.home / ("first-" + project))
+        self.descriptor.environment = "local-2"
+        self.cli("clone", "team/one", "team/two")
+        before = self.receipts.read_bytes()
+        rows = json.loads(before)
+        self.log.write_text("")
+        if disabled:
+            self.config.write_text('{"integrations":{"t3code":false}}')
+        reason = "integration disabled" if disabled else "ambiguous receipts"
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                matches = [r for r in rows if r["path"] == str(path)]
+                self.assertCountEqual([r["environment"] for r in matches], ["local-1", "local-2"])
+                projects = {r["project"] for r in matches}
+                self.assertEqual(len(projects), 2)
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.log.read_text(), "")
+                self.assertEqual(self.receipts.read_bytes(), before)
+                for project in projects:
+                    self.assertNotIn(project, out.stdout)
+                    notice = f"T3 Code project {project} for {path}: retained ({reason})."
+                    self.assertEqual(out.stderr.count(notice), 1, out.stderr)
+
+    def test_ambiguous_receipts_report_each_project(self):
+        self.check_two_environments(False)
+
+    def test_disabled_integration_reports_each_project(self):
+        self.check_two_environments(True)
+
     def test_delete_uses_only_the_receipt_uuid_after_two_independent_empty_checks(self):
         [repo] = self.removal_checkouts("tool")
         [project] = self.projects
@@ -500,6 +534,8 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.assertEqual(self.removals(), [], out.stderr)
                 self.assertEqual(self.receipts.read_bytes(), before)
                 self.assertIn("T3 Code project", out.stderr)
+                if case == "duplicate":
+                    self.assertEqual(out.stderr.count(row["project"]), 1)
                 if case in ("badid", "replacement", "relative", "duplicate"):
                     self.assertEqual(self.log.read_text(), "")
                 parent.unlink(missing_ok=True)
