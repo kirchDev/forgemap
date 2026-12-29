@@ -82,12 +82,12 @@ jobs:
           permission-pull-requests: ${{ steps.merge.outputs.pr == '' && 'write' || 'read' }}
       - name: Prepare the release PR, or create the tag and the draft
         id: bumpthis
-        uses: kirchDev/bumpthis@eed2a9529184aa00c9c9586d55875d38a0f526e7 # bumpthis-v0.12.0
+        uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
         with:
           # Raise this tag together with the commit above.
-          version: bumpthis-v0.12.0
+          version: bumpthis-v0.13.1
           command: >-
             ${{ steps.merge.outputs.pr == '' && 'release-pr' || format('release --json --pr {0}', steps.merge.outputs.pr) }}
             --write --github-release-only --github-app-signing 287319172+kirchdev-release
@@ -266,10 +266,10 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -A 'forgemap-release (github.com/kirchDev/forgemap)' \
             "https://crates.io/api/v1/crates/forgemap/${TAG#v}")
           echo "published=$([ "$code" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-      - uses: kirchDev/bumpthis@b806109ffb50784e5f1289496152751d6006de77 # bumpthis-v0.13.0
+      - uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
         if: steps.exists.outputs.published != 'true'
         with:
-          version: bumpthis-v0.13.0
+          version: bumpthis-v0.13.1
           command: --version
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.exists.outputs.published != 'true'
@@ -351,9 +351,9 @@ jobs:
           cp npm/forgemap.mjs "$dir/bin/" && cp LICENSE "$dir/"
           jq -n --argjson c "$common" --argjson d "$deps" \
             '$c + {name: "forgemap", bin: {forgemap: "bin/forgemap.mjs"}, files: ["bin"], optionalDependencies: $d}' > "$dir/package.json"
-      - uses: kirchDev/bumpthis@b806109ffb50784e5f1289496152751d6006de77 # bumpthis-v0.13.0
+      - uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
         with:
-          version: bumpthis-v0.13.0
+          version: bumpthis-v0.13.1
           command: --version
       # Platform packages first: the launcher's optional dependencies must
       # exist by the time anyone can install it. A version already on the
