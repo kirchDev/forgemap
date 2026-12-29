@@ -266,6 +266,11 @@ jobs:
           code=$(curl -s -o /dev/null -w '%{http_code}' -A 'forgemap-release (github.com/kirchDev/forgemap)' \
             "https://crates.io/api/v1/crates/forgemap/${TAG#v}")
           echo "published=$([ "$code" = 200 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - uses: kirchDev/bumpthis@b806109ffb50784e5f1289496152751d6006de77 # bumpthis-v0.13.0
+        if: steps.exists.outputs.published != 'true'
+        with:
+          version: bumpthis-v0.13.0
+          command: --version
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         if: steps.exists.outputs.published != 'true'
         id: auth
@@ -273,7 +278,7 @@ jobs:
         if: steps.exists.outputs.published != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked
+        run: bumpthis publish crates-io --locked --write
 
   npm:
     name: Publish to npm
@@ -346,6 +351,10 @@ jobs:
           cp npm/forgemap.mjs "$dir/bin/" && cp LICENSE "$dir/"
           jq -n --argjson c "$common" --argjson d "$deps" \
             '$c + {name: "forgemap", bin: {forgemap: "bin/forgemap.mjs"}, files: ["bin"], optionalDependencies: $d}' > "$dir/package.json"
+      - uses: kirchDev/bumpthis@b806109ffb50784e5f1289496152751d6006de77 # bumpthis-v0.13.0
+        with:
+          version: bumpthis-v0.13.0
+          command: --version
       # Platform packages first: the launcher's optional dependencies must
       # exist by the time anyone can install it. A version already on the
       # registry (a re-run) is skipped.
@@ -363,7 +372,7 @@ jobs:
               echo "${name}@${version} is already published."
               return
             fi
-            npm publish --provenance --access public --ignore-scripts "./$1"
+            bumpthis publish npm "./$1" --tag latest --provenance --write
           }
           windows=forgemap-win32-x64
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do publish "dist/npm/forgemap-$platform"; done
@@ -383,9 +392,7 @@ jobs:
     needs: [release, assets]
     runs-on: ubuntu-24.04
     # Holds the Release App key and admits only `main`.
-    environment:
-      name: release
-      deployment: false
+    environment: homebrew
     permissions:
       contents: read
     env:
@@ -474,7 +481,7 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/site.yml
-    # Both come from the `production` environment of the called job, which GitHub
+    # Both come from the `docs` environment of the called job, which GitHub
     # fills in only for names the caller passes.
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
