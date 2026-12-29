@@ -52,7 +52,7 @@ struct Evaluation {
 
 /// Tells a folder from a later one at the same path. The number of a deleted folder can
 /// return, so the time of its creation counts too, where the file system has one.
-type Identity = (u64, Option<SystemTime>);
+pub(crate) type Identity = (u64, Option<SystemTime>);
 
 /// A removal that ended after some worktrees were gone.
 #[derive(Debug)]
@@ -92,13 +92,17 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-fn git_dir(checkout: &Path) -> Result<Identity> {
+pub(crate) fn git_dir(checkout: &Path) -> Result<Identity> {
     let dir = checkout_path(
         checkout,
         &["rev-parse", "--path-format=absolute", "--git-dir"],
     )?;
+    directory_identity(&dir)
+}
+
+pub(crate) fn directory_identity(dir: &Path) -> Result<Identity> {
     let mut number = DefaultHasher::new();
-    same_file::Handle::from_path(&dir)?.hash(&mut number);
+    same_file::Handle::from_path(dir)?.hash(&mut number);
     Ok((number.finish(), fs::metadata(dir)?.created().ok()))
 }
 
@@ -487,6 +491,8 @@ impl Evaluation {
         let started = Cell::new(0);
         let remove_next = |removed: usize| -> Result<bool> {
             let path = targets[removed];
+            let finish =
+                (path == &self.repo.path).then(|| crate::t3::before_delete(ctx, path, now.git_dir));
             // The forge and the steps above take time, so check again directly before the
             // removal. A short window remains. Git sees new files, so its part comes after
             // the search for repositories in ignored folders.
@@ -510,6 +516,9 @@ impl Evaluation {
                     path.display()
                 )
             })?;
+            if let Some(finish) = finish {
+                finish();
+            }
             Ok(true)
         };
         for removed in 0..targets.len() {

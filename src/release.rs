@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 const RELEASE_KEY_FILE: &str = include_str!("../minisign.pub");
 
 const API: &str = "https://api.github.com/repos/kirchDev/forgemap";
+const GITHUB_JSON: &str = "application/vnd.github+json";
+const GITHUB_API_VERSION: &str = "2026-03-10";
 const DOWNLOADS: &str = "https://github.com/kirchDev/forgemap/releases/download";
 const TAP: &str = "https://raw.githubusercontent.com/kirchDev/homebrew-tap/main";
 const WINDOWS_PACKAGE: &str = "@kirchdev/forgemap-win32-x64";
@@ -190,18 +192,19 @@ fn get(
 ) -> Result<Vec<u8>, Failure> {
     let hosts = allowed_hosts(url);
     let mut at = url.to_owned();
-    for _ in 0..=MAX_REDIRECTS {
+    let mut versioned = accept == GITHUB_JSON;
+    let mut redirects = 0;
+    while redirects <= MAX_REDIRECTS {
         check_url(&at, &hosts)?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Failure::Network(format!("{at} did not answer in time")));
         }
-        let request = agent
-            .get(&at)
-            .header("Accept", accept)
-            .config()
-            .timeout_global(Some(left))
-            .build();
+        let mut request = agent.get(&at).header("Accept", accept);
+        if versioned {
+            request = request.header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+        }
+        let request = request.config().timeout_global(Some(left)).build();
         let mut response = match request.call() {
             Ok(r) => r,
             Err(ureq::Error::Timeout(_)) => {
@@ -210,6 +213,12 @@ fn get(
             Err(e) => return Err(Failure::Network(format!("{at}: {e}"))),
         };
         let status = response.status().as_u16();
+        // GitHub returns 410 after retiring an API version. Only retry the
+        // original release lookup, once, within the same request deadline.
+        if status == 410 && versioned && redirects == 0 {
+            versioned = false;
+            continue;
+        }
         if (300..400).contains(&status) {
             let location = response
                 .headers()
@@ -217,6 +226,7 @@ fn get(
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| Failure::Network(format!("{at} redirected nowhere")))?;
             at = redirect(&at, location)?;
+            redirects += 1;
             continue;
         }
         return match status {
@@ -288,7 +298,7 @@ pub fn latest_version(source: &str) -> Result<String, Failure> {
     let body = get(
         &agent(),
         &url,
-        "application/vnd.github+json",
+        GITHUB_JSON,
         METADATA_LIMIT,
         Instant::now() + LOOKUP_TIMEOUT,
     )?;

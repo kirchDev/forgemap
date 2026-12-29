@@ -27,6 +27,16 @@ fn collection_workflows() {
 }
 
 #[test]
+fn agent_workflows() {
+    run("agents");
+}
+
+#[test]
 fn mcp_workflows() {
     run("mcp");
+}
+
+#[test]
+fn t3_workflows() {
+    run("t3");
 }

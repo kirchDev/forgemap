@@ -1,6 +1,5 @@
-//! Just enough semver to answer "is this binary behind the latest release" —
-//! the only question asked of it. Build metadata (`+…`) is ignored, as semver
-//! says it must be for precedence.
+//! Semver comparisons for updates and forge CLI features. Build metadata
+//! (`+…`) has no effect on precedence.
 
 use std::cmp::Ordering;
 
@@ -14,6 +13,16 @@ pub struct Version {
 }
 
 impl Version {
+    /// Compare with a stable release, so its prereleases still sort below it.
+    pub fn at_least(&self, major: u64, minor: u64, patch: u64) -> bool {
+        self >= &Self {
+            major,
+            minor,
+            patch,
+            pre: Vec::new(),
+        }
+    }
+
     /// `1.2.3`, `v1.2.3`, `1.2.3-rc.1+build`. `None` for anything else.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();

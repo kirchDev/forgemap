@@ -59,6 +59,9 @@ fn installed_cli() {
 
 enum Reply {
     Body(Vec<u8>),
+    /// GitHub has retired the requested version but still serves its default.
+    RetiredVersion(Vec<u8>),
+    Status(u16),
     /// Announces the whole body and closes the connection half way through it.
     Interrupted(Vec<u8>),
     Redirect(String),
@@ -68,11 +71,17 @@ enum Reply {
 
 type Replies = HashMap<String, Reply>;
 
+#[derive(Default)]
+struct Requests {
+    paths: Vec<String>,
+    github_versions: Vec<(String, String)>,
+}
+
 /// Serves `replies` on loopback until the test process ends and records what was asked for.
-fn serve(replies: Replies) -> (String, Arc<Mutex<Vec<String>>>) {
+fn serve(replies: Replies) -> (String, Arc<Mutex<Requests>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::new(Mutex::new(Requests::default()));
     let log = requests.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -81,10 +90,28 @@ fn serve(replies: Replies) -> (String, Arc<Mutex<Vec<String>>>) {
             let Some(Ok(request)) = lines.next() else {
                 continue;
             };
-            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
             let path = request.split(' ').nth(1).unwrap().to_owned();
+            let mut versioned = false;
+            for line in lines
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+            {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("X-GitHub-Api-Version")
+                {
+                    versioned = true;
+                    log.lock()
+                        .unwrap()
+                        .github_versions
+                        .push((path.clone(), value.trim().to_owned()));
+                }
+            }
             let (status, sent, length) = match replies.get(&path) {
-                Some(Reply::Body(body)) => ("200 OK".into(), &body[..], body.len()),
+                Some(Reply::RetiredVersion(_)) if versioned => ("410 Gone".into(), &[][..], 0),
+                Some(Reply::Body(body) | Reply::RetiredVersion(body)) => {
+                    ("200 OK".into(), &body[..], body.len())
+                }
+                Some(Reply::Status(code)) => (format!("{code} Error"), &[][..], 0),
                 Some(Reply::Interrupted(body)) => {
                     ("200 OK".into(), &body[..body.len() / 2], body.len())
                 }
@@ -95,7 +122,7 @@ fn serve(replies: Replies) -> (String, Arc<Mutex<Vec<String>>>) {
                 }
                 None => ("404 Not Found".into(), &[][..], 0),
             };
-            log.lock().unwrap().push(path);
+            log.lock().unwrap().paths.push(path);
             // A client that refuses a reply may hang up before all of it is written.
             let _ = write!(
                 stream,
@@ -120,6 +147,11 @@ fn download(file: &str) -> String {
     format!("/v{LATEST}/{file}")
 }
 
+fn signing_key() -> KeyPair {
+    // Match the release key even though minisign now defaults to SLH-DSA.
+    KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap()
+}
+
 /// What the release workflow signs and uploads. The defaults are a valid release.
 struct Release {
     key: KeyPair,
@@ -135,7 +167,7 @@ struct Release {
 impl Release {
     fn new() -> Self {
         Self {
-            key: KeyPair::generate_unencrypted_keypair().unwrap(),
+            key: signing_key(),
             program: program(LATEST),
             entry: PROGRAM,
             signed_as: (format!("v{LATEST}"), archive_name()),
@@ -390,7 +422,7 @@ impl Fixture {
             .filter(|n| n != PROGRAM && n != RECEIPT && n != ".forgemap.lock")
             .collect();
         assert!(left.is_empty(), "{case}: {left:?}");
-        let key = KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = signing_key();
         let again = self.run("--print", "http://127.0.0.1:9", &key);
         assert!(again.status.success(), "{case}: {}", stderr(&again));
     }
@@ -448,7 +480,14 @@ fn a_valid_release_replaces_the_standalone_binary() {
     assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
     #[cfg(unix)]
     assert_eq!(fs::metadata(&fixture.binary).unwrap().mode() & 0o777, 0o755);
-    assert_eq!(requests.lock().unwrap().len(), 5);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.paths.len(), 5);
+        assert_eq!(
+            requests.github_versions,
+            [("/releases/latest".to_owned(), "2026-03-10".to_owned())]
+        );
+    }
     // The program that has run the update. The next one deletes it.
     #[cfg(windows)]
     {
@@ -461,6 +500,64 @@ fn a_valid_release_replaces_the_standalone_binary() {
         assert!(output.status.success(), "{}", stderr(&output));
         assert!(fs::read(&old).unwrap() == original);
         assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
+    }
+}
+
+#[test]
+fn a_retired_github_api_version_still_allows_a_signed_update() {
+    let fixture = Fixture::standalone();
+    let release = Release::new();
+    let mut replies = release.publish();
+    let path = "/releases/latest";
+    let Some(Reply::Body(body)) = replies.remove(path) else {
+        unreachable!()
+    };
+    replies.insert(path.into(), Reply::RetiredVersion(body));
+    let (server, requests) = serve(replies);
+    let output = fixture.run("--yes", &server, &release.key);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.paths.len(), 6);
+    assert_eq!(&requests.paths[..2], [path, path]);
+    assert_eq!(
+        requests.github_versions,
+        [(path.to_owned(), "2026-03-10".to_owned())]
+    );
+}
+
+#[test]
+fn only_the_first_github_metadata_410_is_retried() {
+    let latest = "/releases/latest";
+    for (path, code, count) in [
+        (latest.to_owned(), 410, 2),
+        (latest.to_owned(), 400, 1),
+        (latest.to_owned(), 403, 1),
+        (download("SHA256SUMS"), 410, 1),
+        ("/redirected".to_owned(), 410, 1),
+    ] {
+        let fixture = Fixture::standalone();
+        let release = Release::new();
+        let mut replies = release.publish();
+        if path == "/redirected" {
+            replies.insert(latest.into(), Reply::Redirect(path.clone()));
+        }
+        replies.insert(path.clone(), Reply::Status(code));
+        let (server, requests) = serve(replies);
+        let output = fixture.run("--yes", &server, &release.key);
+        assert_eq!(output.status.code(), Some(1), "{path}: {code}");
+        assert!(
+            stderr(&output).contains(&format!("answered {code}")),
+            "{}",
+            stderr(&output)
+        );
+        let calls = requests.lock().unwrap();
+        assert_eq!(
+            calls.paths.iter().filter(|p| **p == path).count(),
+            count,
+            "{path}: {code}"
+        );
+        fixture.assert_untouched(&path);
     }
 }
 
@@ -487,10 +584,7 @@ fn an_unauthentic_release_leaves_the_binary_untouched() {
     let other_key = |file: &str| {
         let mut release = Release::new();
         let mut replies = release.publish();
-        let trusted = std::mem::replace(
-            &mut release.key,
-            KeyPair::generate_unencrypted_keypair().unwrap(),
-        );
+        let trusted = std::mem::replace(&mut release.key, signing_key());
         let forged = release.publish().remove(&download(file)).unwrap();
         replies.insert(download(file), forged);
         (replies, trusted)
@@ -890,7 +984,11 @@ fn each_manager_is_recognised_and_runs_its_own_update() {
         } else {
             "/forgemap/latest"
         };
-        assert_eq!(*requests.lock().unwrap(), [lookup, lookup], "{kind}");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.paths, [lookup, lookup], "{kind}");
+        if kind != "cargo" {
+            assert!(requests.github_versions.is_empty(), "{kind}");
+        }
     }
 }
 
@@ -993,7 +1091,9 @@ fn a_homebrew_install_is_updated_by_brew() {
             "ask=1"
         ]
     );
-    assert_eq!(*requests.lock().unwrap(), [FORMULA_PATH, FORMULA_PATH]);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.paths, [FORMULA_PATH, FORMULA_PATH]);
+    assert!(requests.github_versions.is_empty());
 }
 
 #[cfg(unix)]
@@ -1138,7 +1238,7 @@ fn a_failed_homebrew_update_leaves_the_keg_untouched() {
             "{case}: {}",
             stderr(&output)
         );
-        assert_eq!(*requests.lock().unwrap(), [FORMULA_PATH], "{case}");
+        assert_eq!(requests.lock().unwrap().paths, [FORMULA_PATH], "{case}");
         fixture.assert_untouched(case);
     }
 }
@@ -1197,7 +1297,12 @@ fn other_installs_block_the_update() {
             stderr(&output)
         );
         assert!(
-            !requests.lock().unwrap().iter().any(|r| r.contains("/v")),
+            !requests
+                .lock()
+                .unwrap()
+                .paths
+                .iter()
+                .any(|r| r.contains("/v")),
             "{kind}"
         );
         let original = fs::read(std::env::current_exe().unwrap()).unwrap();
