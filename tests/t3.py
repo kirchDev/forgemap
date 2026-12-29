@@ -3,7 +3,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import shutil
 import threading
+import time
 import unittest
 
 import collection
@@ -28,12 +30,18 @@ class T3(Fixture):
                 if self.path != "/.well-known/t3/environment":
                     self.send_error(404)
                     return
+                if (self.server.home / "changed").is_file():
+                    self.server.environment = "another"
+                if self.server.before_reply:
+                    self.server.before_reply()
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(json.dumps({"environmentId": self.server.environment}).encode())
 
         server = HTTPServer(("127.0.0.1", 0), Descriptor)
+        server.before_reply = None
         server.environment = "local-1"
+        server.home = self.home
         self.descriptor = server
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, args=(0.05,))
@@ -42,16 +50,45 @@ class T3(Fixture):
         self.addCleanup(server.shutdown)
         self.env["T3_URL"] = f"http://127.0.0.1:{server.server_port}/mcp"
         self.tool("t3", r"""
+parent_of() {
+    if command -v cygpath >/dev/null; then dirname "$(cygpath -u "$1")"; else dirname "$1"; fi
+}
 printf '%s\n' "$*" >> "$HOME/t3.log"
 case "$*" in
-    "mcp url --json") printf '{"url":"%s","connect":false}\n' "$T3_URL";;
+    "mcp url --json") [ ! -f "$HOME/stopped" ] || exit 1; printf '{"url":"%s","connect":false}\n' "$T3_URL";;
     "thread list --json --project "*)
         case "$5" in
             *unknown) echo 'Could not load projects: No T3 Code project matches' >&2; exit 1;;
         esac
         for file in "$HOME"/project-*; do
             [ -f "$file" ] || continue
-            if [ "$5" = "${file##*/}" ] || [ "$5" = "$(cat "$file")" ]; then
+            id=${file##*/}
+            [ -z "$UUIDS" ] || id=${id#project-}
+            path=$(cat "$file")
+            if [ "$5" = "$id" ] || [ "$5" = "$path" ]; then
+                if [ -n "$PRECHECK" ] && [ -d "$path" ]; then
+                    case "$path:$5" in
+                        *one:"$id") echo '[{"archived":true}]'; exit 0;;
+                        *two:"$path") exit 1;;
+                    esac
+                fi
+                if [ -n "$PROBE" ] && [ ! -e "$path" ]; then
+                    case "$PROBE:$5" in
+                        archive:"$id") echo '[{"archived":true}]'; exit 0;;
+                        thread:"$path") echo '[{"threadId":"active"}]'; exit 0;;
+                        malformed:"$path") echo '{}'; exit 0;;
+                        warning:"$id") echo "partial list" >&2;;
+                        moved:"$path") exit 1;;
+                        changed:"$path") touch "$HOME/changed";;
+                        stopped:"$path") touch "$HOME/stopped";;
+                        reused:"$path") mkdir "$path";;
+                        parent:"$path") mv "$(parent_of "$path")" "$HOME/previous"; mkdir "$(parent_of "$path")";;
+                        receipt:"$path") echo '{}' > "$HOME/.local/state/forgemap/t3.json";;
+                        swapped:"$path")
+                            file="$HOME/.local/state/forgemap/t3.json"
+                            mv "$file" "$file.old"; cp "$file.old" "$file";;
+                    esac
+                fi
                 echo '[]'; exit 0
             fi
         done
@@ -59,7 +96,12 @@ case "$*" in
         exit 1;;
     "project add "*)
         id=project-$$
-        printf '%s' "$3" > "$HOME/$id"
+        file=$id
+        if [ -n "$UUIDS" ]; then
+            id=$(printf '3100abaa-9280-4320-849b-%012d' "$$")
+            file=project-$id
+        fi
+        printf '%s' "$3" > "$HOME/$file"
         case "$3" in
             *timeout) sleep 60;;
             *ambiguous) echo "Unexpected reply"; exit 0;;
@@ -67,6 +109,21 @@ case "$*" in
             *race) echo "An active project already exists for '$3'." >&2; exit 1;;
         esac
         echo "Added project $id (example) at $3.";;
+    "project remove "*)
+        [ "$#" = 3 ] && [ -f "$HOME/project-$3" ] || exit 2
+        path=$(cat "$HOME/project-$3")
+        [ ! -e "$path" ] && [ -d "$(parent_of "$path")" ] || exit 3
+        [ -z "$(ls -A)" ] && [ "$PWD" != "$HOME" ] || exit 4
+        case "$REPLY" in
+            subagent) echo "ProjectNotEmptyError: Project $3 has threads" >&2; exit 1;;
+            slow) sleep 60;;
+            live) echo "Removed project $3 (example)."; exit 0;;
+            wrong) echo "Removed project other (example)."; exit 0;;
+            odd) echo "done"; exit 0;;
+            transport) echo "network error" >&2; exit 1;;
+        esac
+        rm "$HOME/project-$3"
+        echo "Removed project $3 (example).";;
     *) echo unexpected >> "$HOME/t3.log"; exit 2;;
 esac
 """)
@@ -75,7 +132,7 @@ esac
     def check_calls(self):
         for call in self.log.read_text().splitlines():
             self.assertTrue(call.startswith(("mcp url --json", "thread list --json --project ",
-                                             "project add ")), call)
+                                             "project add ", "project remove ")), call)
             self.assertNotIn("--force", call)
 
     def adds(self):
@@ -315,6 +372,441 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertIn(projects["idle"], out.stderr)
         self.assertNotIn(projects["keep"], out.stderr)
         self.assertEqual(self.log.read_text(), "")
+
+    def removal_checkouts(self, *names):
+        self.server()
+        self.tool("gh", 'github_repo "${2#repos/}"')
+        self.env["UUIDS"] = "1"
+        repos = []
+        # Cleanup visits the oldest commit first. Give each checkout a distinct date.
+        for year, name in enumerate(names, 2016):
+            self.env["GIT_COMMITTER_DATE"] = f"{year}-01-02T03:04:05Z"
+            repos.append(self.repo(f"comGithub/team/{name}", f"https://github.com/team/{name}"))
+        self.cli("clone", *("team/" + name for name in names))
+        self.projects = {p.name.removeprefix("project-"): p.read_text() for p in self.home.glob("project-*")}
+        self.assertCountEqual(self.projects.values(), map(str, repos))
+        self.receipts = self.home / ".local/state/forgemap/t3.json"
+        rows = json.loads(self.receipts.read_bytes())
+        self.assertCountEqual([(r["environment"], r["project"], r["path"]) for r in rows],
+                              [(self.descriptor.environment, project, path)
+                               for project, path in self.projects.items()])
+        self.log.write_text("")
+        return repos
+
+    def assert_t3_unchanged(self, out, before):
+        self.assertEqual(self.receipts.read_bytes(), before)
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual({p.name.removeprefix("project-"): p.read_text() for p in self.home.glob("project-*")}, self.projects)
+        self.assertNotIn("T3 Code project", out.stdout)
+        for project in self.projects:
+            self.assertNotIn(project, out.stdout)
+
+    def removals(self):
+        return [line for line in self.log.read_text().splitlines() if line.startswith("project remove ")]
+
+    def check_two_environments(self, disabled):
+        one, two = self.removal_checkouts("one", "two")
+        # Give the second server an empty project list, keeping ForgeMap's receipts.
+        for project in self.projects:
+            (self.home / ("project-" + project)).rename(self.home / ("first-" + project))
+        self.descriptor.environment = "local-2"
+        self.cli("clone", "team/one", "team/two")
+        before = self.receipts.read_bytes()
+        rows = json.loads(before)
+        self.log.write_text("")
+        if disabled:
+            self.config.write_text('{"integrations":{"t3code":false}}')
+        reason = "integration disabled" if disabled else "ambiguous receipts"
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                matches = [r for r in rows if r["path"] == str(path)]
+                self.assertCountEqual([r["environment"] for r in matches], ["local-1", "local-2"])
+                projects = {r["project"] for r in matches}
+                self.assertEqual(len(projects), 2)
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.log.read_text(), "")
+                self.assertEqual(self.receipts.read_bytes(), before)
+                for project in projects:
+                    self.assertNotIn(project, out.stdout)
+                    notice = f"T3 Code project {project} for {path}: retained ({reason})."
+                    self.assertEqual(out.stderr.count(notice), 1, out.stderr)
+
+    def test_ambiguous_receipts_report_each_project(self):
+        self.check_two_environments(False)
+
+    def test_disabled_integration_reports_each_project(self):
+        self.check_two_environments(True)
+
+    def intercept_checkout(self, probe, action):
+        # The second forge response precedes T3 preparation. Intercept just one Git read.
+        for marker in ("first", "pending", "pair", "triggered"):
+            (self.home / marker).unlink(missing_ok=True)
+        self.tool("gh", r"""
+if [ -f "$HOME/first" ]; then touch "$HOME/pending"; else touch "$HOME/first"; fi
+github_repo "${2#repos/}"
+""")
+        self.tool("git", r"""
+if [ -f "$HOME/pending" ] && [ ! -f "$HOME/triggered" ]; then
+    if [ "$*" = "rev-parse --path-format=absolute --git-dir --git-common-dir" ]; then
+        touch "$HOME/pair"
+    fi
+    if """ + probe + r"""; then
+        touch "$HOME/triggered"
+        """ + action + r"""
+    fi
+fi
+exec /usr/bin/git "$@"
+""")
+
+    def check_git_refusal(self, probe, action):
+        one, two = self.removal_checkouts("one", "two")
+        before = self.receipts.read_bytes()
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                self.intercept_checkout(probe, action)
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertTrue((self.home / "triggered").is_file())
+                self.assertFalse(path.exists())
+                self.assertEqual(json.loads(out.stdout)["deleted"], True if path == one else [str(two)])
+                self.assert_t3_unchanged(out, before)
+                project = next(p for p, target in self.projects.items() if target == str(path))
+                self.assertIn(f"T3 Code project {project} for {path}: retained", out.stderr)
+
+    def test_failed_checkout_root_keeps_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ] && [ "$*" = "rev-parse --show-toplevel" ]', "exit 128")
+
+    def test_different_checkout_root_keeps_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ] && [ "$*" = "rev-parse --show-toplevel" ]',
+                               'echo "$HOME"; exit 0')
+
+    def test_empty_git_directories_keep_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ]', "exit 0")
+
+    def test_redirected_git_directories_keep_project(self):
+        other = self.repo("other")
+        self.env["OTHER"] = str(other)
+        self.check_git_refusal('[ -f "$HOME/pair" ]', 'exec /usr/bin/git -C "$OTHER" "$@"')
+
+    def test_incomplete_git_directories_keep_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ]', 'echo "$PWD/.git"; exit 0')
+
+    def test_distinct_worktree_directories_keep_project(self):
+        self.check_git_refusal('[ -f "$HOME/pair" ]', 'echo "$PWD/.git"; echo "$HOME"; exit 0')
+
+    def test_separate_git_directory_allows_removal(self):
+        one, two = self.removal_checkouts("one", "two")
+        # Git lists the external metadata directory as the worktree. Supply the actual
+        # root to the local deletion gate, leaving every rev-parse to real Git.
+        self.tool("git", r"""
+if [ "$*" = "worktree list --porcelain -z" ]; then
+    printf 'worktree %s\0HEAD %s\0branch refs/heads/main\0\0' "$PWD" "$(/usr/bin/git rev-parse HEAD)"
+    exit 0
+fi
+exec /usr/bin/git "$@"
+""")
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                directory = self.home / (path.name + " metadata")
+                self.git(path, "init", "-q", "--separate-git-dir", directory)
+                self.assertTrue((path / ".git").is_file())
+                project = next(p for p, target in self.projects.items() if target == str(path))
+                self.log.write_text("")
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(self.removals(), ["project remove " + project], out.stderr)
+        self.assertEqual(json.loads(self.receipts.read_text()), [])
+
+    def test_concurrent_registration_in_another_environment_keeps_both_projects(self):
+        one, two = self.removal_checkouts("one", "two")
+        other = T3()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        other.server()
+        other.descriptor.environment = "local-2"
+        other.env.update(UUIDS="1", XDG_STATE_HOME=str(self.home / ".local/state"))
+        other.tool("gh", 'github_repo "${2#repos/}"')
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]), ThreadPoolExecutor(1) as pool:
+                resume = self.home / "resume"
+                resume.unlink(missing_ok=True)
+                self.intercept_checkout('[ -f "$HOME/pair" ]', 'while [ ! -f "$HOME/resume" ]; do sleep 0.05; done')
+                pending = pool.submit(self.cli, *args, "--yes", "--format=json")
+                try:
+                    for _ in range(200):
+                        if (self.home / "triggered").is_file() or pending.done():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue((self.home / "triggered").is_file())
+                    other.cli("clone", "team/" + path.name, cwd=self.root)
+                    before = self.receipts.read_bytes()
+                    rows = [r for r in json.loads(before) if r["path"] == str(path)]
+                    self.assertCountEqual([r["environment"] for r in rows], ["local-1", "local-2"])
+                    self.assertEqual(rows[0]["identity"], rows[1]["identity"])
+                    self.assertNotEqual(rows[0]["project"], rows[1]["project"])
+                finally:
+                    resume.touch()
+                out = pending.result()
+                self.assertFalse(path.exists())
+                self.assertEqual(json.loads(out.stdout)["deleted"], True if path == one else [str(two)])
+                self.assert_t3_unchanged(out, before)
+                for row in rows:
+                    self.assertNotIn(row["project"], out.stdout)
+                    notice = f"T3 Code project {row['project']} for {path}: retained"
+                    self.assertEqual(out.stderr.count(notice), 1, out.stderr)
+
+    def test_receipt_conflict_during_final_checks_reports_only_actual_removals(self):
+        one, two = self.removal_checkouts("one", "two")
+        for args, path, reply in ((("delete", "team/one"), one, 5), (("cleanup",), two, 4)):
+            with self.subTest(command=args[0]):
+                self.log.write_text("")
+                rows = json.loads(self.receipts.read_bytes())
+                row = next(r for r in rows if r["path"] == str(path))
+                other = f"00000000-0000-4000-8000-{reply:012d}"
+                # Match by identity alone, even though the path and environment differ.
+                rows.append(dict(row, project=other, environment="local-2", path=str(self.home)))
+                changed = json.dumps(rows).encode()
+
+                def before_reply():
+                    if self.log.read_text().splitlines().count("mcp url --json") == reply:
+                        self.receipts.write_bytes(changed)
+
+                self.descriptor.before_reply = before_reply
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.receipts.read_bytes(), changed)
+                self.assertEqual(self.removals(), ["project remove " + row["project"]] if reply == 5 else [])
+                status = "removed but receipts changed" if reply == 5 else "retained"
+                self.assertIn(f"T3 Code project {row['project']} for {path}: {status}", out.stderr)
+                self.assertIn(f"T3 Code project {other} for {path}: retained", out.stderr)
+
+    def test_delete_uses_only_the_receipt_uuid_after_two_independent_empty_checks(self):
+        [repo] = self.removal_checkouts("tool")
+        [project] = self.projects
+        out = self.cli("delete", "team/tool", "--yes", "--format=json")
+        self.assertIs(json.loads(out.stdout)["deleted"], True)
+        self.assertFalse(repo.exists())
+        self.assertEqual(self.removals(), ["project remove " + project], out.stderr)
+        self.assertIn(project, out.stderr)
+        self.assertNotIn(project, out.stdout)
+        self.assertFalse((self.home / ("project-" + project)).exists(), out.stderr)
+        self.assertIn(f"T3 Code project {project} for {repo}: removed.", out.stderr)
+        self.assertEqual(json.loads(self.receipts.read_text()), [], out.stderr)
+        before, after = self.log.read_text().split("project remove " + project)
+        for target in (repo, repo.parent, project):
+            self.assertEqual(before.splitlines().count(f"thread list --json --project {target}"), 2)
+        self.assertIn("thread list --json --project " + project, after)
+
+    def test_replaced_receipt_file_prevents_removal_even_with_the_same_contents(self):
+        self.removal_checkouts("tool")
+        self.env["PROBE"] = "swapped"
+        before = self.receipts.read_bytes()
+        out = self.cli("delete", "team/tool", "--yes")
+        self.assertEqual(self.removals(), [], out.stderr)
+        self.assertEqual(self.receipts.read_bytes(), before)
+
+    def test_post_delete_changes_and_failed_probes_keep_projects(self):
+        cases = ("archive", "thread", "warning", "malformed", "moved", "reused", "stopped",
+                 "changed", "parent", "receipt")
+        repos = self.removal_checkouts(*cases)
+        for case, path in zip(cases, repos):
+            with self.subTest(case=case):
+                self.env["PROBE"] = case
+                out = self.cli("delete", "team/" + case, "--yes", "--format=json")
+                self.assertIs(json.loads(out.stdout)["deleted"], True)
+                self.assertIn("T3 Code project", out.stderr)
+                self.assertEqual(self.removals(), [], out.stderr)
+                (self.home / "stopped").unlink(missing_ok=True)
+                (self.home / "changed").unlink(missing_ok=True)
+                self.descriptor.environment = "local-1"
+                if case == "parent":
+                    if path.parent.exists():
+                        path.parent.rmdir()
+                    path.parent.parent.mkdir(exist_ok=True)
+                    (self.home / "previous").rename(path.parent)
+
+    def check_launch_failure(self, change, reason):
+        [repo] = self.removal_checkouts("tool")
+        [project] = self.projects
+        before = self.receipts.read_bytes()
+
+        def before_reply():
+            if self.log.read_text().splitlines().count("mcp url --json") == 4:
+                change(self.tools / ("t3.exe" if collection.WINDOWS else "t3"))
+
+        self.descriptor.before_reply = before_reply
+        out = self.cli("delete", "team/tool", "--yes", "--format=json")
+        self.assertIs(json.loads(out.stdout)["deleted"], True)
+        self.assertFalse(repo.exists())
+        self.assertEqual(len(self.log.read_text().splitlines()), 10, out.stderr)
+        self.assertEqual(self.removals(), [])
+        self.assertEqual(self.receipts.read_bytes(), before)
+        self.assertIn(f"T3 Code project {project} for {repo}: retained ({reason}).", out.stderr)
+        self.assertNotIn("unclear", out.stderr)
+
+    def test_changed_launcher_before_removal_reports_retention(self):
+        def replace(program):
+            original = program.rename(self.home / "original")
+            shutil.copy(original, program)
+
+        self.check_launch_failure(replace, "t3 executable changed")
+
+    @unittest.skipIf(collection.WINDOWS, "Unix executable permissions")
+    def test_cannot_start_removal_reports_retention(self):
+        self.check_launch_failure(lambda program: program.chmod(0o600), "cannot start t3")
+
+    def test_refused_or_unclear_removal_never_retries_or_forgets(self):
+        cases = ("subagent", "wrong", "odd", "transport", "live", "slow")
+        repos = self.removal_checkouts(*cases)
+        before = self.receipts.read_bytes()
+        for case, path in zip(cases, repos):
+            with self.subTest(case=case):
+                self.log.write_text("")
+                self.env["REPLY"] = case
+                out = self.cli("delete", "team/" + case, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertIs(json.loads(out.stdout)["deleted"], True)
+                self.assertEqual(len(self.removals()), 1)
+                self.assertIn("threads" if case == "subagent" else "unclear", out.stderr)
+                self.assertEqual(self.receipts.read_bytes(), before)
+
+    def test_a_recorded_move_does_not_authorize_removal_at_the_new_path(self):
+        [old] = self.removal_checkouts("old")
+        [project] = self.projects
+        self.git(old, "remote", "set-url", "origin", "https://github.com/team/new")
+        self.cli("move", "team/old", "--no-remote-check")
+        # A different project now covers the destination. Both lookups would return [].
+        (self.home / "project-manual").write_text(str(old.with_name("new")))
+        out = self.cli("delete", "team/new", "--yes")
+        self.assertIn(project, out.stderr)
+        self.assertEqual(self.removals(), [], out.stderr)
+
+    def test_ambiguous_coverage_identity_and_environment_retain_projects(self):
+        cases = ("ancestor", "replacement", "unavailable", "different", "relative", "duplicate", "badid")
+        repos = self.removal_checkouts(*cases)
+        for case, path in zip(cases, repos):
+            with self.subTest(case=case):
+                self.log.write_text("")
+                parent = self.home / "project-parent"
+                if case == "ancestor":
+                    parent.write_text(str(path.parent))
+                elif case == "replacement":
+                    path.rename(self.home / "original")
+                    self.repo(path, "https://github.com/team/replacement")
+                elif case == "unavailable":
+                    (self.home / "stopped").touch()
+                elif case == "different":
+                    self.descriptor.environment = "another"
+                elif case == "relative":
+                    self.env["T3CODE_HOME"] = "elsewhere"
+                else:
+                    rows = json.loads(self.receipts.read_text())
+                    row = next(r for r in rows if r["path"] == str(path))
+                    if case == "duplicate":
+                        rows.append(row)
+                    else:
+                        row["project"] = "project-id"
+                    self.receipts.write_text(json.dumps(rows))
+                before = self.receipts.read_bytes()
+                out = self.cli("delete", "team/" + case, "--yes")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.removals(), [], out.stderr)
+                self.assertEqual(self.receipts.read_bytes(), before)
+                self.assertIn("T3 Code project", out.stderr)
+                if case == "duplicate":
+                    self.assertEqual(out.stderr.count(row["project"]), 1)
+                if case in ("badid", "replacement", "relative", "duplicate"):
+                    self.assertEqual(self.log.read_text(), "")
+                parent.unlink(missing_ok=True)
+                (self.home / "stopped").unlink(missing_ok=True)
+                self.env.pop("T3CODE_HOME", None)
+                self.descriptor.environment = "local-1"
+
+    def test_cancel_dry_run_and_disabled_removal_leave_no_t3_calls(self):
+        [path] = self.removal_checkouts("tool")
+        side = self.root / "linked"
+        self.git(path, "worktree", "add", "-qb", "topic", side)
+        self.cli("wt", "remove", "topic", "--yes", cwd=path)
+        self.assertFalse(side.exists())
+        for args in (("delete", "team/tool"), ("cleanup",)):
+            for extra in ([], ["--dry-run"]):
+                self.cli(*args, *extra)
+                self.assertTrue(path.exists())
+        self.config.write_text('{"integrations":{"t3code":false}}')
+        out = self.cli("delete", "team/tool", "--yes")
+        self.assertFalse(path.exists())
+        self.assertIn("disabled", out.stderr)
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_manual_project_and_missing_receipt_give_no_permission_to_remove(self):
+        [repo] = self.removal_checkouts("tool")
+        self.receipts.unlink()
+        self.cli("delete", "team/tool", "--yes")
+        self.assertFalse(repo.exists())
+        self.assertFalse(self.receipts.exists())
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_project_removal_help_explains_how_to_opt_out(self):
+        for command in ("delete", "cleanup"):
+            help_text = " ".join(self.cli(command, "--help").stdout.split())
+            self.assertIn("T3 Code", help_text)
+            self.assertIn("integrations.t3code to false", help_text)
+
+    def test_unavailable_or_nonempty_before_deletion_prevents_removal(self):
+        one, two = self.removal_checkouts("one", "two")
+        self.env["PRECHECK"] = "yes"
+        for path in (one, two):
+            out = self.cli("delete", "team/" + path.name, "--yes")
+            self.assertFalse(path.exists())
+            self.assertIn("retained", out.stderr)
+        self.assertEqual(self.removals(), [])
+
+    def test_partial_cleanup_reports_only_the_removed_main_checkout(self):
+        alpha, beta, gamma = self.removal_checkouts("alpha", "beta", "gamma")
+        side = self.root / "side"
+        self.git(beta, "worktree", "add", "-q", "--detach", side)
+        # New work in beta stops cleanup after Git removes its linked worktree.
+        self.tool("git", """
+if [ "$1 $2" = "worktree remove" ]; then echo work > work; fi
+command -p git "$@"
+""")
+        out = self.cli("cleanup", "--include-worktrees", "--yes", "--format=json", code=1)
+        report = json.loads(out.stdout)
+        self.assertEqual(report["candidates"], [str(alpha), str(beta), str(gamma)])
+        self.assertEqual(report["deleted"], [str(alpha)])
+        self.assertEqual(report["removedWorktrees"], [str(side)])
+        [error] = report["errors"]
+        self.assertEqual(error["path"], str(beta))
+        self.assertIn(f"uncommitted changes in {beta}", error["error"])
+        self.assertFalse(alpha.exists())
+        self.assertFalse(side.exists())
+        self.assertTrue((beta / "work").is_file())
+        self.assertTrue(gamma.is_dir())
+        project = next(p for p, path in self.projects.items() if path == str(alpha))
+        self.assertEqual(self.removals(), ["project remove " + project])
+        self.assertIn(project, out.stderr)
+        self.assertCountEqual([row["path"] for row in json.loads(self.receipts.read_text())],
+                              [str(beta), str(gamma)], out.stderr)
+
+    def test_damaged_receipts_warn_without_blocking_local_removal(self):
+        one, two = self.removal_checkouts("one", "two")
+        self.receipts.write_bytes(b"{")
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]):
+                out = self.cli(*args, "--yes", "--format=json")
+                report = json.loads(out.stdout)
+                if args[0] == "delete":
+                    self.assertIs(report["deleted"], True)
+                    self.assertEqual(report["path"], str(one))
+                else:
+                    self.assertEqual(report["deleted"], [str(two)])
+                self.assertFalse(path.exists())
+                self.assertIn("damaged receipts", out.stderr)
+                self.assertNotIn("T3 Code project", out.stderr)
+                for project in self.projects:
+                    self.assertNotIn(project, out.stderr)
+                self.assert_t3_unchanged(out, b"{")
 
     def test_uncertain_results_never_confer_ownership(self):
         self.server()

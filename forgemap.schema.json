@@ -22,7 +22,7 @@
         "t3code": {
           "enum": ["auto", true, false],
           "default": "auto",
-          "description": "Register checkouts with local T3 Code. Use true to warn when unavailable or false to disable discovery."
+          "description": "Register checkouts with local T3 Code and try to remove empty projects on delete and cleanup. Use true to warn when unavailable or false to disable all T3 calls."
         }
       }
     },

@@ -769,6 +769,11 @@ pub fn dir_exposed(path: &Path) -> io::Result<bool> {
     others_have(&open_dir(path, READ_CONTROL)?, CHANGE, true)
 }
 
+/// Whether this user owns the open file and no other user can change it.
+pub fn is_own_file(file: &File) -> io::Result<bool> {
+    Ok(!file_exposed(file)?)
+}
+
 /// Whether this user owns a directory and no other user can change it.
 pub fn is_own_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
