@@ -321,6 +321,13 @@ pub fn dir_exposed(path: &Path) -> io::Result<bool> {
     Ok(exposed(&path.metadata()?))
 }
 
+/// Whether this user owns the open file and no other user can change it.
+pub fn is_own_file(file: &File) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    Ok(meta.uid() == unsafe { libc::geteuid() } && !exposed(&meta))
+}
+
 /// Whether this user owns a directory and no other user can change it.
 pub fn is_own_dir(path: &Path) -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
