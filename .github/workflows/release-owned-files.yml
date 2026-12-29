@@ -1,8 +1,8 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 
-# Refuses pull requests into `dev` that edit what release-please writes on
-# `main` — the version, the manifest, the changelog. The file list comes from
-# this repo's own release-please config; nothing is listed here.
+# Refuses pull requests into `dev` that edit what bumpthis writes on
+# `main` — the version and the changelog. The file list comes from this repo's
+# own bumpthis.toml; nothing is listed here.
 name: Release-owned files
 
 on:
@@ -23,4 +23,4 @@ permissions:
 jobs:
   release-owned-files:
     name: Release-owned files
-    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@debf50d0adad4eddb0cfa9097cb68f7d3bdfa650 # v0.23.0
+    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@8ea51999402bd580e2e84f8183f79de3edd8cd30 # main, after v0.27.0

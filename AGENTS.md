@@ -51,12 +51,12 @@ Tooling mirrors the kirchDev scaffold (`../scaffold/`) — diff against it befor
 
 - `apps/www` builds forgemap.dev with Nuxt and `@kirchdev/duxt` from `docs/`: its own pnpm root and lockfile, so a root install never pulls in Nuxt. `pnpm generate` there must stay green; it fails on a broken link, so link repository files outside `docs/` by their GitHub URL.
 - Every `:partly` comparison cell needs a short hover note explaining the limitation or condition, verified against the project's documentation or source. Use notes on `:yes` and `:no` only when the mark could otherwise mislead. See the [comparison guidelines](docs/6.contributing/3.website.md#write-comparison-tables).
-- `apps/www/wrangler.jsonc` names the Worker `forgemap-www` and holds **no `routes`**: hostnames, routes, DNS and the `production` environment live in `kirchDev/infrastructure`, which attaches the routes to that name.
+- `apps/www/wrangler.jsonc` names the Worker `forgemap-www` and holds **no `routes`**: hostnames, routes, DNS and the `docs` environment live in `kirchDev/infrastructure`, which attaches the routes to that name.
 - `.github/workflows/site.yml` builds on pull requests and publishes only from `main`, called by `release.yml` after each release or run by hand.
 
 ## Releases and CI
 
-- **`dev` is the integration branch**; `promotion-pr.yml` keeps the `dev → main` PR open. Merge it with a **merge commit, never squash** — release-please needs the individual `feat:`/`fix:` commits.
-- release-please runs on `main` only and coordinates signed archives, npm, crates.io and the Homebrew formula in `kirchDev/homebrew-tap` (`release.yml`, `release-please-config.json`). Keep `.release-please-manifest.json` and `package.json` `version` in sync on a manual bump.
+- **`dev` is the integration branch**; `promotion-pr.yml` keeps the `dev → main` PR open. Merge it with a **merge commit, never squash** — bumpthis needs the individual `feat:`/`fix:` commits.
+- bumpthis runs on `main` only and prepares the release PR (`bumpthis.toml`). Merging it makes `release.yml` create a draft release, sign the archives, publish the draft and then npm, crates.io and the Homebrew formula in `kirchDev/homebrew-tap`. Keep `draft = true`: without it a release is public before its signed files exist. Leave the version in `Cargo.toml`, `Cargo.lock` and `package.json` and the changelog to the release PR.
 - Workflows call pinned reusable workflows from `kirchDev/workflows` (`.github/workflows/`).
 - Dependabot targets **`dev`**, with a 3-day cooldown matching the release-age gate (`.github/dependabot.yml`).
