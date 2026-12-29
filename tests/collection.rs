@@ -30,3 +30,8 @@ fn collection_workflows() {
 fn mcp_workflows() {
     run("mcp");
 }
+
+#[test]
+fn t3_workflows() {
+    run("t3");
+}
