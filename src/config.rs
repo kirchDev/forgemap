@@ -19,6 +19,34 @@ use std::{
 
 pub type Profile = BTreeMap<String, String>;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Value")]
+pub enum T3Code {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(untagged)]
+    Enabled(bool),
+}
+
+impl TryFrom<Value> for T3Code {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(s) if s == "auto" => Ok(Self::Auto),
+            Value::Bool(enabled) => Ok(Self::Enabled(enabled)),
+            _ => Err("integrations.t3code must be auto, true or false"),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Integrations {
+    pub t3code: T3Code,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Worktrees {
     pub dir: PathBuf,
@@ -162,6 +190,8 @@ pub struct Config {
     pub worktrees: Option<Worktrees>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrations: Option<Integrations>,
     pub root: PathBuf,
     pub default_forge: String,
     pub forges: IndexMap<String, Forge>,
@@ -173,6 +203,7 @@ impl Default for Config {
         Self {
             worktrees: None,
             sync: None,
+            integrations: None,
             profiles: BTreeMap::new(),
             allow_unsafe_keys: Profile::new(),
             hooks: Vec::new(),

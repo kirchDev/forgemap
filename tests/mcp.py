@@ -248,6 +248,10 @@ exec /usr/bin/git "$@" """)
         )
         for tool in tools:
             self.assertIs(tool["inputSchema"]["additionalProperties"], False)
+        clone = next(tool["description"] for tool in tools if tool["name"] == "clone_repository")
+        self.assertIn("T3 Code", clone)
+        self.assertIn("integrations.t3code", clone)
+        self.assertIn("existing", clone)
         # Clients load all of this into the context of a model.
         self.assertLess(len(json.dumps(tools)), 10_000)
 

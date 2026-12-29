@@ -244,8 +244,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "clone_repository",
         title: "Clone a repository",
-        about: "Download a repository into its forgemap folder, using the forge's mirror setting. \
-                Changes nothing if it is already cloned. Forgemap clone hooks do not run.",
+        about: "Clone into the layout using the forge's mirror setting. No forgemap hooks. \
+                May add even existing checkouts to local T3 Code unless integrations.t3code is false.",
         command: &["clone", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,

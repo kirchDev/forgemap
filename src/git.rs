@@ -17,7 +17,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -334,7 +334,10 @@ pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
 }
 
 /// Temporary output files avoid a full pipe blocking the child before it exits.
-fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::Result<Output> {
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<Output> {
     use std::{
         io::{Read, Seek},
         time::{Duration, Instant},
@@ -1620,6 +1623,7 @@ pub fn clone_batch(
     let mut results = Vec::new();
     let ssh;
     let unused = std::sync::Mutex::default();
+    let failed_hooks = std::sync::Mutex::new(HashSet::new());
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
@@ -1637,9 +1641,12 @@ pub fn clone_batch(
             .map(|&i| {
                 let result = clone_one(ctx, &slugs[i], a, mode, io).and_then(|checkout| {
                     if let Some(hooks) = &hooks {
-                        hooks.run(ctx, &checkout)?;
+                        hooks.run(ctx, &checkout).inspect_err(|_| {
+                            let path = crate::config::physical(&checkout.repo.path);
+                            failed_hooks.lock().unwrap().insert(path);
+                        })?;
                     }
-                    Ok(checkout.repo)
+                    Ok(checkout)
                 });
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
@@ -1661,8 +1668,21 @@ pub fn clone_batch(
     .collect();
     remove_created(unused.into_inner().unwrap());
     clones.sort_by_key(|(i, _)| *i);
+    // A later argument can find the checkout left by a failed hook and skip hooks.
+    let failed_hooks = failed_hooks.into_inner().unwrap();
+    crate::t3::register(
+        ctx,
+        clones.iter().filter_map(|(_, result)| {
+            let checkout = result.as_ref().ok()?;
+            let path = checkout.repo.path.as_path();
+            if !failed_hooks.is_empty() && failed_hooks.contains(&crate::config::physical(path)) {
+                return None;
+            }
+            (!checkout.mirror && (checkout.created || mode != CloneMode::Restore)).then_some(path)
+        }),
+    );
     for (index, result) in clones {
-        match result {
+        match result.map(|checkout| checkout.repo) {
             Ok(repo) if crate::output::structured(a) => {
                 results.push(json!({"slug":repo.qualified(),"path":repo.path.to_str()}))
             }
@@ -2157,6 +2177,9 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .into_iter()
         .flatten(),
     );
+    if !dry_run {
+        crate::t3::register(ctx, repos.iter().map(|repo| repo.path.as_path()));
+    }
     results.sort_unstable_by_key(|(i, _, _)| *i);
     let mut report = vec![];
     let mut failed = false;
