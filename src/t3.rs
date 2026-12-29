@@ -305,7 +305,7 @@ struct Cli {
 }
 
 impl Cli {
-    fn run(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+    fn start(&self, dir: &Path, args: &[&str]) -> Result<(tempfile::TempDir, git::Captured)> {
         ensure!(
             Handle::from_path(&self.program)? == self.executable,
             "t3 executable changed"
@@ -314,7 +314,13 @@ impl Cli {
         platform::restrict_dir(cwd.path())?;
         let mut command = git::tool(self.program.to_str().context("invalid t3 path")?);
         command.current_dir(platform::private_dir(cwd.path())?);
-        Ok(git::output_within(command.args(args), LIMIT)?)
+        let child = git::Captured::spawn(command.args(args)).context("cannot start t3")?;
+        Ok((cwd, child))
+    }
+
+    fn run(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+        let (_cwd, child) = self.start(dir, args)?;
+        Ok(child.wait(LIMIT)?)
     }
 }
 
@@ -450,14 +456,15 @@ impl Removal {
     }
 
     fn remove(self, row: &Receipt) -> Result<String> {
-        if let Err(e) = self.recheck(row) {
-            return Ok(format!("retained ({e})"));
-        }
         let id = &row.project;
-        let output = self
-            .cli
-            .run(&self.dir, &["project", "remove", id])
-            .context("removal outcome unclear")?;
+        let launch = self
+            .recheck(row)
+            .and_then(|()| self.cli.start(&self.dir, &["project", "remove", id]));
+        let (_cwd, child) = match launch {
+            Ok(started) => started,
+            Err(e) => return Ok(format!("retained ({e})")),
+        };
+        let output = child.wait(LIMIT).context("removal outcome unclear")?;
         if output.status.code() == Some(1)
             && output.stdout.is_empty()
             && String::from_utf8_lossy(&output.stderr)

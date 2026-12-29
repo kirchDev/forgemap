@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import shutil
 import threading
 import unittest
 
@@ -30,11 +31,14 @@ class T3(Fixture):
                     return
                 if (self.server.home / "changed").is_file():
                     self.server.environment = "another"
+                if self.server.before_reply:
+                    self.server.before_reply()
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(json.dumps({"environmentId": self.server.environment}).encode())
 
         server = HTTPServer(("127.0.0.1", 0), Descriptor)
+        server.before_reply = None
         server.environment = "local-1"
         server.home = self.home
         self.descriptor = server
@@ -475,6 +479,36 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                         path.parent.rmdir()
                     path.parent.parent.mkdir(exist_ok=True)
                     (self.home / "previous").rename(path.parent)
+
+    def check_launch_failure(self, change, reason):
+        [repo] = self.removal_checkouts("tool")
+        [project] = self.projects
+        before = self.receipts.read_bytes()
+
+        def before_reply():
+            if self.log.read_text().splitlines().count("mcp url --json") == 4:
+                change(self.tools / ("t3.exe" if collection.WINDOWS else "t3"))
+
+        self.descriptor.before_reply = before_reply
+        out = self.cli("delete", "team/tool", "--yes", "--format=json")
+        self.assertIs(json.loads(out.stdout)["deleted"], True)
+        self.assertFalse(repo.exists())
+        self.assertEqual(len(self.log.read_text().splitlines()), 10, out.stderr)
+        self.assertEqual(self.removals(), [])
+        self.assertEqual(self.receipts.read_bytes(), before)
+        self.assertIn(f"T3 Code project {project} for {repo}: retained ({reason}).", out.stderr)
+        self.assertNotIn("unclear", out.stderr)
+
+    def test_changed_launcher_before_removal_reports_retention(self):
+        def replace(program):
+            original = program.rename(self.home / "original")
+            shutil.copy(original, program)
+
+        self.check_launch_failure(replace, "t3 executable changed")
+
+    @unittest.skipIf(collection.WINDOWS, "Unix executable permissions")
+    def test_cannot_start_removal_reports_retention(self):
+        self.check_launch_failure(lambda program: program.chmod(0o600), "cannot start t3")
 
     def test_refused_or_unclear_removal_never_retries_or_forgets(self):
         cases = ("subagent", "wrong", "odd", "transport", "live", "slow")

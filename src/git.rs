@@ -363,46 +363,68 @@ pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
     output_within(command, std::time::Duration::from_secs(30))
 }
 
-/// Temporary output files avoid a full pipe blocking the child before it exits.
 pub(crate) fn output_within(
     command: &mut Command,
     limit: std::time::Duration,
 ) -> std::io::Result<Output> {
-    use std::{
-        io::{Read, Seek},
-        time::{Duration, Instant},
-    };
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut group = platform::Group::spawn(
-        command
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?),
-    )?;
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        if let Some(s) = group.0.try_wait()? {
-            break s;
-        }
-        if Instant::now() >= deadline {
-            group.kill()?;
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    stdout.rewind()?;
-    stderr.rewind()?;
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    stdout.read_to_end(&mut out)?;
-    stderr.read_to_end(&mut err)?;
-    Ok(Output {
-        status,
-        stdout: out,
-        stderr: err,
-    })
+    Captured::spawn(command)?.wait(limit)
 }
+
+/// Separate launch failures from errors after a command may have taken effect.
+pub(crate) struct Captured {
+    group: platform::Group,
+    stdout: fs::File,
+    stderr: fs::File,
+}
+
+impl Captured {
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        // Temporary files avoid a full pipe blocking the child before it exits.
+        let stdout = tempfile::tempfile()?;
+        let stderr = tempfile::tempfile()?;
+        let group = platform::Group::spawn(
+            command
+                .stdin(Stdio::null())
+                .stdout(stdout.try_clone()?)
+                .stderr(stderr.try_clone()?),
+        )?;
+        Ok(Self {
+            group,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub(crate) fn wait(mut self, limit: std::time::Duration) -> std::io::Result<Output> {
+        use std::{
+            io::{Read, Seek},
+            time::{Duration, Instant},
+        };
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(s) = self.group.0.try_wait()? {
+                break s;
+            }
+            if Instant::now() >= deadline {
+                self.group.kill()?;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        self.stdout.rewind()?;
+        self.stderr.rewind()?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        self.stdout.read_to_end(&mut out)?;
+        self.stderr.read_to_end(&mut err)?;
+        Ok(Output {
+            status,
+            stdout: out,
+            stderr: err,
+        })
+    }
+}
+
 /// What a forge says about a repository.
 pub struct Remote {
     pub path: String,
