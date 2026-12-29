@@ -11,6 +11,7 @@ use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Output,
@@ -156,6 +157,43 @@ struct Receipt {
     // Move follows the checkout for reporting, but cannot move the T3 project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     moved: bool,
+}
+
+impl Receipt {
+    fn matches(&self, path: &Path, identity: Identity) -> bool {
+        self.path == path || self.identity == identity
+    }
+}
+
+struct Selection {
+    row: Receipt,
+    others: BTreeSet<String>,
+}
+
+impl Selection {
+    // Registration can finish between the initial lookup and taking the lock.
+    // New matches can only veto removal, never replace the original receipt.
+    fn verify(&mut self, dir: &Path) -> Result<Vec<Receipt>> {
+        let rows = read(dir)?;
+        let row = &self.row;
+        let mut found = false;
+        for current in &rows {
+            if current.matches(&row.path, row.identity)
+                || (current.environment == row.environment && current.project == row.project)
+            {
+                if !found && current == row && current.path.as_os_str() == row.path.as_os_str() {
+                    found = true;
+                } else {
+                    self.others.insert(current.project.clone());
+                }
+            }
+        }
+        ensure!(
+            found && self.others.is_empty(),
+            "receipt changed or ambiguous"
+        );
+        Ok(rows)
+    }
 }
 
 fn state() -> Result<PathBuf> {
@@ -360,7 +398,8 @@ impl Removal {
         Ok(())
     }
 
-    fn check(&self, row: &Receipt) -> Result<()> {
+    fn check(&self, selection: &mut Selection) -> Result<()> {
+        let row = &selection.row;
         let parent = row.path.parent().context("missing parent")?;
         self.threads(&row.project, false)?;
         self.threads(row.path.to_str().context("invalid checkout path")?, false)?;
@@ -371,11 +410,11 @@ impl Removal {
             platform::canonicalize(parent)? == parent && Handle::from_path(parent)? == self.parent,
             "checkout parent changed"
         );
-        self.unchanged(row)?;
+        self.unchanged(selection)?;
         Ok(())
     }
 
-    fn unchanged(&self, row: &Receipt) -> Result<Vec<Receipt>> {
+    fn unchanged(&self, selection: &mut Selection) -> Result<Vec<Receipt>> {
         ensure!(
             platform::is_own_dir(&self.dir)
                 && platform::private_dir(&self.dir)? == self.dir
@@ -383,22 +422,16 @@ impl Removal {
                 && platform::is_own_file(self.receipts.as_file())?,
             "untrusted receipts"
         );
-        let rows = read(&self.dir)?;
+        let rows = selection.verify(&self.dir)?;
         ensure!(
-            Handle::from_path(self.dir.join("t3.json"))? == self.receipts
-                && rows
-                    .iter()
-                    .filter(|r| r.environment == row.environment
-                        && (r.project == row.project
-                            || r.identity == row.identity
-                            || r.path == row.path))
-                    .eq([row]),
+            Handle::from_path(self.dir.join("t3.json"))? == self.receipts,
             "receipt changed or ambiguous"
         );
         Ok(rows)
     }
 
-    fn prepare(dir: PathBuf, row: &Receipt) -> Result<Self> {
+    fn prepare(dir: PathBuf, selection: &mut Selection) -> Result<Self> {
+        let row = &selection.row;
         ensure!(project_uuid(&row.project), "invalid project UUID");
         ensure!(
             env::var_os("T3CODE_HOME").is_none_or(|home| Path::new(&home).is_absolute()),
@@ -413,6 +446,7 @@ impl Removal {
         let receipts = update_files::open_plain(&dir.join("t3.json"), false)
             .context("cannot open receipts")?;
         ensure!(platform::is_own_file(&receipts)?, "untrusted receipts");
+        selection.verify(&dir)?;
         let program = git::executable("t3").context("t3 is not installed")?;
         let program = platform::canonicalize(&program)?;
         let cli = Cli {
@@ -420,7 +454,10 @@ impl Removal {
             program,
         };
         let (id, endpoint) = descriptor(cli.run(&dir, &["mcp", "url", "--json"])?)?;
-        ensure!(id == row.environment, "T3 Code environment changed");
+        ensure!(
+            id == selection.row.environment,
+            "T3 Code environment changed"
+        );
         let removal = Self {
             dir,
             lock: Handle::from_file(lock)?,
@@ -429,7 +466,7 @@ impl Removal {
             cli,
             endpoint,
         };
-        removal.check(row)?;
+        removal.check(selection)?;
         Ok(removal)
     }
 
@@ -448,18 +485,19 @@ impl Removal {
         Ok(())
     }
 
-    fn recheck(&self, row: &Receipt) -> Result<()> {
-        self.absent(row)?;
-        self.server(row)?;
-        self.check(row)?;
-        self.absent(row)
+    fn recheck(&self, selection: &mut Selection) -> Result<()> {
+        self.absent(&selection.row)?;
+        self.unchanged(selection)?;
+        self.server(&selection.row)?;
+        self.check(selection)?;
+        self.absent(&selection.row)
     }
 
-    fn remove(self, row: &Receipt) -> Result<String> {
+    fn remove(self, selection: &mut Selection) -> Result<String> {
+        let checked = self.recheck(selection);
+        let row = &selection.row;
         let id = &row.project;
-        let launch = self
-            .recheck(row)
-            .and_then(|()| self.cli.start(&self.dir, &["project", "remove", id]));
+        let launch = checked.and_then(|()| self.cli.start(&self.dir, &["project", "remove", id]));
         let (_cwd, child) = match launch {
             Ok(started) => started,
             Err(e) => return Ok(format!("retained ({e})")),
@@ -487,9 +525,9 @@ impl Removal {
             .and_then(|()| self.threads(id, true))
             .context("removal outcome unclear")?;
         let mut rows = self
-            .unchanged(row)
+            .unchanged(selection)
             .context("removed but receipts changed")?;
-        rows.retain(|other| other != row);
+        rows.retain(|other| other != &selection.row);
         // Windows cannot replace an open destination. Keep the separate lock through save.
         drop(self.receipts);
         save(&self.dir, &rows).context("removed but could not update receipts")?;
@@ -531,35 +569,44 @@ pub fn before_delete(ctx: &Loaded, path: &Path, identity: Identity) -> impl FnOn
     let enabled = ctx.cfg.integrations.unwrap_or_default().t3code != T3Code::Enabled(false);
     let pending = state().and_then(|dir| {
         let rows = read(&dir)?;
-        let mut matching = rows
-            .into_iter()
-            .filter(|r| r.path == path || r.identity == identity);
+        let mut matching = rows.into_iter().filter(|r| r.matches(&path, identity));
         let Some(row) = matching.next() else {
             return Ok(None);
         };
-        let others: std::collections::BTreeSet<_> = matching.map(|r| r.project).collect();
+        let mut selection = Selection {
+            row,
+            others: matching.map(|r| r.project).collect(),
+        };
         let prepare = || {
             ensure!(enabled, "integration disabled");
-            ensure!(others.is_empty(), "ambiguous receipts");
+            ensure!(selection.others.is_empty(), "ambiguous receipts");
+            let row = &selection.row;
             ensure!(
                 !row.moved && row.path.as_os_str() == path.as_os_str(),
                 "checkout moved"
             );
             ensure!(row.identity == identity, "checkout replaced");
             verify_checkout(&path, identity)?;
-            Removal::prepare(dir, &row)
+            Removal::prepare(dir, &mut selection)
         };
         let action = prepare();
-        Ok(Some((row, others, action)))
+        Ok(Some((selection, action)))
     });
     move || match pending {
-        Ok(Some((row, mut others, action))) => {
+        Ok(Some((mut selection, action))) => {
             let message = match action {
-                Ok(removal) => removal.remove(&row).unwrap_or_else(|e| e.to_string()),
+                Ok(removal) => removal
+                    .remove(&mut selection)
+                    .unwrap_or_else(|e| e.to_string()),
                 Err(error) => format!("retained ({error})"),
             };
-            others.insert(row.project);
-            for project in others {
+            selection.others.insert(selection.row.project.clone());
+            for project in selection.others {
+                let message = if enabled && project != selection.row.project {
+                    "retained (ambiguous receipts)"
+                } else {
+                    &message
+                };
                 Mark::Info.say(printable(&format!(
                     "T3 Code project {project} for {}: {message}.",
                     path.display()

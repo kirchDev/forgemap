@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import shutil
 import threading
+import time
 import unittest
 
 import collection
@@ -516,6 +517,69 @@ exec /usr/bin/git "$@"
                 self.assertTrue(directory.is_dir())
                 self.assertEqual(self.removals(), ["project remove " + project], out.stderr)
         self.assertEqual(json.loads(self.receipts.read_text()), [])
+
+    def test_concurrent_registration_in_another_environment_keeps_both_projects(self):
+        one, two = self.removal_checkouts("one", "two")
+        other = T3()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        other.server()
+        other.descriptor.environment = "local-2"
+        other.env.update(UUIDS="1", XDG_STATE_HOME=str(self.home / ".local/state"))
+        other.tool("gh", 'github_repo "${2#repos/}"')
+        for args, path in ((("delete", "team/one"), one), (("cleanup",), two)):
+            with self.subTest(command=args[0]), ThreadPoolExecutor(1) as pool:
+                resume = self.home / "resume"
+                resume.unlink(missing_ok=True)
+                self.intercept_checkout('[ -f "$HOME/pair" ]', 'while [ ! -f "$HOME/resume" ]; do sleep 0.05; done')
+                pending = pool.submit(self.cli, *args, "--yes", "--format=json")
+                try:
+                    for _ in range(200):
+                        if (self.home / "triggered").is_file() or pending.done():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue((self.home / "triggered").is_file())
+                    other.cli("clone", "team/" + path.name, cwd=self.root)
+                    before = self.receipts.read_bytes()
+                    rows = [r for r in json.loads(before) if r["path"] == str(path)]
+                    self.assertCountEqual([r["environment"] for r in rows], ["local-1", "local-2"])
+                    self.assertEqual(rows[0]["identity"], rows[1]["identity"])
+                    self.assertNotEqual(rows[0]["project"], rows[1]["project"])
+                finally:
+                    resume.touch()
+                out = pending.result()
+                self.assertFalse(path.exists())
+                self.assertEqual(json.loads(out.stdout)["deleted"], True if path == one else [str(two)])
+                self.assert_t3_unchanged(out, before)
+                for row in rows:
+                    self.assertNotIn(row["project"], out.stdout)
+                    notice = f"T3 Code project {row['project']} for {path}: retained"
+                    self.assertEqual(out.stderr.count(notice), 1, out.stderr)
+
+    def test_receipt_conflict_during_final_checks_reports_only_actual_removals(self):
+        one, two = self.removal_checkouts("one", "two")
+        for args, path, reply in ((("delete", "team/one"), one, 5), (("cleanup",), two, 4)):
+            with self.subTest(command=args[0]):
+                self.log.write_text("")
+                rows = json.loads(self.receipts.read_bytes())
+                row = next(r for r in rows if r["path"] == str(path))
+                other = f"00000000-0000-4000-8000-{reply:012d}"
+                # Match by identity alone, even though the path and environment differ.
+                rows.append(dict(row, project=other, environment="local-2", path=str(self.home)))
+                changed = json.dumps(rows).encode()
+
+                def before_reply():
+                    if self.log.read_text().splitlines().count("mcp url --json") == reply:
+                        self.receipts.write_bytes(changed)
+
+                self.descriptor.before_reply = before_reply
+                out = self.cli(*args, "--yes", "--format=json")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.receipts.read_bytes(), changed)
+                self.assertEqual(self.removals(), ["project remove " + row["project"]] if reply == 5 else [])
+                status = "removed but receipts changed" if reply == 5 else "retained"
+                self.assertIn(f"T3 Code project {row['project']} for {path}: {status}", out.stderr)
+                self.assertIn(f"T3 Code project {other} for {path}: retained", out.stderr)
 
     def test_delete_uses_only_the_receipt_uuid_after_two_independent_empty_checks(self):
         [repo] = self.removal_checkouts("tool")
