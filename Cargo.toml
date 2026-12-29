@@ -38,6 +38,7 @@ serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 url = "2"
 yaml-edit = "0.3.6"

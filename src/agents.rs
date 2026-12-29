@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf, is_separator},
 };
 use tempfile::{NamedTempFile, TempPath};
+use toml_edit::Document;
 
 fn plain(path: &Path) -> Result<fs::File> {
     open_plain(path, false)
@@ -214,39 +215,81 @@ fn path_key(path: &Path) -> PathBuf {
     platform::folded(&platform::native(path.to_owned()))
 }
 
-/// Codex resolves an explicit sqlite_home before CODEX_SQLITE_HOME. A setting
-/// can narrow the two locations we already inspect, never authorize a new one.
-fn index_dirs(dir: &Path, config: &str) -> Result<Vec<PathBuf>> {
-    let mut roots = vec![dir.to_owned(), dir.join("sqlite")];
-    let setting = config
-        .lines()
-        .map(str::trim)
-        .take_while(|line| !line.starts_with('['))
-        .filter_map(|line| line.split_once('='))
-        .find(|(key, _)| {
-            matches!(
-                key.trim(),
-                "sqlite_home" | "\"sqlite_home\"" | "'sqlite_home'"
-            )
-        });
-    let selected = if let Some((_, value)) = setting {
-        let (_, path, _) = quoted_path(value.trim_start())
-            .filter(|(_, _, tail)| tail.is_empty() || tail.starts_with('#'))
-            .context("Codex state left in place: cannot determine sqlite_home")?;
-        Some(dir.join(path))
-    } else {
-        env::var_os("CODEX_SQLITE_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(path) = selected {
-        roots.retain(|root| path_key(root) == path_key(&path));
-        ensure!(
-            !roots.is_empty(),
-            "Codex state left in place: sqlite_home must be CODEX_HOME or its sqlite directory"
-        );
+// Compare absolute paths as Codex resolves them, without looking up any
+// directory named by the config or by the environment.
+fn codex_key(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir && path.is_absolute() {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
     }
-    Ok(roots)
+    path_key(&resolved)
+}
+
+// Expand only a leading ~ component. Like Codex, trim repetitions of the
+// first separator, so a different separator still starts a rooted path.
+fn sqlite_path(value: &str) -> Result<PathBuf> {
+    let Some(rest) = value.strip_prefix('~') else {
+        return Ok(value.into());
+    };
+    let suffix = match rest.chars().next() {
+        None => "",
+        Some(c) if is_separator(c) => rest.trim_start_matches(c),
+        _ => return Ok(value.into()),
+    };
+    let base = home()?;
+    ensure!(
+        platform::homes()
+            .iter()
+            .all(|other| codex_key(other) == codex_key(&base)),
+        "Codex state left in place: ambiguous home directory for sqlite_home"
+    );
+    Ok(base.join(suffix))
+}
+
+/// Codex resolves an explicit sqlite_home before CODEX_SQLITE_HOME. Only
+/// return a path built from CODEX_HOME, never one supplied by a setting.
+fn index_dir(dir: &Path, config: &toml_edit::Table) -> Result<PathBuf> {
+    const UNKNOWN: &str = "Codex state left in place: cannot determine sqlite_home";
+    let sqlite = dir.join("sqlite");
+    let selected = if let Some(value) = config.get("sqlite_home") {
+        let value = value
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .context(UNKNOWN)?;
+        Some(dir.join(sqlite_path(value)?))
+    } else if let Some(value) = env::var_os("CODEX_SQLITE_HOME") {
+        let path = value.to_str().context(UNKNOWN)?.trim();
+        if path.is_empty() {
+            None
+        } else {
+            // Codex resolves this against its session directory, which
+            // need not be the directory where forgemap is running.
+            let path = sqlite_path(path)?;
+            ensure!(
+                path.is_absolute(),
+                "Codex state left in place: cannot determine sqlite_home from a relative CODEX_SQLITE_HOME"
+            );
+            Some(path)
+        }
+    } else {
+        None
+    };
+    let Some(path) = selected else {
+        // A linked sqlite directory may hide a separately managed index.
+        directory(&sqlite)?;
+        return Ok(dir.to_owned());
+    };
+    let key = codex_key(&path);
+    [dir.to_owned(), sqlite]
+        .into_iter()
+        .find(|root| codex_key(root) == key)
+        .context(
+            "Codex state left in place: sqlite_home must be CODEX_HOME or its sqlite directory",
+        )
 }
 
 struct Migration<'a> {
@@ -811,7 +854,7 @@ impl Migration<'_> {
     }
     // Keep every matching state index in the same SQLite transaction. Only
     // names generated here enter SQL. File names are bound as parameters.
-    fn open_indexes(&self, folders: Vec<PathBuf>) -> Result<(Connection, Vec<(PathBuf, String)>)> {
+    fn open_indexes(&self, folder: &Path) -> Result<(Connection, Vec<(PathBuf, String)>)> {
         let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_URI
             | if self.dry {
@@ -821,51 +864,49 @@ impl Migration<'_> {
             };
         let mut connection: Option<Connection> = None;
         let mut indexes = vec![];
-        for folder in folders {
-            for file in paths(&folder)? {
-                let name = file.file_name().unwrap().to_string_lossy();
-                if !name
-                    .strip_prefix("state_")
-                    .and_then(|s| s.strip_suffix(".sqlite"))
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-                {
-                    continue;
-                }
-                ensure!(
-                    file.symlink_metadata()?.is_file(),
-                    "Expected a regular Codex index"
-                );
-                // Even a read-only WAL connection can create -shm and -wal files.
-                // Preview a closed index as immutable, never ignore a live journal.
-                for ext in ["sqlite-wal", "sqlite-journal", "sqlite-shm"] {
-                    let sidecar = file.with_extension(ext);
-                    if let Some(meta) = metadata(&sidecar)? {
-                        ensure!(
-                            meta.is_file() && (ext == "sqlite-shm" || meta.len() == 0),
-                            "Codex state left in place: close Codex before moving an index with a live SQLite journal"
-                        );
-                    }
-                }
-                let mut uri = url::Url::from_file_path(&file)
-                    .ok()
-                    .context("Cannot locate Codex index")?;
-                uri.set_query(Some(if self.dry {
-                    "mode=ro&immutable=1"
-                } else {
-                    "mode=rw"
-                }));
-                let schema = if let Some(db) = &connection {
-                    let schema = format!("state{}", indexes.len());
-                    db.execute("ATTACH DATABASE ?1 AS ?2", [uri.as_str(), &schema])?;
-                    schema
-                } else {
-                    let db = Connection::open_with_flags(uri.as_str(), flags)?;
-                    db.busy_timeout(std::time::Duration::from_secs(5))?;
-                    connection = Some(db);
-                    "main".to_owned()
-                };
-                indexes.push((file, schema));
+        for file in paths(folder)? {
+            let name = file.file_name().unwrap().to_string_lossy();
+            if !name
+                .strip_prefix("state_")
+                .and_then(|s| s.strip_suffix(".sqlite"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            {
+                continue;
             }
+            ensure!(
+                file.symlink_metadata()?.is_file(),
+                "Expected a regular Codex index"
+            );
+            // Even a read-only WAL connection can create -shm and -wal files.
+            // Preview a closed index as immutable, never ignore a live journal.
+            for ext in ["sqlite-wal", "sqlite-journal", "sqlite-shm"] {
+                let sidecar = file.with_extension(ext);
+                if let Some(meta) = metadata(&sidecar)? {
+                    ensure!(
+                        meta.is_file() && (ext == "sqlite-shm" || meta.len() == 0),
+                        "Codex state left in place: close Codex before moving an index with a live SQLite journal"
+                    );
+                }
+            }
+            let mut uri = url::Url::from_file_path(&file)
+                .ok()
+                .context("Cannot locate Codex index")?;
+            uri.set_query(Some(if self.dry {
+                "mode=ro&immutable=1"
+            } else {
+                "mode=rw"
+            }));
+            let schema = if let Some(db) = &connection {
+                let schema = format!("state{}", indexes.len());
+                db.execute("ATTACH DATABASE ?1 AS ?2", [uri.as_str(), &schema])?;
+                schema
+            } else {
+                let db = Connection::open_with_flags(uri.as_str(), flags)?;
+                db.busy_timeout(std::time::Duration::from_secs(5))?;
+                connection = Some(db);
+                "main".to_owned()
+            };
+            indexes.push((file, schema));
         }
         Ok((
             connection.map_or_else(Connection::open_in_memory, Ok)?,
@@ -889,9 +930,11 @@ impl Migration<'_> {
         } else {
             String::new()
         };
-        let folders = index_dirs(&dir, &old)?;
+        let document = Document::parse(old.as_str())
+            .context("Codex state left in place: cannot parse config.toml")?;
+        let folder = index_dir(&dir, &document)?;
         let mut histories = self.histories(&dir)?;
-        let (mut db, indexes) = self.open_indexes(folders)?;
+        let (mut db, indexes) = self.open_indexes(&folder)?;
         let tx = db.transaction_with_behavior(if self.dry {
             rusqlite::TransactionBehavior::Deferred
         } else {
