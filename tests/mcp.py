@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -121,6 +122,14 @@ class Client:
     def cancel(self, request):
         self.write({"method": "notifications/cancelled", "params": {"requestId": request}})
 
+    def progress(self, token, value):
+        notice = self.receive()
+        self.test.assertEqual(notice.pop("method"), "notifications/progress")
+        params = notice.pop("params")
+        self.test.assertEqual(notice, {})
+        self.test.assertEqual((params["progressToken"], params["progress"]), (token, value))
+        self.test.assertTrue(params["message"])
+
     def silent(self):
         """Nothing else arrives. A ping proves that the server still answers."""
         self.test.assertEqual(self.request("ping"), {"result": {}})
@@ -164,7 +173,7 @@ class Mcp(collection.Fixture):
         self.tool("gh", f"""
 test "$1 $2" = "repo clone" || exit 9
 echo "$3" >> '{self.root.as_posix()}/started'
-while ! test -e '{self.root.as_posix()}/go'; do sleep 0.05; done
+while ! test -e '{self.root.as_posix()}/go'; do test -d '{self.root.as_posix()}' || exit 1; sleep 0.05; done
 /usr/bin/git init -qb main "$4" && /usr/bin/git -C "$4" remote add origin "https://github.com/$3.git" """)
 
     def started(self):
@@ -880,8 +889,9 @@ exec /usr/bin/git "$@" """)
         client.silent()
         self.assertEqual(self.started(), ["team/a"])
         # An id can be used again only after its answer.
-        client.write({"id": calls[0], "method": "tools/call", "params": {"name": "list_repositories"}})
-        self.assertEqual(client.receive()["error"]["code"], -32600)
+        for method in ("tools/call", "tools/list", "ping"):
+            client.write({"id": calls[0], "method": method, "params": {"name": "list_repositories"}})
+            self.assertEqual(client.receive()["error"]["code"], -32600)
         client.cancel(calls[1])
         client.silent()
         (self.root / "go").touch()
@@ -901,6 +911,109 @@ exec /usr/bin/git "$@" """)
                 answer = client.receive()
                 calls.remove(answer["id"])
                 self.assertFalse(answer["result"]["isError"], answer)
+        client.close()
+
+    def test_progress_is_per_call_and_stops_on_cancellation(self):
+        self.slow_clone()
+        client = self.client()
+        first = client.send("tools/call", name="clone_repository", arguments={"repository": "team/one"},
+                            _meta={**META, "progressToken": 0})
+        client.progress(0, 0)
+        client.progress(0, 1)
+        self.wait_for(self.started)
+        duplicate = client.request("tools/call", name="list_repositories", _meta={"progressToken": 0})
+        self.assertEqual(duplicate["error"]["code"], -32602)
+        second = client.send("tools/call", name="clone_repository", arguments={"repository": "team/two"},
+                             _meta={"progressToken": "other"})
+        client.progress("other", 0)
+        client.cancel(second)
+        client.silent()
+        # Reuse the token immediately and cancel before reading any progress. A queued
+        # notification can already be in flight, but cannot follow the ping reply.
+        early = client.send("tools/call", name="clone_repository", arguments={"repository": "team/three"},
+                            _meta={**META, "progressToken": "other"})
+        client.cancel(early)
+        ping = client.send("ping")
+        reply = client.receive()
+        if reply.get("method") == "notifications/progress":
+            self.assertEqual((reply["params"]["progressToken"], reply["params"]["progress"]), ("other", 0))
+            reply = client.receive()
+        self.assertEqual(reply, {"id": ping, "result": {}})
+        (self.root / "go").touch()
+        answer = client.receive()
+        self.assertEqual(answer["id"], first)
+        self.assertFalse(answer["result"]["isError"])
+        self.assertEqual(self.started(), ["team/one"])
+        # Tokens are free again after the report. A legacy client can opt in too.
+        third = client.send("tools/call", name="list_repositories", _meta={"progressToken": 0})
+        client.progress(0, 0)
+        client.progress(0, 1)
+        self.assertEqual(client.receive()["id"], third)
+        client.close()
+
+    def test_invalid_progress_tokens_start_no_command(self):
+        self.repo("comGithub/team/app")
+        client = self.client()
+        for token in (None, True, 2.5, {}, []):
+            with self.subTest(token=token):
+                reply = client.request("tools/call", name="tag_repository", _meta={**META, "progressToken": token},
+                                       arguments={"repository": "team/app", "action": "add", "tag": "unexpected"})
+                self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(client.report("list_repositories", tag="unexpected"), [])
+        client.close()
+
+    def test_a_full_output_pipe_does_not_hold_up_cancellation(self):
+        self.repo("comGithub/team/app")
+        # A connection held by git grep closes as soon as the process group dies.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            self.env["FIXTURE_PYTHON"] = sys.executable.replace(os.sep, "/")
+            self.tool("git", f"""
+case " $* " in *" grep "*)
+    exec "$FIXTURE_PYTHON" -I -c 'import socket
+socket.create_connection(("127.0.0.1", {listener.getsockname()[1]})).recv(1)' ;;
+esac
+exec /usr/bin/git "$@" """)
+            for stage in (1, 0):
+                with self.subTest(stage=stage):
+                    self.check_blocked_progress(listener, stage)
+
+    def check_blocked_progress(self, listener, stage):
+        paused, resume = threading.Event(), threading.Event()
+
+        class Paused(Client):
+            def read(self):
+                stream = self.process.stdout
+                for _ in range(stage):
+                    self.messages.put(stream.readline())
+                first = stream.read(1)
+                paused.set()
+                resume.wait()
+                self.messages.put(first + stream.readline())
+                super().read()
+
+        client = Paused(self, "--config", str(self.config))
+        self.addCleanup(resume.set)
+        # Stop in the middle of a notification much larger than the pipe.
+        token = "p" * (512 << 10)
+        call = client.send("tools/call", name="search_code", arguments={"pattern": "x"},
+                           _meta={**META, "progressToken": token})
+        self.assertTrue(paused.wait(10))
+        with listener.accept()[0] as search:
+            search.settimeout(5)
+            ping = client.send("ping")
+            client.cancel(call)
+            try:
+                self.assertEqual(search.recv(1), b"")
+            except ConnectionResetError:
+                pass  # A killed process may reset the connection.
+        resume.set()
+        # Only the notification already in flight may finish after cancellation.
+        for value in range(stage + 1):
+            client.progress(token, value)
+        self.assertEqual(client.receive(), {"id": ping, "result": {}})
         client.close()
 
     def test_too_many_calls_are_refused(self):

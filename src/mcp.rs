@@ -17,7 +17,10 @@ use std::{
     io::{self, BufRead, Read, Seek, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Condvar, Mutex},
+    sync::{
+        Condvar, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -653,9 +656,18 @@ fn present(tool: &Tool, out: &Finished, modern: bool) -> Value {
 
 struct Call {
     id: Value,
+    progress_token: Option<Value>,
     change: bool,
     running: bool,
     cancelled: bool,
+}
+
+/// One writer orders all messages. Keep the token and cancellation state in the
+/// call until the writer reaches its last message.
+enum Output {
+    Reply(Value),
+    Progress(u64, u8),
+    Finished(u64, Option<Value>, bool),
 }
 
 struct Server {
@@ -685,33 +697,35 @@ fn send(message: &Value) {
         .and_then(|()| stdout.flush());
 }
 
-fn send_error(id: Option<&Value>, code: i32, message: &str, data: Option<Value>) {
-    let mut error = json!({"code": code, "message": message});
-    if let Some(data) = data {
-        error["data"] = data;
-    }
-    let mut answer = json!({"jsonrpc": "2.0"});
-    // An id that could not be read is left out.
-    if let Some(id) = id {
-        answer["id"] = id.clone();
-    }
-    answer["error"] = error;
-    send(&answer);
-}
-
 fn server_info() -> Value {
     json!({"name": "forgemap", "title": "forgemap", "version": crate::VERSION})
 }
 
-fn send_result(id: &Value, mut result: Value, modern: bool) {
+fn result_message(id: &Value, mut result: Value, modern: bool) -> Value {
     if modern {
         result["resultType"] = json!("complete");
         result["_meta"] = json!({META_SERVER: server_info()});
     }
-    send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 impl Server {
+    /// Only tool calls can still be active when the next request arrives.
+    fn conflict(&self, id: &Value, token: Option<&Value>) -> Option<(i32, &'static str)> {
+        let calls = self.calls.lock().unwrap();
+        if calls.values().any(|call| call.id == *id) {
+            return Some((INVALID_REQUEST, "This id is in use"));
+        }
+        if token.is_some()
+            && calls
+                .values()
+                .any(|call| call.progress_token.as_ref() == token)
+        {
+            return Some((INVALID_PARAMS, "This progressToken is in use"));
+        }
+        None
+    }
+
     /// One change at a time, in the order of the calls, and a few reads next to it.
     fn may_start(calls: &BTreeMap<u64, Call>, number: u64) -> bool {
         if calls[&number].change {
@@ -738,12 +752,59 @@ impl Server {
     /// Cancel one call, or all of them.
     fn cancel(&self, id: Option<&Value>) {
         for call in self.calls.lock().unwrap().values_mut() {
-            call.cancelled |= id.is_none_or(|id| call.id == *id);
+            if id.is_none_or(|id| call.id == *id) {
+                call.cancelled = true;
+                call.progress_token = None;
+            }
         }
         self.changed.notify_all();
     }
 
-    fn execute(&self, number: u64, tool: &Tool, args: Vec<String>) -> Result<Finished> {
+    /// Never wait for the client while supervising a child. Progress is optional.
+    fn progress(&self, output: &SyncSender<Output>, number: u64, progress: u8) {
+        if self.calls.lock().unwrap()[&number].progress_token.is_some() {
+            let _ = output.try_send(Output::Progress(number, progress));
+        }
+    }
+
+    fn write(&self, output: Output) {
+        let reply = match output {
+            Output::Reply(reply) => reply,
+            Output::Progress(number, progress) => {
+                // Check at the head of the queue. Only a message already in flight
+                // can still arrive after cancellation.
+                let token = self.calls.lock().unwrap()[&number].progress_token.clone();
+                let Some(token) = token else { return };
+                let message = if progress == 0 {
+                    "Queued"
+                } else {
+                    "Running forgemap"
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": progress, "message": message},
+                })
+            }
+            Output::Finished(number, result, modern) => {
+                let call = self.calls.lock().unwrap().remove(&number).unwrap();
+                self.changed.notify_all();
+                let Some(result) = result.filter(|_| !call.cancelled) else {
+                    return;
+                };
+                result_message(&call.id, result, modern)
+            }
+        };
+        send(&reply);
+    }
+
+    fn execute(
+        &self,
+        number: u64,
+        tool: &Tool,
+        args: Vec<String>,
+        output: &SyncSender<Output>,
+    ) -> Result<Finished> {
         let end = args
             .iter()
             .position(|arg| arg == "--")
@@ -769,6 +830,7 @@ impl Server {
             .context("Cannot start forgemap. After an update, restart the MCP server")?;
         let minutes = if tool.changes() { 60 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(minutes * 60);
+        self.progress(output, number, 1);
         let size = |file: &File| file.metadata().map_or(0, |meta| meta.len());
         let status = loop {
             if let Some(status) = group.0.try_wait()? {
@@ -794,18 +856,22 @@ impl Server {
         })
     }
 
-    fn work(&self, number: u64, tool: &Tool, args: Vec<String>, modern: bool) {
+    fn work(
+        &self,
+        number: u64,
+        tool: &Tool,
+        args: Vec<String>,
+        modern: bool,
+        output: &SyncSender<Output>,
+    ) {
+        self.progress(output, number, 0);
         let result = self.wait_for_turn(number).then(|| {
-            self.execute(number, tool, args).map_or_else(
+            self.execute(number, tool, args, output).map_or_else(
                 |error| tool_result(vec![error_text(&format!("{error:#}"))], true),
                 |out| present(tool, &out, modern),
             )
         });
-        let call = self.calls.lock().unwrap().remove(&number).unwrap();
-        self.changed.notify_all();
-        if let Some(result) = result.filter(|_| !call.cancelled) {
-            send_result(&call.id, result, modern);
-        }
+        let _ = output.send(Output::Finished(number, result, modern));
     }
 }
 
@@ -827,6 +893,7 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<Option<Vec<u8>>>> {
 struct Session<'scope, 'env> {
     server: &'scope Server,
     scope: &'scope thread::Scope<'scope, 'env>,
+    output: SyncSender<Output>,
     initialized: bool,
     next: u64,
 }
@@ -837,15 +904,35 @@ fn identifier(value: &Value) -> bool {
 }
 
 impl Session<'_, '_> {
+    fn send_error(&self, id: Option<&Value>, code: i32, message: &str, data: Option<Value>) {
+        let mut error = json!({"code": code, "message": message});
+        if let Some(data) = data {
+            error["data"] = data;
+        }
+        let mut answer = json!({"jsonrpc": "2.0"});
+        // An id that could not be read is left out.
+        if let Some(id) = id {
+            answer["id"] = id.clone();
+        }
+        answer["error"] = error;
+        let _ = self.output.send(Output::Reply(answer));
+    }
+
+    fn send_result(&self, id: &Value, result: Value, modern: bool) {
+        let _ = self
+            .output
+            .send(Output::Reply(result_message(id, result, modern)));
+    }
+
     fn receive(&mut self, line: &[u8]) {
         let message: Value = match serde_json::from_slice(line) {
             Ok(message) => message,
             Err(error) => {
-                return send_error(None, PARSE_ERROR, &format!("Parse error: {error}"), None);
+                return self.send_error(None, PARSE_ERROR, &format!("Parse error: {error}"), None);
             }
         };
         let id = message.get("id").filter(|id| identifier(id));
-        let invalid = |text| send_error(id, INVALID_REQUEST, text, None);
+        let invalid = |text| self.send_error(id, INVALID_REQUEST, text, None);
         if message["jsonrpc"] != "2.0" {
             return invalid("Invalid request: expected one JSON-RPC 2.0 message");
         }
@@ -874,12 +961,12 @@ impl Session<'_, '_> {
         };
         match params {
             Some(params) => self.request(id, method, params),
-            None => send_error(Some(id), INVALID_PARAMS, "params must be an object", None),
+            None => self.send_error(Some(id), INVALID_PARAMS, "params must be an object", None),
         }
     }
 
     fn request(&mut self, id: &Value, method: &str, params: &Map<String, Value>) {
-        let refuse = |code, text: &str| send_error(Some(id), code, text, None);
+        let refuse = |code, text: &str| self.send_error(Some(id), code, text, None);
         let meta = params.get("_meta");
         let version = meta.and_then(|meta| meta.get(META_VERSION));
         let capabilities = meta.and_then(|meta| meta.get(META_CAPABILITIES));
@@ -904,6 +991,9 @@ impl Session<'_, '_> {
                 "progressToken must be a string or an integer",
             );
         }
+        if let Some((code, message)) = self.server.conflict(id, token) {
+            return refuse(code, message);
+        }
         if method == "initialize" && !modern {
             let Some(wanted) = params.get("protocolVersion").and_then(Value::as_str) else {
                 return refuse(INVALID_PARAMS, "Missing protocolVersion");
@@ -916,10 +1006,10 @@ impl Session<'_, '_> {
                 "serverInfo": server_info(),
                 "instructions": INSTRUCTIONS,
             });
-            return send_result(id, result, false);
+            return self.send_result(id, result, false);
         }
         if method == "ping" && !modern {
-            return send_result(id, json!({}), false);
+            return self.send_result(id, json!({}), false);
         }
         if modern {
             let Some(version) = version.and_then(Value::as_str) else {
@@ -929,7 +1019,7 @@ impl Session<'_, '_> {
             if version != MODERN {
                 let data = json!({"supported": [MODERN], "requested": error_text(version)});
                 let text = "Unsupported protocol version";
-                return send_error(Some(id), UNSUPPORTED_VERSION, text, Some(data));
+                return self.send_error(Some(id), UNSUPPORTED_VERSION, text, Some(data));
             }
             if !capabilities.is_some_and(Value::is_object) {
                 let text = format!("Missing _meta field {META_CAPABILITIES}");
@@ -946,7 +1036,7 @@ impl Session<'_, '_> {
                 result["ttlMs"] = json!(3_600_000);
                 result["cacheScope"] = json!("public");
             }
-            send_result(id, result, modern);
+            self.send_result(id, result, modern);
         };
         match method {
             "server/discover" => cached(json!({
@@ -963,15 +1053,21 @@ impl Session<'_, '_> {
                 cached(json!({"tools": tools}));
             }
             // Without a tasks capability, MCP 2025-11-25 requires us to ignore task metadata.
-            "tools/call" => self.call(id, params, modern),
+            "tools/call" => self.call(id, params, modern, token),
             _ => refuse(UNKNOWN_METHOD, "Method not found"),
         }
     }
 
-    fn call(&mut self, id: &Value, params: &Map<String, Value>, modern: bool) {
+    fn call(
+        &mut self,
+        id: &Value,
+        params: &Map<String, Value>,
+        modern: bool,
+        token: Option<&Value>,
+    ) {
         let name = params.get("name").and_then(Value::as_str);
         let Some(tool) = TOOLS.iter().find(|tool| Some(tool.name) == name) else {
-            return send_error(Some(id), INVALID_PARAMS, "Unknown tool", None);
+            return self.send_error(Some(id), INVALID_PARAMS, "Unknown tool", None);
         };
         let empty = Map::new();
         let values = match params.get("arguments") {
@@ -979,7 +1075,7 @@ impl Session<'_, '_> {
             Some(values) => values.as_object(),
         };
         let Some(values) = values else {
-            return send_error(
+            return self.send_error(
                 Some(id),
                 INVALID_PARAMS,
                 "arguments must be an object",
@@ -987,33 +1083,34 @@ impl Session<'_, '_> {
             );
         };
         // The model can correct what a tool result says, but may not see a protocol error.
-        let fail = |text: String| send_result(id, tool_result(vec![text], true), modern);
+        let fail = |text: String| self.send_result(id, tool_result(vec![text], true), modern);
         let args = match tool.arguments(values) {
             Ok(args) => args,
             Err(error) => return fail(error_text(&error.to_string())),
         };
         let server = self.server;
         let mut calls = server.calls.lock().unwrap();
-        if calls.values().any(|call| call.id == *id) {
-            return send_error(Some(id), INVALID_REQUEST, "This id is in use", None);
-        }
         if calls.len() >= MAX_CALLS {
+            drop(calls);
             return fail("Too many calls at once. Wait for the others to finish".into());
         }
         let number = self.next;
-        self.next += 1;
         let call = Call {
             id: id.clone(),
+            progress_token: token.cloned(),
             change: tool.changes(),
             running: false,
             cancelled: false,
         };
         calls.insert(number, call);
-        let work = move || server.work(number, tool, args, modern);
+        drop(calls);
+        let output = self.output.clone();
+        let work = move || server.work(number, tool, args, modern, &output);
         if let Err(error) = thread::Builder::new().spawn_scoped(self.scope, work) {
-            calls.remove(&number);
+            server.calls.lock().unwrap().remove(&number);
             fail(format!("Cannot start the call: {error}"));
         }
+        self.next += 1;
     }
 }
 
@@ -1037,9 +1134,17 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         changed: Condvar::new(),
     };
     thread::scope(|scope| {
+        // Room for two progress updates and one result per outstanding call.
+        let (output, messages) = sync_channel(3 * MAX_CALLS);
+        thread::Builder::new().spawn_scoped(scope, || {
+            for message in messages {
+                server.write(message);
+            }
+        })?;
         let mut session = Session {
             server: &server,
             scope,
+            output,
             initialized: false,
             next: 0,
         };
@@ -1049,7 +1154,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
                 Ok(Some(Some(line))) if line.trim_ascii().is_empty() => {}
                 Ok(Some(Some(line))) => session.receive(&line),
                 Ok(Some(None)) => {
-                    send_error(None, INVALID_REQUEST, "The message is too long", None);
+                    session.send_error(None, INVALID_REQUEST, "The message is too long", None);
                 }
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),
