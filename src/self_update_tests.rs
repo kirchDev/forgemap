@@ -120,6 +120,11 @@ fn download(file: &str) -> String {
     format!("/v{LATEST}/{file}")
 }
 
+fn signing_key() -> KeyPair {
+    // Match the release key even though minisign now defaults to SLH-DSA.
+    KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap()
+}
+
 /// What the release workflow signs and uploads. The defaults are a valid release.
 struct Release {
     key: KeyPair,
@@ -135,7 +140,7 @@ struct Release {
 impl Release {
     fn new() -> Self {
         Self {
-            key: KeyPair::generate_unencrypted_keypair().unwrap(),
+            key: signing_key(),
             program: program(LATEST),
             entry: PROGRAM,
             signed_as: (format!("v{LATEST}"), archive_name()),
@@ -390,7 +395,7 @@ impl Fixture {
             .filter(|n| n != PROGRAM && n != RECEIPT && n != ".forgemap.lock")
             .collect();
         assert!(left.is_empty(), "{case}: {left:?}");
-        let key = KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = signing_key();
         let again = self.run("--print", "http://127.0.0.1:9", &key);
         assert!(again.status.success(), "{case}: {}", stderr(&again));
     }
@@ -487,10 +492,7 @@ fn an_unauthentic_release_leaves_the_binary_untouched() {
     let other_key = |file: &str| {
         let mut release = Release::new();
         let mut replies = release.publish();
-        let trusted = std::mem::replace(
-            &mut release.key,
-            KeyPair::generate_unencrypted_keypair().unwrap(),
-        );
+        let trusted = std::mem::replace(&mut release.key, signing_key());
         let forged = release.publish().remove(&download(file)).unwrap();
         replies.insert(download(file), forged);
         (replies, trusted)
