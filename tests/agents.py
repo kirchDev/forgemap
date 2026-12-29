@@ -30,6 +30,18 @@ class AgentMoves(collection.Fixture):
     def move(self, *args):
         return self.cli("move", "team/original", "--agents", "--no-remote-check", *args)
 
+    def test_agents_help_explains_migration_limits(self):
+        for command in ("move", "validate"):
+            for flag in ("-h", "--help"):
+                with self.subTest(command=command, flag=flag):
+                    help_text = " ".join(self.cli(command, flag).stdout.split())
+                    self.assertIn("--agents Try to migrate supported Claude Code and Codex session state", help_text)
+                    self.assertNotIn("resume keeps working", help_text)
+                    if flag == "--help":
+                        self.assertIn("ownership is unclear", help_text)
+                        self.assertIn("paginated Codex history", help_text)
+                        self.assertIn("warns", help_text)
+
     def transcript(self, *entries, name="rollout-local.jsonl"):
         path = self.sessions / name
         path.write_text("".join(json.dumps(entry) + "\n" for entry in entries))

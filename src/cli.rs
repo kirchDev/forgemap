@@ -20,6 +20,15 @@ fn no_hooks() -> Arg {
         "Skip the hooks of your user-level config for new clones",
     )
 }
+fn agent_sessions() -> Arg {
+    let help = "Try to migrate supported Claude Code and Codex session state";
+    flag("agents", help).long_help(format!(
+        "{help}.\n\
+         If ownership is unclear or the checkout has paginated Codex history,\n\
+         forgemap warns and leaves that agent's state in place.\n\
+         The checkout can still move."
+    ))
+}
 fn t3_help(action: &str) -> String {
     format!(
         "With t3 on PATH and T3 Code running locally, {action}\n\
@@ -366,7 +375,7 @@ fn validate() -> Command {
             "fix",
             "Move misplaced checkouts to their local origin's layout path",
         ))
-        .arg(flag("agents", "Carry agent session state when moving a checkout").requires("fix"))
+        .arg(agent_sessions().requires("fix"))
         .arg(flag("yes", "Skip confirmation for layout repairs").requires("fix"))
         .arg(flag("json", "Emit a machine-readable JSON report"))
         .arg(
@@ -608,7 +617,7 @@ fn move_command() -> Command {
 .arg(flag("all","Move every repo whose folder does not match its origin"))
 .arg(flag("remote-check","Ask the forge whether the remote moved, and repoint origin too"))
 .arg(flag("no-remote-check","Disable remote-check").conflicts_with("remote-check"))
-.arg(flag("agents","Carry Claude Code and Codex session state along, so resume keeps working"))
+.arg(agent_sessions())
 .arg(flag("dry-run","Only report what would happen; never prompt or move"))
 .arg(flag("yes","Skip the confirmation for --all"))
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
