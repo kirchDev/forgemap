@@ -17,7 +17,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -1623,6 +1623,7 @@ pub fn clone_batch(
     let mut results = Vec::new();
     let ssh;
     let unused = std::sync::Mutex::default();
+    let failed_hooks = std::sync::Mutex::new(HashSet::new());
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
@@ -1640,7 +1641,10 @@ pub fn clone_batch(
             .map(|&i| {
                 let result = clone_one(ctx, &slugs[i], a, mode, io).and_then(|checkout| {
                     if let Some(hooks) = &hooks {
-                        hooks.run(ctx, &checkout)?;
+                        hooks.run(ctx, &checkout).inspect_err(|_| {
+                            let path = crate::config::physical(&checkout.repo.path);
+                            failed_hooks.lock().unwrap().insert(path);
+                        })?;
                     }
                     Ok(checkout)
                 });
@@ -1664,12 +1668,17 @@ pub fn clone_batch(
     .collect();
     remove_created(unused.into_inner().unwrap());
     clones.sort_by_key(|(i, _)| *i);
+    // A later argument can find the checkout left by a failed hook and skip hooks.
+    let failed_hooks = failed_hooks.into_inner().unwrap();
     crate::t3::register(
         ctx,
         clones.iter().filter_map(|(_, result)| {
             let checkout = result.as_ref().ok()?;
-            (!checkout.mirror && (checkout.created || mode != CloneMode::Restore))
-                .then_some(checkout.repo.path.as_path())
+            let path = checkout.repo.path.as_path();
+            if !failed_hooks.is_empty() && failed_hooks.contains(&crate::config::physical(path)) {
+                return None;
+            }
+            (!checkout.mirror && (checkout.created || mode != CloneMode::Restore)).then_some(path)
         }),
     );
     for (index, result) in clones {
