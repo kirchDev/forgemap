@@ -603,6 +603,84 @@ class AgentMoves(collection.Fixture):
         self.assertIn("exists", self.move().stdout)
         self.assertEqual(self.config.read_text(), before)
 
+    def test_inline_destination_under_projects_keeps_both_trust_settings(self):
+        self.config.write_text(
+            f'[projects]\n{json.dumps(str(self.new))} = {{ trust_level = "untrusted" }}\n'
+            f'[projects.{json.dumps(str(self.old))}] # personal\ntrust_level = "trusted"\n'
+        )
+        self.assert_skipped("exists too")
+
+    def test_dotted_destination_without_a_trust_level_keeps_its_settings(self):
+        self.config.write_text(
+            f'"pro\\u006aects" . {json.dumps(str(self.new))} . details.name = "keep"\n'
+            f'[projects.{json.dumps(str(self.old))}]\ntrust_level = "trusted"\n'
+        )
+        self.assert_skipped("exists too")
+
+    def test_empty_destination_in_an_inline_projects_table_is_preserved(self):
+        self.config.write_text(
+            f"projects = {{ '{self.old}' = {{trust_level='trusted'}}, '{self.new}' = {{}} }}\n"
+        )
+        self.assert_skipped("exists too")
+
+    def test_equivalent_source_keys_do_not_compete_for_a_single_destination(self):
+        self.config.write_text(
+            f"[projects.'{self.old}']\ntrust_level = 'untrusted'\n"
+            f"[projects.'{self.old}/.']\ntrust_level = 'trusted'\n"
+        )
+        self.assert_skipped("ambiguous project path")
+
+    def test_unsupported_project_entry_keeps_the_transcript_and_index_in_place(self):
+        path = self.transcript(self.legacy_root())
+        self.thread(path)
+        self.config.write_text(f"projects.'{self.old}' = 'trusted'\n")
+        self.assert_skipped("unsupported projects", path, self.index)
+
+    def test_project_header_inside_instructions_does_not_trigger_a_config_edit(self):
+        self.config.write_text("instructions = '''\n" + self.config.read_text() + "'''\n")
+        self.assert_skipped("no agent state recorded")
+
+    def assert_project_edit(self, original, expected):
+        self.config.write_bytes(original.encode())
+        self.config.chmod(0o600)
+        mode = self.config.stat().st_mode
+        self.assertIn("config.toml [projects.", self.move("--dry-run").stdout)
+        self.assertEqual(self.config.read_bytes(), original.encode())
+        self.assertIn("config.toml [projects.", self.move().stdout)
+        self.assertEqual(self.config.read_bytes(), expected.encode())
+        self.assertEqual(self.config.stat().st_mode, mode)
+
+    def test_dotted_project_keys_move_without_rewriting_instructions_or_other_tables(self):
+        old, new = json.dumps(str(self.old)), json.dumps(str(self.new))
+        prefix = (f"\ufeffinstructions = '''\r\n[projects.{old}]\r\n[projects.{new}]\r\n'''\r\n"
+                  f"# [projects.{old}]\r\n")
+        suffix = f"\r\n[profile.projects.{old}]\r\ntrust_level='trusted'"
+
+        def settings(first, second):
+            return (f'"pro\\u006aects" . {first} . trust_level = "untrusted"  # keep\r\n'
+                    f"projects.{second}.note = {old}")
+
+        self.assert_project_edit(prefix + settings(f"'{self.old}'", old) + suffix,
+                                 prefix + settings(new, new) + suffix)
+
+    def test_project_header_and_subtable_move_together(self):
+        def config(path):
+            key = json.dumps(str(path))
+            return (f'[projects.{key}.details] # child\nlabel = "retain"\n'
+                    f'[projects.{key}] # root\ntrust_level = "untrusted"\n')
+        self.assert_project_edit(config(self.old), config(self.new))
+
+    def test_inline_project_can_move_alongside_a_conflicting_subdirectory(self):
+        def config(path):
+            return (f"projects = {{ {json.dumps(str(path))} = {{ trust_level = 'untrusted' }}, "
+                    f"'{self.old}/docs' = {{trust_level = 'trusted'}}, '{self.new}/docs' = {{}} }}\n")
+        self.assert_project_edit(config(self.old), config(self.new))
+
+    def test_escaped_control_character_in_a_project_key_stays_escaped(self):
+        def config(path):
+            return f'[projects.{json.dumps(str(path) + "/del" + chr(127))}]\ntrust_level = "untrusted"\n'
+        self.assert_project_edit(config(self.old), config(self.new))
+
     def test_equivalent_quoted_project_table_cannot_override_the_destinations_trust(self):
         before = (f'[projects.{json.dumps(str(self.old))}]\ntrust_level = "trusted"\n'
                   f'["projects" . {json.dumps(str(self.new))}]\ntrust_level = "untrusted"\n')
