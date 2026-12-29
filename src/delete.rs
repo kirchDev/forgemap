@@ -487,6 +487,8 @@ impl Evaluation {
         let started = Cell::new(0);
         let remove_next = |removed: usize| -> Result<bool> {
             let path = targets[removed];
+            let finish =
+                (path == &self.repo.path).then(|| crate::t3::before_delete(ctx, path, now.git_dir));
             // The forge and the steps above take time, so check again directly before the
             // removal. A short window remains. Git sees new files, so its part comes after
             // the search for repositories in ignored folders.
@@ -510,7 +512,9 @@ impl Evaluation {
                     path.display()
                 )
             })?;
-            crate::t3::deleted(path, last.git_dir);
+            if let Some(finish) = finish {
+                finish();
+            }
             Ok(true)
         };
         for removed in 0..targets.len() {

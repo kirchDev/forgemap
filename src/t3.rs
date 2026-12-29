@@ -7,6 +7,7 @@ use crate::{
     platform, update_files,
 };
 use anyhow::{Context, Result, ensure};
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -24,10 +25,17 @@ fn run(args: &[&str]) -> Result<Output> {
 
 fn environment() -> Result<String> {
     ensure!(git::installed("t3"), "t3 is not installed");
-    let output = run(&["mcp", "url", "--json"])?;
+    Ok(descriptor(run(&["mcp", "url", "--json"])?)?.0)
+}
+
+fn descriptor(output: Output) -> Result<(String, url::Url)> {
     ensure!(output.status.success(), "T3 Code is not running");
-    let server: Value = serde_json::from_slice(&output.stdout)?;
-    let mut url = url::Url::parse(server["url"].as_str().context("missing URL")?)?;
+    #[derive(Deserialize)]
+    struct Server {
+        url: String,
+    }
+    let server: Server = serde_json::from_slice(&output.stdout)?;
+    let mut url = url::Url::parse(&server.url)?;
     // Connect can advertise a public tunnel. Never follow it or a redirect.
     ensure!(
         url.username().is_empty()
@@ -55,12 +63,14 @@ fn environment() -> Result<String> {
         .with_config()
         .limit(65536)
         .read_to_vec()?;
-    let descriptor: Value = serde_json::from_slice(&bytes)?;
-    Ok(descriptor["environmentId"]
-        .as_str()
-        .filter(|id| !id.trim().is_empty())
-        .context("missing environment ID")?
-        .to_owned())
+    #[derive(Deserialize)]
+    struct Descriptor {
+        #[serde(rename = "environmentId")]
+        id: String,
+    }
+    let descriptor: Descriptor = serde_json::from_slice(&bytes)?;
+    ensure!(!descriptor.id.trim().is_empty(), "missing environment ID");
+    Ok((descriptor.id, endpoint))
 }
 
 pub fn register<'a>(ctx: &Loaded, paths: impl Iterator<Item = &'a Path>) {
@@ -136,13 +146,16 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 struct Receipt {
     environment: String,
     project: String,
     created: SystemTime,
     path: PathBuf,
     identity: Identity,
+    // Move follows the checkout for reporting, but cannot move the T3 project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    moved: bool,
 }
 
 fn state() -> Result<PathBuf> {
@@ -225,6 +238,7 @@ fn register_one(path: &Path, environment: &str) -> Result<()> {
             created: SystemTime::now(),
             path,
             identity,
+            moved: false,
         });
         save(&dir, &rows)?;
     }
@@ -245,6 +259,7 @@ pub fn moved(from: &Path, to: &Path) {
         for row in &mut rows {
             if row.identity == identity && row.path == from {
                 row.path.clone_from(&to);
+                row.moved = true;
                 changed = true;
                 Mark::Info.say(printable(&format!(
                     "Checkout moved to {}. Check the folder of T3 Code project {}.",
@@ -263,22 +278,261 @@ pub fn moved(from: &Path, to: &Path) {
     }
 }
 
-pub fn deleted(path: &Path, identity: Identity) {
-    // Atomic replacement lets a deletion read the last complete file without
-    // acquiring a writer lock or creating any state.
-    match state().and_then(|dir| read(&dir)) {
-        Ok(rows) => {
-            let path = crate::config::physical(path);
-            for row in rows {
-                if row.identity == identity && row.path == path {
-                    Mark::Info.say(printable(&format!(
-                        "T3 Code project {} for {} was left in place.",
-                        row.project,
-                        path.display()
-                    )));
-                }
-            }
+// T3 also treats an unknown ID as a path relative to the caller. Never let a
+// receipt select a path or option, or run the lookup from a user's directory.
+fn project_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_digit() || matches!(b, b'a'..=b'f'),
+        })
+}
+
+struct Removal {
+    dir: PathBuf,
+    lock: Handle,
+    receipts: Handle,
+    parent: Handle,
+    cli: Cli,
+    endpoint: url::Url,
+}
+
+struct Cli {
+    program: PathBuf,
+    executable: Handle,
+}
+
+impl Cli {
+    fn run(&self, dir: &Path, args: &[&str]) -> Result<Output> {
+        ensure!(
+            Handle::from_path(&self.program)? == self.executable,
+            "t3 executable changed"
+        );
+        let cwd = tempfile::tempdir_in(dir)?;
+        platform::restrict_dir(cwd.path())?;
+        let mut command = git::tool(self.program.to_str().context("invalid t3 path")?);
+        command.current_dir(platform::private_dir(cwd.path())?);
+        Ok(git::output_within(command.args(args), LIMIT)?)
+    }
+}
+
+impl Removal {
+    fn server(&self, row: &Receipt) -> Result<()> {
+        let (id, endpoint) = descriptor(self.cli.run(&self.dir, &["mcp", "url", "--json"])?)?;
+        ensure!(
+            id == row.environment && endpoint == self.endpoint,
+            "T3 Code environment changed"
+        );
+        Ok(())
+    }
+
+    fn threads(&self, target: &str, missing: bool) -> Result<()> {
+        let output = self.cli.run(
+            &self.dir,
+            &["thread", "list", "--json", "--project", target],
+        )?;
+        if missing {
+            let miss = format!(
+                "No T3 Code project matches '{target}'. Pass a project id or a path inside a project."
+            );
+            ensure!(
+                output.status.code() == Some(1)
+                    && output.stdout.is_empty()
+                    && std::str::from_utf8(&output.stderr)?.trim_end() == miss,
+                "cannot rule out project coverage for {target}"
+            );
+        } else {
+            ensure!(
+                output.status.success() && output.stderr.is_empty(),
+                "cannot verify project at {target}"
+            );
+            let threads: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+            ensure!(threads.is_empty(), "project has threads");
         }
+        Ok(())
+    }
+
+    fn check(&self, row: &Receipt) -> Result<()> {
+        let parent = row.path.parent().context("missing parent")?;
+        self.threads(&row.project, false)?;
+        self.threads(row.path.to_str().context("invalid checkout path")?, false)?;
+        // A path lookup also succeeds for a project covering an ancestor.
+        self.threads(parent.to_str().context("invalid parent path")?, true)?;
+        self.server(row)?;
+        ensure!(
+            platform::canonicalize(parent)? == parent && Handle::from_path(parent)? == self.parent,
+            "checkout parent changed"
+        );
+        self.unchanged(row)?;
+        Ok(())
+    }
+
+    fn unchanged(&self, row: &Receipt) -> Result<Vec<Receipt>> {
+        ensure!(
+            platform::is_own_dir(&self.dir)
+                && platform::private_dir(&self.dir)? == self.dir
+                && Handle::from_path(self.dir.join("t3.lock"))? == self.lock
+                && platform::is_own_file(self.receipts.as_file())?,
+            "untrusted receipts"
+        );
+        let rows = read(&self.dir)?;
+        ensure!(
+            Handle::from_path(self.dir.join("t3.json"))? == self.receipts
+                && rows
+                    .iter()
+                    .filter(|r| r.environment == row.environment
+                        && (r.project == row.project
+                            || r.identity == row.identity
+                            || r.path == row.path))
+                    .eq([row]),
+            "receipt changed or ambiguous"
+        );
+        Ok(rows)
+    }
+
+    fn prepare(dir: PathBuf, row: &Receipt) -> Result<Self> {
+        ensure!(project_uuid(&row.project), "invalid project UUID");
+        ensure!(
+            env::var_os("T3CODE_HOME").is_none_or(|home| Path::new(&home).is_absolute()),
+            "relative T3CODE_HOME"
+        );
+        let parent = Handle::from_path(row.path.parent().context("missing parent")?)?;
+        ensure!(platform::is_own_dir(&dir), "untrusted receipt directory");
+        let dir = platform::private_dir(&dir)?;
+        let lock = update_files::open_plain(&dir.join("t3.lock"), true)
+            .context("cannot open receipt lock")?;
+        lock.try_lock().context("receipts in use")?;
+        let receipts = update_files::open_plain(&dir.join("t3.json"), false)
+            .context("cannot open receipts")?;
+        ensure!(platform::is_own_file(&receipts)?, "untrusted receipts");
+        let program = git::executable("t3").context("t3 is not installed")?;
+        let program = platform::canonicalize(&program)?;
+        let cli = Cli {
+            executable: Handle::from_path(&program)?,
+            program,
+        };
+        let (id, endpoint) = descriptor(cli.run(&dir, &["mcp", "url", "--json"])?)?;
+        ensure!(id == row.environment, "T3 Code environment changed");
+        let removal = Self {
+            dir,
+            lock: Handle::from_file(lock)?,
+            receipts: Handle::from_file(receipts)?,
+            parent,
+            cli,
+            endpoint,
+        };
+        removal.check(row)?;
+        Ok(removal)
+    }
+
+    fn absent(&self, row: &Receipt) -> Result<()> {
+        let parent = row.path.parent().context("missing parent")?;
+        ensure!(
+            Handle::from_path(parent)? == self.parent,
+            "checkout parent changed"
+        );
+        ensure!(
+            row.path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "checkout path reused or unavailable"
+        );
+        Ok(())
+    }
+
+    fn recheck(&self, row: &Receipt) -> Result<()> {
+        self.absent(row)?;
+        self.server(row)?;
+        self.check(row)?;
+        self.absent(row)
+    }
+
+    fn remove(self, row: &Receipt) -> Result<String> {
+        if let Err(e) = self.recheck(row) {
+            return Ok(format!("retained ({e})"));
+        }
+        let id = &row.project;
+        let output = self
+            .cli
+            .run(&self.dir, &["project", "remove", id])
+            .context("removal outcome unclear")?;
+        if output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("ProjectNotEmptyError: Project {id} "))
+        {
+            return Ok("retained because T3 Code refused to remove a project with threads".into());
+        }
+        let text = std::str::from_utf8(&output.stdout)
+            .unwrap_or_default()
+            .trim_end();
+        ensure!(
+            output.status.success()
+                && output.stderr.is_empty()
+                && !text.contains(['\n', '\r'])
+                && text.starts_with(&format!("Removed project {id} ("))
+                && text.ends_with(")."),
+            "removal outcome unclear"
+        );
+        self.server(row)
+            .and_then(|()| self.threads(id, true))
+            .context("removal outcome unclear")?;
+        let mut rows = self
+            .unchanged(row)
+            .context("removed but receipts changed")?;
+        rows.retain(|other| other != row);
+        save(&self.dir, &rows).context("removed but could not update receipts")?;
+        Ok("removed".into())
+    }
+}
+
+// Drop the pending action on every exit except completed main checkout removal.
+pub fn before_delete(ctx: &Loaded, path: &Path, identity: Identity) -> impl FnOnce() {
+    let path = crate::config::physical(path);
+    let enabled = ctx.cfg.integrations.unwrap_or_default().t3code != T3Code::Enabled(false);
+    let pending = state().and_then(|dir| {
+        let rows = read(&dir)?;
+        let mut matching = rows
+            .into_iter()
+            .filter(|r| r.path == path || r.identity == identity);
+        let Some(row) = matching.next() else {
+            return Ok(None);
+        };
+        let prepare = || {
+            ensure!(enabled, "integration disabled");
+            ensure!(matching.next().is_none(), "ambiguous receipts");
+            ensure!(
+                !row.moved && row.path.as_os_str() == path.as_os_str(),
+                "checkout moved"
+            );
+            ensure!(row.identity == identity, "checkout replaced");
+            ensure!(
+                platform::canonicalize(&path)? == path
+                    && git_dir(&path)? == identity
+                    && !git::is_linked(&path)?
+                    && !git::is_mirror(&path),
+                "checkout changed"
+            );
+            Removal::prepare(dir, &row)
+        };
+        let action = prepare();
+        Ok(Some((row, action)))
+    });
+    move || match pending {
+        Ok(Some((row, action))) => {
+            let message = match action {
+                Ok(removal) => removal.remove(&row).unwrap_or_else(|e| e.to_string()),
+                Err(error) => format!("retained ({error})"),
+            };
+            Mark::Info.say(printable(&format!(
+                "T3 Code project {} for {}: {message}.",
+                row.project,
+                path.display()
+            )));
+        }
+        Ok(None) => (),
         Err(e) => Mark::Warning.say(format!("T3 Code: cannot read receipts: {e}")),
     }
 }

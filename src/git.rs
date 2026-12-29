@@ -134,8 +134,14 @@ pub fn tool(name: &str) -> Command {
 
 /// Whether `tool` finds the program.
 pub fn installed(name: &str) -> bool {
+    executable(name).is_some()
+}
+
+pub fn executable(name: &str) -> Option<PathBuf> {
     let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&search_path()).any(|dir| platform::is_executable(&dir.join(&name)))
+    std::env::split_paths(&search_path())
+        .map(|dir| dir.join(&name))
+        .find(|path| platform::is_executable(path))
 }
 
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.

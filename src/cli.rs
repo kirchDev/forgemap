@@ -687,8 +687,12 @@ fn import() -> Command {
 .arg(flag("force","Overwrite an existing config instead of augmenting it"))
 }
 
+const T3_REMOVAL: &str = "After deletion, forgemap may also remove a T3 Code project it created.\n\
+    T3 cannot detect every change or use. Set integrations.t3code to false to keep projects.";
+
 fn delete() -> Command {
     Command::new("delete").about("Delete one local repo by slug, behind the same safety gates as cleanup (no staleness requirement)")
+.after_long_help(T3_REMOVAL)
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL").required(true))
 .arg(flag("dry-run","Only report what would happen; never prompt or delete"))
 .arg(flag("yes","Skip the interactive confirmation (deletes immediately)"))
@@ -778,6 +782,7 @@ fn clone() -> Command {
 
 fn cleanup() -> Command {
     Command::new("cleanup").about("List stale, clean, fully-pushed repos whose remote still exists, then delete them locally after confirmation")
+.after_long_help(T3_REMOVAL)
 .arg(option("days","Minimum age in days since the last commit (default 365)"))
 .arg(option("forge","Restrict to a single forge alias"))
 .arg(tag_filter())
