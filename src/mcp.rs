@@ -17,17 +17,21 @@ use std::{
     io::{self, BufRead, Read, Seek, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Condvar, Mutex},
+    sync::{
+        Condvar, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 /// Every request of this version names it. There is no handshake.
 const MODERN: &str = "2026-07-28";
-/// Versions with a handshake, newest first. Older ones have no annotations to base consent on.
+/// Versions with a handshake and structured tool output, newest first.
 const LEGACY: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 
 const INSTRUCTIONS: &str = "forgemap manages the Git repositories that are cloned on this \
@@ -115,23 +119,20 @@ const fn optional(name: &'static str, kind: Kind, about: &'static str) -> Param 
     }
 }
 
-const REPOSITORY: &str = "forge:owner/repo, owner/repo or a repository URL";
-const QUERY: Param = optional(
-    "query",
-    Kind::Option("--query"),
-    "Fuzzy search in owner/repo",
-);
-const OWNER: Param = optional(
-    "owner",
-    Kind::Option("--filter"),
-    "Exact owner or forge name",
-);
+const REPOSITORY: &str = "forge:owner/repo, owner/repo or URL";
+const FUZZY: &str = "Fuzzy owner/repo match";
+const QUERY: Param = optional("query", Kind::Option("--query"), FUZZY);
+const FORGE: Param = optional("forge", Kind::Option("--forge"), "Exact forge");
+const OWNER: Param = optional("owner", Kind::Option("--filter"), "Exact owner or forge");
 const TAG: Param = optional("tag", Kind::Option("--tag"), "Exact forgemap tag");
-const WORKTREES: Param = optional(
-    "worktrees",
-    Kind::Flag("--worktrees"),
-    "Include linked worktrees",
-);
+const WORKTREES: Param = optional("worktrees", Kind::Flag("--worktrees"), "Include worktrees");
+const LIST_PARAMS: &[Param] = &[
+    optional("query", Kind::Positional, FUZZY),
+    OWNER,
+    TAG,
+    WORKTREES,
+    optional("limit", Kind::Count("--limit"), "Maximum results"),
+];
 
 static TOOLS: &[Tool] = &[
     Tool {
@@ -140,12 +141,7 @@ static TOOLS: &[Tool] = &[
         about: "List the repositories cloned on this computer, with their folders.",
         command: &["list"],
         effect: Effect::Local,
-        params: &[
-            optional("query", Kind::Positional, "Fuzzy search in owner/repo"),
-            OWNER,
-            TAG,
-            WORKTREES,
-        ],
+        params: LIST_PARAMS,
     },
     Tool {
         name: "list_gone_repositories",
@@ -153,17 +149,7 @@ static TOOLS: &[Tool] = &[
         about: "Find cloned repositories gone from or renamed on their forge.",
         command: &["list", "--gone"],
         effect: Effect::Remote,
-        params: &[
-            optional("query", Kind::Positional, "Fuzzy search in owner/repo"),
-            OWNER,
-            TAG,
-            WORKTREES,
-            optional(
-                "limit",
-                Kind::Count("--limit"),
-                "Maximum number of findings",
-            ),
-        ],
+        params: LIST_PARAMS,
     },
     Tool {
         name: "get_repository_path",
@@ -184,7 +170,7 @@ static TOOLS: &[Tool] = &[
                 branch, uncommitted changes, commits ahead and behind, and stashes.",
         command: &["status"],
         effect: Effect::Local,
-        params: &[QUERY, OWNER, TAG, WORKTREES],
+        params: &[QUERY, FORGE, OWNER, TAG, WORKTREES],
     },
     Tool {
         name: "get_disk_usage",
@@ -192,7 +178,7 @@ static TOOLS: &[Tool] = &[
         about: "Measure the disk usage of cloned repositories, by forge and owner.",
         command: &["stats"],
         effect: Effect::Local,
-        params: &[QUERY, OWNER, TAG],
+        params: &[QUERY, FORGE, OWNER, TAG],
     },
     Tool {
         name: "search_code",
@@ -215,6 +201,7 @@ static TOOLS: &[Tool] = &[
                 "Ignore upper and lower case",
             ),
             QUERY,
+            FORGE,
             OWNER,
             TAG,
         ],
@@ -222,23 +209,16 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "list_uncloned_repositories",
         title: "List repositories that are not cloned",
-        about: "Ask the forges for the repositories of the user's accounts that are not cloned \
-                on this computer. Clones nothing.",
+        about: "Ask the user's forges for repositories missing locally. Clones nothing.",
         command: &["clone", "--list"],
         effect: Effect::Remote,
         params: &[
-            optional(
-                "query",
-                Kind::Option("--filter"),
-                "Fuzzy search in owner/repo",
-            ),
-            optional("forge", Kind::Option("--forge"), "Ask only this forge"),
+            optional("query", Kind::Option("--filter"), FUZZY),
+            FORGE,
             optional("owner", Kind::Option("--namespace"), "Exact owner or group"),
-            optional(
-                "archived",
-                Kind::Flag("--archived"),
-                "Include archived repositories",
-            ),
+            optional("archived", Kind::Flag("--archived"), "Include archived"),
+            optional("owned", Kind::Flag("--owned"), "Personal namespace only"),
+            optional("no_forks", Kind::Flag("--no-forks"), "Exclude forks"),
         ],
     },
     Tool {
@@ -257,7 +237,7 @@ static TOOLS: &[Tool] = &[
             optional(
                 "branch",
                 Kind::Option("--branch"),
-                "Check out this branch instead of the default one (working checkouts only)",
+                "Branch to check out (non-mirrors only)",
             ),
             optional(
                 "history",
@@ -266,16 +246,14 @@ static TOOLS: &[Tool] = &[
                     ("partial", "--partial"),
                     ("shallow", "--shallow"),
                 ]),
-                "full (default), partial to load old file contents on demand, or shallow for the \
-                 latest commit only",
+                "full (default), partial for on-demand files, shallow for latest commit",
             ),
         ],
     },
     Tool {
         name: "create_repository",
         title: "Create a repository on a forge",
-        about: "Create a new repository on the forge with the user's account, and clone it. The \
-                hooks of the forgemap config do not run.",
+        about: "Create on the forge and clone locally. Skips forgemap hooks.",
         command: &["create", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,
@@ -291,7 +269,7 @@ static TOOLS: &[Tool] = &[
                     ("internal", "--internal"),
                     ("public", "--public"),
                 ]),
-                "private (default), internal (GitLab only), or public for everyone to see",
+                "private (default), internal (GitLab only) or public",
             ),
             optional(
                 "description",
@@ -304,9 +282,8 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "fork_repository",
         title: "Fork a repository",
-        about: "Fork a repository into the user's account on the forge, clone the fork and add \
-                the original as the remote upstream. Uses an existing fork. The hooks of the \
-                forgemap config do not run.",
+        about: "Create or reuse a fork in the user's account, clone it and add the original \
+                as upstream. Skips forgemap hooks.",
         command: &["fork", "--no-hooks"],
         effect: Effect::Change {
             destructive: false,
@@ -318,24 +295,31 @@ static TOOLS: &[Tool] = &[
     Tool {
         name: "fetch_repositories",
         title: "Fetch from the remotes",
-        about: "Run git fetch in cloned repositories, without filters in all. Files and local \
-                branches stay. Remote-tracking branches follow the remote, even after a \
-                force-push. None is deleted. Skips repositories whose Git settings let a fetch \
-                change local branches. Replaces local tags if the repository is configured that \
-                way. Reports changed refs per repository.",
+        about: "Fetch selected repositories (default all) without pruning. Skips mirrors and \
+                repositories where fetch could change local branches. Can overwrite remote-tracking \
+                refs and, if configured, local tags.",
         command: &["sync", "--no-prune", "--skip-mirrors"],
         effect: Effect::Change {
             destructive: true,
             idempotent: true,
             open_world: true,
         },
-        params: &[QUERY, OWNER, TAG],
+        params: &[
+            QUERY,
+            FORGE,
+            OWNER,
+            TAG,
+            optional(
+                "changed",
+                Kind::Flag("--changed"),
+                "Fetch the same repositories but report only ref changes and errors",
+            ),
+        ],
     },
     Tool {
         name: "add_worktree",
         title: "Add a worktree",
-        about: "Check out a branch of a cloned repository in a folder of its own. Creates the \
-                branch if neither the repository nor its remotes have it. Git hooks do not run.",
+        about: "Check out a branch in its own folder. Creates it if absent locally and on remotes.",
         command: &["worktree", "add"],
         effect: Effect::Change {
             destructive: false,
@@ -349,15 +333,14 @@ static TOOLS: &[Tool] = &[
             optional(
                 "base",
                 Kind::Option("--base"),
-                "Revision at which a new branch starts (default: HEAD)",
+                "New branch start (default HEAD)",
             ),
         ],
     },
     Tool {
         name: "tag_repository",
         title: "Add or remove a tag",
-        about: "Add or remove a forgemap tag of a cloned repository. The tags are labels on this \
-                computer to select repositories by. Git tags stay as they are.",
+        about: "Change a local forgemap label for filtering. Leaves Git tags alone.",
         command: &["tag"],
         effect: Effect::Change {
             destructive: true,
@@ -529,6 +512,7 @@ struct Cut {
     size: usize,
     dropped: usize,
     shortened: bool,
+    hidden: bool,
 }
 
 impl Cut {
@@ -547,6 +531,7 @@ impl Cut {
             }
             Value::Object(fields) => {
                 let copy = |(key, value): (String, Value)| {
+                    self.hidden |= key.contains(hidden);
                     self.size += key.len() + 4;
                     (key, self.copy(value))
                 };
@@ -558,6 +543,7 @@ impl Cut {
                     text.push('…');
                     self.shortened = true;
                 }
+                self.hidden |= text.contains(hidden);
                 self.size += visible(&json!(text).to_string(), &[]).len() + 1;
                 Value::String(text)
             }
@@ -617,17 +603,33 @@ struct Finished {
     stderr: Vec<u8>,
 }
 
-fn present(tool: &Tool, out: &Finished) -> Value {
+fn present(tool: &Tool, out: &Finished, modern: bool) -> Value {
     let searches = tool.command[0] == "grep";
     // A search exits 1 if nothing matches.
     let failed = !(out.code == Some(0) || searches && out.code == Some(1));
+    let messages = messages(&out.stderr);
     let mut texts = Vec::new();
+    let mut structured = None;
     if out.stdout.len() as u64 > MAX_OUTPUT {
         texts.push("The report is too large to show.".into());
     } else if let Ok(report) = serde_json::from_slice(&out.stdout) {
         let mut cut = Cut::default();
-        texts.push(visible(&cut.copy(report).to_string(), &[]));
-        texts.extend(cut.note());
+        let report = cut.copy(report);
+        let text = visible(&report.to_string(), &[]);
+        let note = cut.note();
+        // Some clients show only structuredContent. Duplicate a report only if it can
+        // stand alone and fits twice. Legacy versions require an object.
+        if !failed
+            && messages.is_empty()
+            && note.is_none()
+            && !cut.hidden
+            && text.len() <= MAX_RESULT / 2
+            && (modern || report.is_object())
+        {
+            structured = Some(report);
+        }
+        texts.push(text);
+        texts.extend(note);
     }
     let partial = !texts.is_empty();
     if failed {
@@ -642,18 +644,30 @@ fn present(tool: &Tool, out: &Finished) -> Value {
         }
         texts.push(text);
     }
-    let messages = messages(&out.stderr);
     if !messages.is_empty() {
         texts.push(format!("Messages of the command:\n{messages}"));
     }
-    tool_result(texts, failed)
+    let mut result = tool_result(texts, failed);
+    if let Some(report) = structured {
+        result["structuredContent"] = report;
+    }
+    result
 }
 
 struct Call {
     id: Value,
+    progress_token: Option<Value>,
     change: bool,
     running: bool,
     cancelled: bool,
+}
+
+/// One writer orders all messages. Keep the token and cancellation state in the
+/// call until the writer reaches its last message.
+enum Output {
+    Reply(Value),
+    Progress(u64, u8),
+    Finished(u64, Option<Value>, bool),
 }
 
 struct Server {
@@ -683,33 +697,35 @@ fn send(message: &Value) {
         .and_then(|()| stdout.flush());
 }
 
-fn send_error(id: Option<&Value>, code: i32, message: &str, data: Option<Value>) {
-    let mut error = json!({"code": code, "message": message});
-    if let Some(data) = data {
-        error["data"] = data;
-    }
-    let mut answer = json!({"jsonrpc": "2.0"});
-    // An id that could not be read is left out.
-    if let Some(id) = id {
-        answer["id"] = id.clone();
-    }
-    answer["error"] = error;
-    send(&answer);
-}
-
 fn server_info() -> Value {
     json!({"name": "forgemap", "title": "forgemap", "version": crate::VERSION})
 }
 
-fn send_result(id: &Value, mut result: Value, modern: bool) {
+fn result_message(id: &Value, mut result: Value, modern: bool) -> Value {
     if modern {
         result["resultType"] = json!("complete");
         result["_meta"] = json!({META_SERVER: server_info()});
     }
-    send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 impl Server {
+    /// Only tool calls can still be active when the next request arrives.
+    fn conflict(&self, id: &Value, token: Option<&Value>) -> Option<(i32, &'static str)> {
+        let calls = self.calls.lock().unwrap();
+        if calls.values().any(|call| call.id == *id) {
+            return Some((INVALID_REQUEST, "This id is in use"));
+        }
+        if token.is_some()
+            && calls
+                .values()
+                .any(|call| call.progress_token.as_ref() == token)
+        {
+            return Some((INVALID_PARAMS, "This progressToken is in use"));
+        }
+        None
+    }
+
     /// One change at a time, in the order of the calls, and a few reads next to it.
     fn may_start(calls: &BTreeMap<u64, Call>, number: u64) -> bool {
         if calls[&number].change {
@@ -736,12 +752,59 @@ impl Server {
     /// Cancel one call, or all of them.
     fn cancel(&self, id: Option<&Value>) {
         for call in self.calls.lock().unwrap().values_mut() {
-            call.cancelled |= id.is_none_or(|id| call.id == *id);
+            if id.is_none_or(|id| call.id == *id) {
+                call.cancelled = true;
+                call.progress_token = None;
+            }
         }
         self.changed.notify_all();
     }
 
-    fn execute(&self, number: u64, tool: &Tool, args: Vec<String>) -> Result<Finished> {
+    /// Never wait for the client while supervising a child. Progress is optional.
+    fn progress(&self, output: &SyncSender<Output>, number: u64, progress: u8) {
+        if self.calls.lock().unwrap()[&number].progress_token.is_some() {
+            let _ = output.try_send(Output::Progress(number, progress));
+        }
+    }
+
+    fn write(&self, output: Output) {
+        let reply = match output {
+            Output::Reply(reply) => reply,
+            Output::Progress(number, progress) => {
+                // Check at the head of the queue. Only a message already in flight
+                // can still arrive after cancellation.
+                let token = self.calls.lock().unwrap()[&number].progress_token.clone();
+                let Some(token) = token else { return };
+                let message = if progress == 0 {
+                    "Queued"
+                } else {
+                    "Running forgemap"
+                };
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": progress, "message": message},
+                })
+            }
+            Output::Finished(number, result, modern) => {
+                let call = self.calls.lock().unwrap().remove(&number).unwrap();
+                self.changed.notify_all();
+                let Some(result) = result.filter(|_| !call.cancelled) else {
+                    return;
+                };
+                result_message(&call.id, result, modern)
+            }
+        };
+        send(&reply);
+    }
+
+    fn execute(
+        &self,
+        number: u64,
+        tool: &Tool,
+        args: Vec<String>,
+        output: &SyncSender<Output>,
+    ) -> Result<Finished> {
         let end = args
             .iter()
             .position(|arg| arg == "--")
@@ -767,6 +830,7 @@ impl Server {
             .context("Cannot start forgemap. After an update, restart the MCP server")?;
         let minutes = if tool.changes() { 60 } else { 5 };
         let deadline = Instant::now() + Duration::from_secs(minutes * 60);
+        self.progress(output, number, 1);
         let size = |file: &File| file.metadata().map_or(0, |meta| meta.len());
         let status = loop {
             if let Some(status) = group.0.try_wait()? {
@@ -792,18 +856,22 @@ impl Server {
         })
     }
 
-    fn work(&self, number: u64, tool: &Tool, args: Vec<String>, modern: bool) {
+    fn work(
+        &self,
+        number: u64,
+        tool: &Tool,
+        args: Vec<String>,
+        modern: bool,
+        output: &SyncSender<Output>,
+    ) {
+        self.progress(output, number, 0);
         let result = self.wait_for_turn(number).then(|| {
-            self.execute(number, tool, args).map_or_else(
+            self.execute(number, tool, args, output).map_or_else(
                 |error| tool_result(vec![error_text(&format!("{error:#}"))], true),
-                |out| present(tool, &out),
+                |out| present(tool, &out, modern),
             )
         });
-        let call = self.calls.lock().unwrap().remove(&number).unwrap();
-        self.changed.notify_all();
-        if let Some(result) = result.filter(|_| !call.cancelled) {
-            send_result(&call.id, result, modern);
-        }
+        let _ = output.send(Output::Finished(number, result, modern));
     }
 }
 
@@ -825,23 +893,46 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<Option<Vec<u8>>>> {
 struct Session<'scope, 'env> {
     server: &'scope Server,
     scope: &'scope thread::Scope<'scope, 'env>,
+    output: SyncSender<Output>,
     initialized: bool,
     next: u64,
 }
 
+/// JSON-RPC allows more, MCP only text and whole numbers for ids and progress tokens.
+fn identifier(value: &Value) -> bool {
+    value.is_string() || value.is_i64() || value.is_u64()
+}
+
 impl Session<'_, '_> {
+    fn send_error(&self, id: Option<&Value>, code: i32, message: &str, data: Option<Value>) {
+        let mut error = json!({"code": code, "message": message});
+        if let Some(data) = data {
+            error["data"] = data;
+        }
+        let mut answer = json!({"jsonrpc": "2.0"});
+        // An id that could not be read is left out.
+        if let Some(id) = id {
+            answer["id"] = id.clone();
+        }
+        answer["error"] = error;
+        let _ = self.output.send(Output::Reply(answer));
+    }
+
+    fn send_result(&self, id: &Value, result: Value, modern: bool) {
+        let _ = self
+            .output
+            .send(Output::Reply(result_message(id, result, modern)));
+    }
+
     fn receive(&mut self, line: &[u8]) {
         let message: Value = match serde_json::from_slice(line) {
             Ok(message) => message,
             Err(error) => {
-                return send_error(None, PARSE_ERROR, &format!("Parse error: {error}"), None);
+                return self.send_error(None, PARSE_ERROR, &format!("Parse error: {error}"), None);
             }
         };
-        // JSON-RPC allows more, MCP only text and whole numbers.
-        let id = message
-            .get("id")
-            .filter(|id| id.is_string() || id.is_i64() || id.is_u64());
-        let invalid = |text| send_error(id, INVALID_REQUEST, text, None);
+        let id = message.get("id").filter(|id| identifier(id));
+        let invalid = |text| self.send_error(id, INVALID_REQUEST, text, None);
         if message["jsonrpc"] != "2.0" {
             return invalid("Invalid request: expected one JSON-RPC 2.0 message");
         }
@@ -870,13 +961,40 @@ impl Session<'_, '_> {
         };
         match params {
             Some(params) => self.request(id, method, params),
-            None => send_error(Some(id), INVALID_PARAMS, "params must be an object", None),
+            None => self.send_error(Some(id), INVALID_PARAMS, "params must be an object", None),
         }
     }
 
     fn request(&mut self, id: &Value, method: &str, params: &Map<String, Value>) {
-        let refuse = |code, text: &str| send_error(Some(id), code, text, None);
-        if method == "initialize" {
+        let refuse = |code, text: &str| self.send_error(Some(id), code, text, None);
+        let meta = params.get("_meta");
+        let version = meta.and_then(|meta| meta.get(META_VERSION));
+        let capabilities = meta.and_then(|meta| meta.get(META_CAPABILITIES));
+        let client = meta.and_then(|meta| meta.get(META_CLIENT));
+        // Per-request metadata selects the modern protocol even on a connection that
+        // also serves a legacy client. Never turn a malformed modern call into a legacy one.
+        let per_request = version.is_some() || capabilities.is_some() || client.is_some();
+        let modern = per_request
+            || method == "server/discover"
+            || (!self.initialized && !matches!(method, "initialize" | "ping"));
+        // Some legacy clients serialize absent optional fields as null.
+        let supplied = |value: &Value| modern || !value.is_null();
+        if meta.is_some_and(|meta| supplied(meta) && !meta.is_object()) {
+            return refuse(INVALID_PARAMS, "_meta must be an object");
+        }
+        let token = meta
+            .and_then(|meta| meta.get("progressToken"))
+            .filter(|token| supplied(token));
+        if token.is_some_and(|value| !identifier(value)) {
+            return refuse(
+                INVALID_PARAMS,
+                "progressToken must be a string or an integer",
+            );
+        }
+        if let Some((code, message)) = self.server.conflict(id, token) {
+            return refuse(code, message);
+        }
+        if method == "initialize" && !modern {
             let Some(wanted) = params.get("protocolVersion").and_then(Value::as_str) else {
                 return refuse(INVALID_PARAMS, "Missing protocolVersion");
             };
@@ -888,13 +1006,10 @@ impl Session<'_, '_> {
                 "serverInfo": server_info(),
                 "instructions": INSTRUCTIONS,
             });
-            return send_result(id, result, false);
+            return self.send_result(id, result, false);
         }
-        let meta = params.get("_meta");
-        let version = meta.and_then(|meta| meta.get(META_VERSION));
-        let modern = version.is_some() || !self.initialized || method == "server/discover";
-        if method == "ping" && version.is_none() {
-            return send_result(id, json!({}), false);
+        if method == "ping" && !modern {
+            return self.send_result(id, json!({}), false);
         }
         if modern {
             let Some(version) = version.and_then(Value::as_str) else {
@@ -904,11 +1019,15 @@ impl Session<'_, '_> {
             if version != MODERN {
                 let data = json!({"supported": [MODERN], "requested": error_text(version)});
                 let text = "Unsupported protocol version";
-                return send_error(Some(id), UNSUPPORTED_VERSION, text, Some(data));
+                return self.send_error(Some(id), UNSUPPORTED_VERSION, text, Some(data));
             }
-            if !meta.is_some_and(|meta| meta[META_CAPABILITIES].is_object()) {
+            if !capabilities.is_some_and(Value::is_object) {
                 let text = format!("Missing _meta field {META_CAPABILITIES}");
                 return refuse(INVALID_PARAMS, &text);
+            }
+            if client.is_some_and(|info| !info["name"].is_string() || !info["version"].is_string())
+            {
+                return refuse(INVALID_PARAMS, "clientInfo needs a name and version");
             }
         }
         // The answers depend only on the version of forgemap.
@@ -917,7 +1036,7 @@ impl Session<'_, '_> {
                 result["ttlMs"] = json!(3_600_000);
                 result["cacheScope"] = json!("public");
             }
-            send_result(id, result, modern);
+            self.send_result(id, result, modern);
         };
         match method {
             "server/discover" => cached(json!({
@@ -926,18 +1045,29 @@ impl Session<'_, '_> {
                 "instructions": INSTRUCTIONS,
             })),
             "tools/list" => {
+                // This list fits on one page. No cursor has ever been issued.
+                if params.get("cursor").is_some_and(supplied) {
+                    return refuse(INVALID_PARAMS, "Invalid cursor");
+                }
                 let tools: Vec<_> = TOOLS.iter().map(Tool::describe).collect();
                 cached(json!({"tools": tools}));
             }
-            "tools/call" => self.call(id, params, modern),
+            // Without a tasks capability, MCP 2025-11-25 requires us to ignore task metadata.
+            "tools/call" => self.call(id, params, modern, token),
             _ => refuse(UNKNOWN_METHOD, "Method not found"),
         }
     }
 
-    fn call(&mut self, id: &Value, params: &Map<String, Value>, modern: bool) {
+    fn call(
+        &mut self,
+        id: &Value,
+        params: &Map<String, Value>,
+        modern: bool,
+        token: Option<&Value>,
+    ) {
         let name = params.get("name").and_then(Value::as_str);
         let Some(tool) = TOOLS.iter().find(|tool| Some(tool.name) == name) else {
-            return send_error(Some(id), INVALID_PARAMS, "Unknown tool", None);
+            return self.send_error(Some(id), INVALID_PARAMS, "Unknown tool", None);
         };
         let empty = Map::new();
         let values = match params.get("arguments") {
@@ -945,7 +1075,7 @@ impl Session<'_, '_> {
             Some(values) => values.as_object(),
         };
         let Some(values) = values else {
-            return send_error(
+            return self.send_error(
                 Some(id),
                 INVALID_PARAMS,
                 "arguments must be an object",
@@ -953,33 +1083,34 @@ impl Session<'_, '_> {
             );
         };
         // The model can correct what a tool result says, but may not see a protocol error.
-        let fail = |text: String| send_result(id, tool_result(vec![text], true), modern);
+        let fail = |text: String| self.send_result(id, tool_result(vec![text], true), modern);
         let args = match tool.arguments(values) {
             Ok(args) => args,
             Err(error) => return fail(error_text(&error.to_string())),
         };
         let server = self.server;
         let mut calls = server.calls.lock().unwrap();
-        if calls.values().any(|call| call.id == *id) {
-            return send_error(Some(id), INVALID_REQUEST, "This id is in use", None);
-        }
         if calls.len() >= MAX_CALLS {
+            drop(calls);
             return fail("Too many calls at once. Wait for the others to finish".into());
         }
         let number = self.next;
-        self.next += 1;
         let call = Call {
             id: id.clone(),
+            progress_token: token.cloned(),
             change: tool.changes(),
             running: false,
             cancelled: false,
         };
         calls.insert(number, call);
-        let work = move || server.work(number, tool, args, modern);
+        drop(calls);
+        let output = self.output.clone();
+        let work = move || server.work(number, tool, args, modern, &output);
         if let Err(error) = thread::Builder::new().spawn_scoped(self.scope, work) {
-            calls.remove(&number);
+            server.calls.lock().unwrap().remove(&number);
             fail(format!("Cannot start the call: {error}"));
         }
+        self.next += 1;
     }
 }
 
@@ -1003,9 +1134,17 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         changed: Condvar::new(),
     };
     thread::scope(|scope| {
+        // Room for two progress updates and one result per outstanding call.
+        let (output, messages) = sync_channel(3 * MAX_CALLS);
+        thread::Builder::new().spawn_scoped(scope, || {
+            for message in messages {
+                server.write(message);
+            }
+        })?;
         let mut session = Session {
             server: &server,
             scope,
+            output,
             initialized: false,
             next: 0,
         };
@@ -1015,7 +1154,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
                 Ok(Some(Some(line))) if line.trim_ascii().is_empty() => {}
                 Ok(Some(Some(line))) => session.receive(&line),
                 Ok(Some(None)) => {
-                    send_error(None, INVALID_REQUEST, "The message is too long", None);
+                    session.send_error(None, INVALID_REQUEST, "The message is too long", None);
                 }
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),

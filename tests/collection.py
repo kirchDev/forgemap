@@ -654,6 +654,32 @@ exec /usr/bin/git "$@"
                          "refs/heads/main\nrefs/notes/backup\nrefs/tags/v1")
         self.assertEqual(self.cli("path", "--cloned", "local:team/project").stdout.strip(), str(mirror))
 
+    def test_mirror_staging_respects_explicit_bare_repositories_and_ownership(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "local",
+            "forges": {"local": {"type": "git", "host": "git.example.test", "dir": "local"}},
+        }))
+        remote = self.repo("remote/team/project.git")
+        self.git(remote, "config", "--global", f"url.{(self.root / 'remote').as_uri()}/.insteadOf",
+                 "https://git.example.test/")
+        self.git(remote, "config", "--global", "safe.bareRepository", "explicit")
+        mirror = self.root / "local/team/project"
+        args = ("clone", "--mirror", "--https", "local:team/project")
+        self.cli(*args)
+        self.assertEqual(self.git(mirror, "rev-parse", "--is-bare-repository"), "true")
+        self.assertIn("Already cloned", self.cli(*args).stderr)
+        self.cli("status", "--strict")
+        remove_tree(mirror)
+
+        # The clone itself succeeds, but Git refuses the staged directory.
+        self.tool("git", """
+if [ "$1" = clone ]; then unset GIT_TEST_ASSUME_DIFFERENT_OWNER; fi
+exec /usr/bin/git "$@"
+""")
+        self.env["GIT_TEST_ASSUME_DIFFERENT_OWNER"] = "true"
+        self.assertIn("ownership", self.cli(*args, code=1).stderr)
+        self.assertFalse(mirror.exists())
+
     def test_agent_discovery_formats(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")
@@ -3036,6 +3062,63 @@ Get-Content -LiteralPath $PROFILE
         self.assertIn("No repos found", self.cli("import", empty, "--force").stderr)
         self.assertTrue((empty / "forgemap.config.yaml").exists())
 
+    def test_validate_checks_only_the_configured_github_hosts(self):
+        config = self.root / "forgemap.config.json"
+        forges = {
+            "public": {"type": "github", "host": "github.com", "dir": "public"},
+            "work": {"type": "github", "host": "hub.example", "dir": "work"},
+        }
+        config.write_text(json.dumps({"defaultForge": "public", "forges": forges}))
+        self.env["GH_HOST"] = "elsewhere.example"
+        self.tool("gh", """
+echo "$GH_HOST|$*" >> "$HOME/requests"
+test "$GH_HOST|$*" = "github.com|auth status --hostname github.com"
+""")
+        report = json.loads(self.cli("validate", "--json").stdout)
+        checks = {row["name"]: row for row in report["checks"]}
+        self.assertEqual(checks["gh auth (public)"]["severity"], "ok")
+        self.assertEqual(checks["gh auth (work)"]["severity"], "warn")
+        self.assertIn("gh auth login --hostname hub.example", checks["gh auth (work)"]["message"])
+        self.assertCountEqual((self.home / "requests").read_text().splitlines(), [
+            f"{f['host']}|auth status --hostname {f['host']}" for f in forges.values()
+        ])
+
+    def test_validate_reuses_only_identical_auth_checks_within_one_run(self):
+        forges = {
+            "first": {"type": "github", "host": "hub.example", "dir": "first"},
+            "other": {"type": "github", "host": "hub.example:8443", "dir": "other"},
+            "second": {"type": "github", "host": "hub.example", "dir": "second"},
+            "lab": {"type": "gitlab", "host": "hub.example", "dir": "lab"},
+            "lab2": {"type": "gitlab", "host": "hub.example", "dir": "lab2"},
+        }
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "first", "forges": forges,
+        }))
+        self.tool("gh", """
+echo "gh $GH_HOST $*" >> calls
+test "$*" = "auth status --hostname $GH_HOST" || exit 99
+test "$GH_HOST" = hub.example && test -f signed-in
+""")
+        self.tool("glab", """
+echo "glab $GITLAB_HOST $*" >> calls
+test "$*" = "auth status --hostname $GITLAB_HOST"
+""")
+        for status in ("warn", "ok"):
+            checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+            auth = {row["name"]: row["severity"] for row in checks if " auth (" in row["name"]}
+            self.assertEqual(auth, {
+                "gh auth (first)": status, "gh auth (second)": status,
+                "gh auth (other)": "warn", "glab auth (lab)": "ok", "glab auth (lab2)": "ok",
+            })
+            calls = self.root / "calls"
+            self.assertCountEqual(calls.read_text().splitlines(), [
+                "gh hub.example auth status --hostname hub.example",
+                "gh hub.example:8443 auth status --hostname hub.example:8443",
+                "glab hub.example auth status --hostname hub.example",
+            ])
+            calls.unlink()
+            (self.root / "signed-in").touch()
+
     def test_validating_a_broken_layout_explains_each_failure(self):
         config = self.root / "forgemap.config.json"
         config.write_text(
@@ -4375,7 +4458,12 @@ case "$1 $2" in
     "repo list") cat "$HOME/page$8" 2>/dev/null || echo '[]';;
     "repo create") echo "https://git.example:3000/$3";;
     "repo fork") [ "$GITEA_CLI_HTTP_TIMEOUT" = 0 ] || exit 97; cat "$HOME/fork";;
-    "auth status") cat "$HOME/accounts";;
+    "auth status")
+        if [ "$3" = --active ] && ! grep -q '"active": true' "$HOME/accounts"; then
+            echo '[]'
+        else
+            cat "$HOME/accounts"
+        fi;;
     "repo clone")
         # gt takes the protocol from the argument or its settings, and the address from the server.
         case "$3" in
@@ -4446,6 +4534,19 @@ esac""")
         self.assertEqual(self.gitea_calls(), [])
         self.assertTrue(repo.exists())
         self.assertFalse((self.root / "tea/me/new").exists())
+
+    def test_gitea_stops_if_the_version_command_fails_after_printing_a_version(self):
+        self.gitea()
+        self.tool("gt", r"""
+if [ "$1" = --version ]; then
+    printf 'gt version 2.3.0\nbuilt with go1.27.5\n'
+    exit 1
+fi
+echo "$*" >> "$HOME/calls"
+""")
+        failed = self.cli("create", "me/new", "--no-clone", code=1)
+        self.assertIn("gt --version", failed.stderr)
+        self.assertEqual(self.gitea_calls(), [])
 
     def test_gitea_clones_with_every_option_and_never_prompts_in_parallel(self):
         tea = self.gitea()
@@ -4810,6 +4911,48 @@ cat "$HOME/project"
         self.assertEqual(self.git(tea / "team/tool", "remote", "get-url", "origin"),
                          "https://git.example:3000/team/tool.git")
 
+    def test_gitea_only_verifies_the_active_account_when_supported(self):
+        self.gitea()
+        self.gitea_accounts({"user": "me", "active": True, "verified": False, "error": "expired"})
+        for version, option in (("2.2.0", ""), ("2.3.0-rc1", ""), ("2.3.0", " --active"),
+                                ("2.10.0+5-g9cf7d40", " --active")):
+            with self.subTest(version=version):
+                self.gitea_version(f"gt version {version}\nbuilt with go1.27.5")
+                report = json.loads(self.cli("validate", "--json").stdout)
+                [check] = [row for row in report["checks"] if row["name"] == "gt auth (tea)"]
+                self.assertEqual((check["severity"], check["message"]), ("warn", "expired"))
+                self.assertEqual(self.gitea_calls(), [
+                    f"--no-input auth status{option} --verify --json user,active,verified,error"
+                ])
+
+    def test_gitea_verifies_the_selected_account_even_if_it_is_not_active(self):
+        tea = self.gitea()
+        self.gitea_version("gt version 2.3.0\nbuilt with go1.27.5")
+        self.env["GITEA_CLI_USER"] = "  WORK  "
+        self.gitea_accounts({"user": "work", "active": False, "verified": True})
+        (self.home / "page1").write_text(json.dumps([
+            {"full_name": f"{user}/app", "archived": False} for user in ("work", "me")
+        ]))
+        checks = json.loads(self.cli("validate", "--json").stdout)["checks"]
+        self.assertIn("ok", [row["severity"] for row in checks if row["name"] == "gt auth (tea)"])
+        self.assertEqual(self.cli("clone", "--owned", "--list").stdout, "tea:work/app\n")
+        self.gitea_repo("team/app", id=7)
+        self.gitea_repo("work/app")
+        (self.home / "fork").write_text(json.dumps({"full_name": "work/app", "parent": {"id": 7}}))
+        self.assertEqual(self.cli("fork", "team/app").stdout, f"{tea / 'work/app'}\n")
+        auth = [call for call in self.gitea_calls() if "auth status" in call]
+        self.assertEqual(auth, ["--no-input auth status --verify --json user,active,verified,error"] * 3)
+
+        self.gitea_accounts({"user": "work", "active": False, "verified": False, "error": "expired"})
+        self.assertIn("expired", self.cli("clone", "--owned", "--list", code=1).stderr)
+        self.gitea_accounts({"user": "me", "active": True, "verified": True})
+        self.assertIn("GITEA_CLI_USER", self.cli("clone", "--owned", "--list", code=1).stderr)
+        self.gitea_calls()
+        self.env["GITEA_CLI_USER"] = "   "
+        self.assertEqual(self.cli("clone", "--owned", "--list").stdout, "tea:me/app\n")
+        self.assertIn("--no-input auth status --active --verify --json user,active,verified,error",
+                      self.gitea_calls())
+
     def test_gitea_account_and_config(self):
         self.gitea()
 
@@ -4848,6 +4991,7 @@ cat "$HOME/project"
         self.tool("glab", """
 echo "$*" >> "$HOME/calls"
 case "$*" in
+    --version) echo "glab 1.134.0 (fixture)";;
     *"namespaces/team%2Fapps"*) echo '{"id":7,"full_path":"Team/Apps"}';;
     *"--method POST"*) echo '{"id":42}';;
     "repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://git.example/Team/Apps/New.git";;
@@ -4857,6 +5001,7 @@ esac
         target = self.root / "lab/team/apps/new"
         self.assertEqual(self.cli("create", "lab:team/apps/new").stdout, f"{target}\n")
         calls = (self.home / "calls").read_bytes()
+        self.assertIn(b"repo clone git.example/team/apps/new ", calls)
         self.assertEqual(self.cli("clone", "lab:team/apps/new").stdout, f"{target}\n")
         self.assertEqual(self.cli("clone", "lab:Team/Apps/New").stdout, f"{target}\n")
         self.assertEqual(self.cli("path", "--cloned", "lab:Team/Apps/New").stdout, f"{target}\n")
@@ -5677,6 +5822,117 @@ fi
                  "https://forge.example/team/-/demo/-/another/repo.git")
         self.assertEqual(self.cli("clone", "two:team/-/demo", code=1).stdout, "")
 
+    def test_gitlab_clone_disambiguates_groups_named_like_configured_hosts(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "lab": {"dir": "lab", "type": "gitlab", "host": "lab.example:8443"},
+        }}))
+        self.tool("glab", """
+test "$GITLAB_HOST" = lab.example:8443 || exit 99
+if [ "$1" = --version ]; then
+    test "$GLAB_CHECK_UPDATE" = false && test "$GLAB_SEND_TELEMETRY" = false || exit 98
+    echo version >> calls
+    echo "$GLAB_VERSION (fixture)"
+    exit 0
+fi
+test "$1 $2" = "repo clone" || exit 97
+echo "$3" >> calls
+""")
+        calls = self.root / "calls"
+        # A hostname in glab's configuration can be a single label too.
+        paths = ["gitlab.com/group/api", "work/group/web"]
+        for version, prefix in [
+            ("glab version 1.37.0", ""),
+            ("Current glab version: 1.53.0", ""),
+            ("glab 1.133.0", ""),
+            ("glab 1.134.0", "lab.example:8443/"),
+            ("glab 1.141.0+build", "lab.example:8443/"),
+        ]:
+            with self.subTest(version=version):
+                self.env["GLAB_VERSION"] = version
+                calls.unlink(missing_ok=True)
+                self.cli("clone", *(f"lab:{path}" for path in paths))
+                self.assertCountEqual(calls.read_text().splitlines(),
+                                      ["version", *(prefix + path for path in paths)])
+                calls.unlink()
+        self.cli("clone", "lab:work/a", "lab:work/b")
+        self.cli("clone", "--https", "lab:work/group/a", "lab:work/group/b")
+        self.assertCountEqual(calls.read_text().splitlines(), [
+            "work/a", "work/b", "https://lab.example:8443/work/group/a.git",
+            "https://lab.example:8443/work/group/b.git",
+        ])
+
+    def test_gitlab_clone_requires_a_working_glab_before_resolving_a_nested_group(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "lab": {"dir": "lab", "type": "gitlab", "host": "lab.example"},
+        }}))
+        slug = "lab:work/group/app"
+        path = self.env["PATH"]
+        self.env["PATH"] = str(self.tools)
+        self.assertIn("glab is not installed", self.cli("clone", slug, code=1).stderr)
+        self.env["PATH"] = path
+        self.tool("glab", """
+if [ "$1" = --version ]; then echo "glab 1.141.0 (fixture)"; exit 42; fi
+echo "$*" >> calls
+""")
+        self.assertIn("glab --version failed", self.cli("clone", slug, code=1).stderr)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertFalse((self.root / "lab").exists())
+
+    def test_gitlab_clone_uses_the_announced_url_for_dev_builds_and_hosts_that_look_like_schemes(self):
+        self.tool("glab", r"""
+test "$GITLAB_HOST" = "$EXPECTED_HOST" || exit 99
+case "$*" in
+    --version) echo "$GLAB_VERSION" ;;
+    "config get git_protocol --host $EXPECTED_HOST") echo "$GLAB_GIT_PROTOCOL" ;;
+    "api projects/$PROJECT --include")
+        printf 'HTTP/2.0 200 OK\r\n\r\n'
+        cat "$HOME/project" ;;
+    "repo clone "*)
+        echo "$3" >> "$HOME/clones"
+        git init -q "$4" && git -C "$4" remote add origin "$3" ;;
+    *) exit 98 ;;
+esac
+""")
+        def announce(slug, **fields):
+            self.env["PROJECT"] = quote(slug, safe="")
+            (self.home / "project").write_text(json.dumps({"path_with_namespace": slug, **fields}))
+
+        for host, version in (("git", "glab 1.141.0 (fixture)"), ("lab.example", "glab DEV ()")):
+            self.env["GLAB_VERSION"] = version
+            self.env["EXPECTED_HOST"] = f"{host}:8443"
+            (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+                "lab": {"dir": "lab", "type": "gitlab", "host": f"{host}:8443"},
+            }}))
+            for protocol in ("ssh", "https"):
+                with self.subTest(protocol=protocol, version=version):
+                    self.env["GLAB_GIT_PROTOCOL"] = protocol
+                    slug = f"work/group/{host}-{protocol}"
+                    ssh = f"ssh://git@{host}:2222/{slug}.git"
+                    web = f"https://{host}:8443/{slug}.git"
+                    announce(slug, ssh_url_to_repo=ssh, http_url_to_repo=web)
+                    self.cli("clone", f"lab:{slug}")
+                    self.assertEqual(self.git(self.root / "lab" / slug, "remote", "get-url", "origin"),
+                                     ssh if protocol == "ssh" else web)
+        (self.home / "clones").unlink()
+        slug = "work/group/invalid"
+        for protocol, fields in [
+            ("ssh", {"ssh_url_to_repo": f"ssh://git@elsewhere.example:2222/{slug}.git"}),
+            ("ssh", {"ssh_url_to_repo": "ssh://git@lab.example:2222/work/group/other.git"}),
+            ("ssh", {"http_url_to_repo": f"https://lab.example:8443/{slug}.git"}),
+            ("https", {"http_url_to_repo": f"https://lab.example:9443/{slug}.git"}),
+            ("https", {"http_url_to_repo": f"https://name@lab.example:8443/{slug}.git"}),
+        ]:
+            with self.subTest(fields=fields):
+                announce(slug, **fields)
+                self.env["GLAB_GIT_PROTOCOL"] = protocol
+                failed = self.cli("clone", f"lab:{slug}", code=1)
+                self.assertIn("did not announce a matching clone address", failed.stderr)
+                self.assertFalse((self.home / "clones").exists())
+        self.env["GLAB_GIT_PROTOCOL"] = "invalid"
+        failed = self.cli("clone", "lab:work/group/invalid", code=1)
+        self.assertIn("Invalid Git protocol from glab", failed.stderr)
+        self.assertFalse((self.root / "lab/work/group/invalid").exists())
+
     def test_only_gitlab_web_input_shortens_page_links(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
             "lab": {"dir": "lab", "type": "gitlab", "host": "lab.example"},
@@ -6016,7 +6272,9 @@ fi""",
         self.tool(
             "glab",
             """test "$GITLAB_HOST" = lab.example || exit 1
-if [ "$1" = api ]; then
+if [ "$1" = --version ]; then
+  echo 'glab 1.133.0 (fixture)'
+elif [ "$1" = api ]; then
   case "$*" in *membership=true*) ;; *) exit 1 ;; esac
   case "$*" in *--paginate*) ;; *) exit 1 ;; esac
   echo '[{"path_with_namespace":"group/sub/new","archived":false}]'
@@ -6062,6 +6320,54 @@ fi""",
         out = self.cli("clone", "--list", "--forge", "hub", code=1)
         self.assertIn("page 3 failed", out.stderr)
         self.assertEqual(out.stdout, "")
+
+    def test_github_discovery_handles_a_next_link_without_a_last_page(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", r"""
+test "$GH_HOST" = github.com || exit 1
+case "$*" in
+  "api user/repos?per_page=100&affiliation=owner --include")
+    printf 'HTTP/2.0 200 OK\nLink: <https://api.github.com/user/repos?page=2&per_page=100&affiliation=owner>; rel="next"\r\n\r\n'
+    echo '[{"full_name":"me/one","archived":false}]' ;;
+  "api user/repos?per_page=100&affiliation=owner&page=2 --paginate")
+    echo '[{"full_name":"me/two","archived":false}]'
+    test ! -e broken || { echo "page 3 failed" >&2; exit 1; }
+    echo '[{"full_name":"me/three","archived":false}]' ;;
+  *) exit 9 ;;
+esac
+""")
+        args = ("clone", "--owned", "--list", "--forge", "github", "--format=json")
+        self.assertEqual(json.loads(self.cli(*args).stdout),
+                         ["github:me/one", "github:me/two", "github:me/three"])
+        (self.root / "broken").touch()
+        failed = self.cli(*args, code=1)
+        self.assertEqual(failed.stdout, "")
+        self.assertIn("page 3 failed", failed.stderr)
+
+    def test_gitlab_discovery_filters_projects_on_the_server_and_checks_the_result(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({
+            "defaultForge": "lab",
+            "forges": {"lab": {"type": "gitlab", "host": "lab.example:8443", "dir": "lab"}},
+        }))
+        self.tool("glab", """
+test "$GITLAB_HOST" = lab.example:8443 && test "$1" = api || exit 9
+if [ "$2" = user ]; then echo '{"username":"me"}'; exit; fi
+test "$3" = --paginate || exit 8
+echo "$2" >> "$HOME/listings"
+echo '[{"path_with_namespace":"me/app","archived":false},{"path_with_namespace":"me/old","archived":true}]'
+echo '[{"path_with_namespace":"team/app","archived":false}]'
+""")
+        def listed(*flags):
+            return self.cli("clone", "--list", *flags).stdout.splitlines()
+
+        self.assertEqual(listed(), ["lab:me/app", "lab:team/app"])
+        self.assertEqual(listed("--owned"), ["lab:me/app"])
+        self.assertEqual(listed("--owned", "--archived"), ["lab:me/app", "lab:me/old"])
+        self.assertEqual(listed("--archived"), ["lab:me/app", "lab:me/old", "lab:team/app"])
+        base = "projects?per_page=100&membership=true"
+        self.assertEqual((self.home / "listings").read_text().splitlines(), [
+            base + "&archived=false", base + "&owned=true&archived=false", base + "&owned=true", base,
+        ])
 
     def test_discovery_compares_repository_names_within_each_forge(self):
         forges = {
@@ -6431,8 +6737,8 @@ git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3.git" ""
         del self.env["GIT_TERMINAL_PROMPT"]
         # A child that asks on the terminal unless it was told not to.
         ask = """for dest; do :; done
-if [ -n "$GIT_TERMINAL_PROMPT$GH_PROMPT_DISABLED$NO_PROMPT" ]; then
-  echo "${0##*/} $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED $NO_PROMPT" >> refused
+if [ -n "$GIT_TERMINAL_PROMPT$GH_PROMPT_DISABLED$GLAB_NO_PROMPT$NO_PROMPT" ]; then
+  echo "${0##*/} $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED $GLAB_NO_PROMPT $NO_PROMPT" >> refused
 fi
 if ! read -r answer; then
   echo "fatal: could not read Username for 'https://host': terminal prompts disabled" >&2
@@ -6457,7 +6763,7 @@ command -p git init -q "$dest" """
             self.assertRegex(out.stderr, rf"(?m)^{slug}: Clone failed.*--sequential")
         self.assertEqual(
             sorted((self.root / "refused").read_text().splitlines()),
-            ["gh 0 1 1", "git 0 1 1", "glab 0 1 1"],
+            ["gh 0 1 1 1", "git 0 1 1 1", "glab 0 1 1 1"],
         )
         self.assertFalse((self.root / "answers").exists())
         (self.root / "refused").unlink()
@@ -6609,7 +6915,8 @@ exit 255""")
     def clone_doubles(self):
         # Both CLIs take `repo clone <slug> <path>`.
         for name, host in (("gh", "github.com"), ("glab", "lab.example")):
-            self.tool(name, f"""echo "$3" >> "{self.root}/cloned"
+            self.tool(name, f"""if [ "$1" = --version ]; then echo "Current glab version: 1.53.0"; exit 0; fi
+echo "$3" >> "{self.root}/cloned"
 case "$3" in *broken*) echo unavailable >&2; exit 1;; esac
 git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
 

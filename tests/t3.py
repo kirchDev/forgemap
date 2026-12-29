@@ -82,6 +82,18 @@ esac
         return [line.removeprefix("project add ") for line in self.log.read_text().splitlines()
                 if line.startswith("project add ")]
 
+    def test_command_help_explains_automatic_registration(self):
+        for command in ("clone", "create", "fork", "restore", "import", "sync", "mcp"):
+            with self.subTest(command=command):
+                help_text = " ".join(self.cli(command, "--help").stdout.split())
+                self.assertIn("T3 Code", help_text)
+                self.assertIn("integrations.t3code to false", help_text)
+                if command == "sync":
+                    self.assertIn("every selected main checkout", help_text)
+                    self.assertIn("--changed limits only the report", help_text)
+                if command == "import":
+                    self.assertIn("even with --no-write-config", help_text)
+
     def test_sync_once_per_path_across_processes(self):
         self.server()
         origin = self.repo("origin").as_uri()

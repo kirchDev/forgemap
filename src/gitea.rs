@@ -7,6 +7,7 @@ use crate::{
     git,
     layout::Repo,
     output::printable,
+    version::Version,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
@@ -18,7 +19,7 @@ use std::{
 pub const CLI_URL: &str = "https://gitea.com/gitea/cli";
 
 /// `gt --version` prints `gt version 2.1.0 (<date>)` and ends with `built with go<version>`.
-fn check_version(output: &str) -> Result<()> {
+fn check_version(output: &str) -> Result<Version> {
     let version = output
         .lines()
         .next()
@@ -31,32 +32,27 @@ fn check_version(output: &str) -> Result<()> {
                  Install Gitea's from {CLI_URL} and put it first on PATH"
             )
         })?;
-    let major = version
-        .split('.')
-        .next()
-        .and_then(|v| v.parse::<u32>().ok());
-    ensure!(
-        major == Some(2),
-        "gt {version} is not supported. Install version 2 from {CLI_URL}"
-    );
-    Ok(())
+    Version::parse(version)
+        .filter(|_| version.starts_with("2."))
+        .with_context(|| format!("gt {version} is not supported. Install version 2 from {CLI_URL}"))
 }
 
-/// Whether the `gt` on PATH is a supported version of Gitea's CLI. Asks it once.
-pub fn check_cli() -> Result<()> {
-    static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
+/// The supported version of Gitea's CLI on PATH. Asks it once.
+pub fn check_cli() -> Result<&'static Version> {
+    static CHECKED: OnceLock<Result<Version, String>> = OnceLock::new();
     let check = || {
         ensure!(
             git::installed("gt"),
             "gt is not installed. Install Gitea's CLI from {CLI_URL}"
         );
         let out = git::network(git::tool("gt").arg("--version")).context("Cannot run gt")?;
+        ensure!(out.status.success(), "gt --version failed ({})", out.status);
         check_version(&String::from_utf8_lossy(&out.stdout))
     };
     CHECKED
         .get_or_init(|| check().map_err(|e| format!("{e:#}")))
-        .clone()
-        .map_err(|e| anyhow!(e))
+        .as_ref()
+        .map_err(|e| anyhow!(e.clone()))
 }
 
 /// `gt`, bound to the host of the forge.
@@ -203,16 +199,16 @@ pub fn addresses(ctx: &Loaded, repo: &Repo) -> Result<Addresses> {
 
 /// The account that gt uses on this host, after the instance accepted its credentials.
 pub fn login(forge: &Forge) -> Result<String> {
-    let accounts = query(
-        forge,
-        &[
-            "auth",
-            "status",
-            "--verify",
-            "--json",
-            "user,active,verified,error",
-        ],
-    )?;
+    let mut args = vec!["auth", "status"];
+    // gt trims the selection and filters status rows by it. Adding --active
+    // would exclude a selected account other than the host's default.
+    let selected = std::env::var("GITEA_CLI_USER").unwrap_or_default();
+    let selected = selected.trim();
+    if selected.is_empty() && check_cli()?.at_least(2, 3, 0) {
+        args.push("--active");
+    }
+    args.extend(["--verify", "--json", "user,active,verified,error"]);
+    let accounts = query(forge, &args)?;
     let account = match accounts
         .as_array()
         .context("Unexpected output of gt")?
@@ -233,8 +229,15 @@ pub fn login(forge: &Forge) -> Result<String> {
                 .unwrap_or("Credentials not verified")
         )
     );
-    let user = account["user"].as_str().filter(|user| !user.is_empty());
-    Ok(user.context("Missing account name")?.to_owned())
+    let user = account["user"]
+        .as_str()
+        .filter(|user| !user.is_empty())
+        .context("Missing account name")?;
+    ensure!(
+        selected.is_empty() || selected.eq_ignore_ascii_case(user),
+        "gt did not return the account selected by GITEA_CLI_USER"
+    );
+    Ok(user.to_owned())
 }
 
 /// Every repository the account can access, as one JSON array per page.

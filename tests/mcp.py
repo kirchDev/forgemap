@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -101,6 +102,13 @@ class Client:
         self.test.assertTrue(all(part["type"] == "text" for part in result["content"]))
         return [part["text"] for part in result["content"]], result["isError"]
 
+    def text_only(self, name, *, failed=False, **arguments):
+        """A report that must stay in the text even on the latest revision."""
+        result = self.request("tools/call", _meta=META, name=name, arguments=arguments)["result"]
+        self.test.assertEqual(result["isError"], failed)
+        self.test.assertNotIn("structuredContent", result)
+        return [part["text"] for part in result["content"]]
+
     def report(self, name, **arguments):
         texts, failed = self.call(name, **arguments)
         self.test.assertFalse(failed, texts)
@@ -113,6 +121,14 @@ class Client:
 
     def cancel(self, request):
         self.write({"method": "notifications/cancelled", "params": {"requestId": request}})
+
+    def progress(self, token, value):
+        notice = self.receive()
+        self.test.assertEqual(notice.pop("method"), "notifications/progress")
+        params = notice.pop("params")
+        self.test.assertEqual(notice, {})
+        self.test.assertEqual((params["progressToken"], params["progress"]), (token, value))
+        self.test.assertTrue(params["message"])
 
     def silent(self):
         """Nothing else arrives. A ping proves that the server still answers."""
@@ -157,7 +173,7 @@ class Mcp(collection.Fixture):
         self.tool("gh", f"""
 test "$1 $2" = "repo clone" || exit 9
 echo "$3" >> '{self.root.as_posix()}/started'
-while ! test -e '{self.root.as_posix()}/go'; do sleep 0.05; done
+while ! test -e '{self.root.as_posix()}/go'; do test -d '{self.root.as_posix()}' || exit 1; sleep 0.05; done
 /usr/bin/git init -qb main "$4" && /usr/bin/git -C "$4" remote add origin "https://github.com/$3.git" """)
 
     def started(self):
@@ -187,7 +203,7 @@ exec /usr/bin/git "$@" """)
         self.assertEqual(client.request("tools/list")["error"]["code"], -32602)
         self.assertEqual(client.request("initialize")["error"]["code"], -32602)
         for asked, agreed in [("2025-11-25", "2025-11-25"), ("2025-06-18", "2025-06-18"),
-                              ("2024-11-05", "2025-11-25"), ("2099-01-01", "2025-11-25")]:
+                              ("2024-11-05", "2025-11-25"), (MODERN, "2025-11-25"), ("2099-01-01", "2025-11-25")]:
             answer = client.initialize(asked)
             self.assertEqual(answer["protocolVersion"], agreed)
             self.assertEqual(answer["capabilities"], {"tools": {}})
@@ -206,6 +222,7 @@ exec /usr/bin/git "$@" """)
         listed = client.request("tools/list", _meta=META)["result"]
         called = client.request("tools/call", _meta=META, name="list_repositories")["result"]
         self.assertEqual(called["content"], [{"type": "text", "text": "[]"}])
+        self.assertEqual(called["structuredContent"], [])
         for result in (found, listed, called):
             self.assertEqual(result["resultType"], "complete")
             self.assertEqual(result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "forgemap")
@@ -216,11 +233,88 @@ exec /usr/bin/git "$@" """)
         error = client.request("tools/list", _meta={**META, version: "1900-01-01"})["error"]
         self.assertEqual(error["code"], -32022)
         self.assertEqual(error["data"], {"supported": [MODERN], "requested": "1900-01-01"})
-        for meta in ({}, {version: MODERN}, {capabilities: {}}, {version: 1, capabilities: {}}, 7):
+        for meta in (None, {}, {version: MODERN}, {capabilities: {}}, {version: 1, capabilities: {}}, 7):
             error = client.request("server/discover", _meta=meta)["error"]
             self.assertEqual(error["code"], -32602, meta)
         # This version has no ping.
         self.assertEqual(client.request("ping", _meta=META)["error"]["code"], -32601)
+        client.close()
+
+    def test_per_request_metadata_and_legacy_handshake_stay_separate(self):
+        client = Client(self, "--config", str(self.config))
+        # A modern request can be the first message. It never establishes a session.
+        tools = client.request("tools/list", _meta=META)["result"]["tools"]
+        info = {"name": "test", "version": "1"}
+        handshake = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": info}
+        self.assertEqual(client.request("initialize", _meta=META, **handshake)["error"]["code"], -32601)
+        self.assertEqual(client.request("tools/list")["error"]["code"], -32602)
+        client.initialize()
+        version, capabilities = META
+        identity = "io.modelcontextprotocol/clientInfo"
+        for meta in ([], {version: None}, {version: MODERN}, {capabilities: {}}, {**META, capabilities: []},
+                     {identity: info}, {**META, identity: {"name": "test"}}):
+            with self.subTest(meta=meta):
+                reply = client.request("tools/call", _meta=meta, name="list_repositories")
+                self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(client.request("tools/list")["result"], {"tools": tools})
+        self.assertEqual(client.request("tools/list", _meta={**META, identity: info})["result"]["tools"], tools)
+        client.close()
+
+    def test_legacy_clients_can_send_null_for_optional_fields(self):
+        client = Client(self, "--config", str(self.config))
+        for version in ("2025-06-18", "2025-11-25"):
+            client.initialize(version)
+            listed = client.request("tools/list")["result"]
+            self.assertEqual(client.request("tools/list", _meta=None, cursor=None)["result"], listed)
+            result = client.request("tools/call", name="list_repositories", _meta={"progressToken": None})
+            self.assertEqual(result["result"]["content"], [{"type": "text", "text": "[]"}])
+            self.assertEqual(client.request("tools/list", _meta={"progressToken": False})["error"]["code"], -32602)
+        client.close()
+
+    def test_task_metadata_is_ignored_when_the_server_offers_no_tasks(self):
+        client = self.client()
+        ordinary = client.request("tools/call", name="list_repositories")["result"]
+        self.assertFalse(ordinary["isError"])
+        self.assertEqual(client.request("tools/call", name="list_repositories", task={})["result"], ordinary)
+        # A modern client can advertise support for tasks and still receive ordinary results.
+        _, capabilities = META
+        meta = {**META, capabilities: {"extensions": {"io.modelcontextprotocol/tasks": {}}}}
+        self.assertNotIn("extensions", client.request("server/discover", _meta=meta)["result"]["capabilities"])
+        result = client.request("tools/call", name="list_repositories", _meta=meta)["result"]
+        self.assertEqual((result["resultType"], result["structuredContent"]), ("complete", []))
+        client.close()
+
+    def test_tool_list_has_one_page(self):
+        client = self.client()
+        self.assertEqual(client.request("tools/list", cursor=None, _meta=META)["error"]["code"], -32602)
+        for params in ({}, {"_meta": META}):
+            self.assertNotIn("nextCursor", client.request("tools/list", **params)["result"])
+            # Even an empty string would ask for another page.
+            for cursor in ("", "invented", 0):
+                self.assertEqual(client.request("tools/list", cursor=cursor, **params)["error"]["code"], -32602)
+        client.close()
+
+    def test_structured_reports_match_the_text_and_fit_the_revision(self):
+        repo = self.repo("comGithub/team/app")
+        client = Client(self, "--config", str(self.config))
+        for version in ("2025-06-18", "2025-11-25", MODERN):
+            with self.subTest(version=version):
+                if version != MODERN:
+                    client.initialize(version)
+                params = {"_meta": META} if version == MODERN else {}
+                path = client.request("tools/call", name="get_repository_path",
+                                      arguments={"repository": "team/app"}, **params)["result"]
+                self.assertEqual(path["structuredContent"], {"path": str(repo)})
+                self.assertEqual(path["structuredContent"], json.loads(path["content"][0]["text"]))
+                rows = client.request("tools/call", name="list_repositories", **params)["result"]
+                self.assertEqual(json.loads(rows["content"][0]["text"])[0]["localPath"], str(repo))
+                if version == MODERN:
+                    self.assertEqual(rows["structuredContent"], json.loads(rows["content"][0]["text"]))
+                else:
+                    self.assertNotIn("structuredContent", rows)
+                error = client.request("tools/call", name="search_code", **params)["result"]
+                self.assertTrue(error["isError"])
+                self.assertNotIn("structuredContent", error)
         client.close()
 
     def test_tools_and_their_annotations(self):
@@ -228,20 +322,20 @@ exec /usr/bin/git "$@" """)
         self.assertEqual(
             {tool["name"]: (list(tool["inputSchema"]["properties"]), tool["annotations"]) for tool in tools},
             {
-                "list_repositories": (["query", "owner", "tag", "worktrees"], READ),
+                "list_repositories": (["query", "owner", "tag", "worktrees", "limit"], READ),
                 "list_gone_repositories": (["query", "owner", "tag", "worktrees", "limit"],
                                           {**READ, "openWorldHint": True}),
                 "get_repository_path": (["repository"], READ),
-                "get_repository_status": (["query", "owner", "tag", "worktrees"], READ),
-                "get_disk_usage": (["query", "owner", "tag"], READ),
-                "search_code": (["pattern", "regex", "ignore_case", "query", "owner", "tag"], READ),
-                "list_uncloned_repositories": (["query", "forge", "owner", "archived"],
+                "get_repository_status": (["query", "forge", "owner", "tag", "worktrees"], READ),
+                "get_disk_usage": (["query", "forge", "owner", "tag"], READ),
+                "search_code": (["pattern", "regex", "ignore_case", "query", "forge", "owner", "tag"], READ),
+                "list_uncloned_repositories": (["query", "forge", "owner", "archived", "owned", "no_forks"],
                                                {**READ, "openWorldHint": True}),
                 "clone_repository": (["repository", "branch", "history"], change(False, True, True)),
                 "create_repository": (["repository", "visibility", "description", "readme"],
                                       change(False, False, True)),
                 "fork_repository": (["repository"], change(False, True, True)),
-                "fetch_repositories": (["query", "owner", "tag"], change(True, True, True)),
+                "fetch_repositories": (["query", "forge", "owner", "tag", "changed"], change(True, True, True)),
                 "add_worktree": (["repository", "branch", "base"], change(False, False, True)),
                 "tag_repository": (["action", "tag", "repository"], change(True, True, False)),
             },
@@ -375,8 +469,7 @@ exec /usr/bin/git "$@" """)
         (repo / "notes").write_text(f"needle {text}\n", encoding="utf-8")
         self.git(repo, "add", "notes")
         client = self.client()
-        texts, failed = client.call("search_code", pattern="needle")
-        self.assertFalse(failed)
+        texts = client.text_only("search_code", pattern="needle")
         self.assertEqual(json.loads(texts[0])[0]["matches"][0]["text"], f"needle {text}")
         for shown in ("\\u001b", "\\u007f", "\\u009b", "\\u202e", "\\u200b", "\\u3164", "\\udb40\\udc41", "ä 🦀"):
             self.assertIn(shown, texts[0])
@@ -385,11 +478,12 @@ exec /usr/bin/git "$@" """)
     def test_long_results_are_cut_and_say_so(self):
         repo = self.repo("comGithub/team/app")
         (repo / "many").write_text("needle in a line\n" * 5000)
+        (repo / "medium").write_text(("medium" + "x" * 600 + "\n") * 45)
         (repo / "wide").write_text("wide" + "x" * 100_000)
         self.git(repo, "add", ".")
         client = self.client()
-        texts, failed = client.call("search_code", pattern="needle")
-        self.assertFalse(failed)
+
+        texts = client.text_only("search_code", pattern="needle")
         self.assertLess(len(texts[0]), 60_000)
         kept = len(json.loads(texts[0])[0]["matches"])
         self.assertIn(f"{5000 - kept} entries were left out", texts[1])
@@ -397,9 +491,12 @@ exec /usr/bin/git "$@" """)
         every = json.loads(self.cli("grep", "needle", "--format=json").stdout)
         self.assertEqual(len(every[0]["matches"]), 5000)
         self.assertEqual(every[0]["matches"][-1], {"file": "many", "line": 5000, "text": "needle in a line"})
-        texts, _ = client.call("search_code", pattern="wide")
+        texts = client.text_only("search_code", pattern="wide")
         self.assertLess(len(texts[0]), 2000)
         self.assertIn("long texts were shortened", texts[1])
+        # This one fits in the result once. Do not cut it to make a second copy.
+        text, = client.text_only("search_code", pattern="medium")
+        self.assertEqual(len(json.loads(text)[0]["matches"]), 45)
 
     def test_a_search_with_too_many_matches_stops_early(self):
         for name in ("a", "b"):
@@ -425,8 +522,7 @@ exec /usr/bin/git "$@" """)
         good = self.repo("comGithub/team/good")
         (self.repo("comGithub/team/bad") / ".git/HEAD").write_text("broken")
         client = self.client()
-        texts, failed = client.call("get_repository_status")
-        self.assertTrue(failed)
+        texts = client.text_only("get_repository_status", failed=True)
         rows = {row["repo"]: row for row in json.loads(texts[0])}
         self.assertEqual(rows["good"]["localPath"], str(good))
         self.assertIsNone(rows["bad"]["status"])
@@ -465,9 +561,12 @@ exec /usr/bin/git "$@" """)
 
     def test_clone_runs_no_hooks_and_asks_nothing(self):
         directory = self.home / ".config/forgemap"
-        directory.mkdir(parents=True)
+        directory.mkdir(parents=True, mode=0o700)
         hook = {"host": "github.com", "run": ["note"]}
-        (directory / "forgemap.config.json").write_text(json.dumps({"root": str(self.root), "hooks": [hook]}))
+        config = directory / "forgemap.config.json"
+        config.write_text(json.dumps({"root": str(self.root), "hooks": [hook]}))
+        if not WINDOWS:
+            config.chmod(0o600)
         marker = self.root.as_posix()
         self.tool("note", f"touch '{marker}/hook-ran'")
         self.tool("gh", f"""
@@ -476,11 +575,10 @@ env > '{marker}/environment'
 cat > '{marker}/stdin'
 /usr/bin/git init -qb main "$4" && /usr/bin/git -C "$4" remote add origin "https://github.com/$3.git" &&
     echo printed && shift 4 && echo "options: $*" """)
-        self.env["FORGEMAP_CONFIG"] = str(directory / "forgemap.config.json")
+        self.env["FORGEMAP_CONFIG"] = str(config)
         client = self.client(config=False)
         path = self.root / "comGithub/team/app"
-        texts, failed = client.call("clone_repository", repository="github:team/app", history="shallow")
-        self.assertFalse(failed, texts)
+        texts = client.text_only("clone_repository", repository="github:team/app", history="shallow")
         self.assertEqual(json.loads(texts[0]), [{"slug": "github:team/app", "path": str(path)}])
         self.assertIn("printed\noptions: -- --depth=1", texts[1])
         environment = (self.root / "environment").read_text().splitlines()
@@ -562,14 +660,47 @@ test "$1 $2" = "repo clone" || exit 1
 
     def test_uncloned_repositories(self):
         self.repo("comGithub/team/here", "https://github.com/team/here.git")
-        rows = [{"full_name": f"team/{name}", "archived": name == "old"} for name in ("here", "new", "old")]
+        rows = [{"full_name": f"team/{name}", "archived": name == "old", "fork": name == "new"}
+                for name in ("here", "new", "old")]
+        owned = [{"full_name": "me/mine", "archived": False}]
         self.tool("gh", f"""test "$1" = api || exit 9
-printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{json.dumps(rows)}'""")
+case "$2" in *affiliation=owner*) rows='{json.dumps(owned)}';; *) rows='{json.dumps(rows)}';; esac
+printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' "$rows" """)
         client = self.client()
         self.assertEqual(client.report("list_uncloned_repositories"), ["github:team/new"])
         every = client.report("list_uncloned_repositories", archived=True, owner="team", forge="github")
         self.assertEqual(every, ["github:team/new", "github:team/old"])
         self.assertEqual(client.report("list_uncloned_repositories", owner="absent"), [])
+        self.assertEqual(client.report("list_uncloned_repositories", archived=True, no_forks=True), ["github:team/old"])
+        self.assertEqual(client.report("list_uncloned_repositories", owned=True), ["github:me/mine"])
+        local, = client.report("list_repositories")
+        self.assertEqual(local["repo"], "here")
+
+    def test_limit_and_forge_filters_narrow_the_existing_commands(self):
+        self.config.write_text(json.dumps({"defaultForge": "one", "forges": {
+            key: {"type": "git", "host": f"{key}.example", "dir": key} for key in ("one", "two")}}))
+        origin = self.repo("origin/team/app")
+        for key in ("one", "two"):
+            repo = self.repo(f"{key}/team/app")
+            self.git(repo, "remote", "add", "origin", origin.as_uri())
+            (repo / "file").write_text("needle\n")
+            self.git(repo, "add", "file")
+        client = self.client()
+        self.assertEqual(len(client.report("list_repositories")), 2)
+        self.assertEqual(len(client.report("list_repositories", limit=1, worktrees=True)), 1)
+        self.assertEqual(client.report("list_repositories", limit=0), [])
+        self.assertIn("nonnegative integer", client.fail("list_repositories", limit=-1))
+        status, = client.report("get_repository_status", forge="one", owner="team")
+        self.assertEqual(status["forge"], "one")
+        usage, = client.report("get_disk_usage", forge="one")["forges"]
+        self.assertEqual(usage["forge"], "one")
+        found, = client.report("search_code", pattern="needle", forge="one")
+        self.assertEqual(found["slug"], "one:team/app")
+        fetched, = client.report("fetch_repositories", forge="one", changed=True)
+        self.assertEqual((fetched["forge"], fetched["status"]), ("one", "updated"))
+        self.assertEqual(client.report("fetch_repositories", forge="one", changed=True), [])
+        self.assertEqual(self.git(self.root / "two/team/app", "for-each-ref", "refs/remotes"), "")
+        client.close()
 
     def test_gone_repositories_reports_a_move_with_its_worktree(self):
         repo = self.repo("comGithub/team/backup", "https://github.com/original/old.git")
@@ -758,8 +889,9 @@ exec /usr/bin/git "$@" """)
         client.silent()
         self.assertEqual(self.started(), ["team/a"])
         # An id can be used again only after its answer.
-        client.write({"id": calls[0], "method": "tools/call", "params": {"name": "list_repositories"}})
-        self.assertEqual(client.receive()["error"]["code"], -32600)
+        for method in ("tools/call", "tools/list", "ping"):
+            client.write({"id": calls[0], "method": method, "params": {"name": "list_repositories"}})
+            self.assertEqual(client.receive()["error"]["code"], -32600)
         client.cancel(calls[1])
         client.silent()
         (self.root / "go").touch()
@@ -779,6 +911,109 @@ exec /usr/bin/git "$@" """)
                 answer = client.receive()
                 calls.remove(answer["id"])
                 self.assertFalse(answer["result"]["isError"], answer)
+        client.close()
+
+    def test_progress_is_per_call_and_stops_on_cancellation(self):
+        self.slow_clone()
+        client = self.client()
+        first = client.send("tools/call", name="clone_repository", arguments={"repository": "team/one"},
+                            _meta={**META, "progressToken": 0})
+        client.progress(0, 0)
+        client.progress(0, 1)
+        self.wait_for(self.started)
+        duplicate = client.request("tools/call", name="list_repositories", _meta={"progressToken": 0})
+        self.assertEqual(duplicate["error"]["code"], -32602)
+        second = client.send("tools/call", name="clone_repository", arguments={"repository": "team/two"},
+                             _meta={"progressToken": "other"})
+        client.progress("other", 0)
+        client.cancel(second)
+        client.silent()
+        # Reuse the token immediately and cancel before reading any progress. A queued
+        # notification can already be in flight, but cannot follow the ping reply.
+        early = client.send("tools/call", name="clone_repository", arguments={"repository": "team/three"},
+                            _meta={**META, "progressToken": "other"})
+        client.cancel(early)
+        ping = client.send("ping")
+        reply = client.receive()
+        if reply.get("method") == "notifications/progress":
+            self.assertEqual((reply["params"]["progressToken"], reply["params"]["progress"]), ("other", 0))
+            reply = client.receive()
+        self.assertEqual(reply, {"id": ping, "result": {}})
+        (self.root / "go").touch()
+        answer = client.receive()
+        self.assertEqual(answer["id"], first)
+        self.assertFalse(answer["result"]["isError"])
+        self.assertEqual(self.started(), ["team/one"])
+        # Tokens are free again after the report. A legacy client can opt in too.
+        third = client.send("tools/call", name="list_repositories", _meta={"progressToken": 0})
+        client.progress(0, 0)
+        client.progress(0, 1)
+        self.assertEqual(client.receive()["id"], third)
+        client.close()
+
+    def test_invalid_progress_tokens_start_no_command(self):
+        self.repo("comGithub/team/app")
+        client = self.client()
+        for token in (None, True, 2.5, {}, []):
+            with self.subTest(token=token):
+                reply = client.request("tools/call", name="tag_repository", _meta={**META, "progressToken": token},
+                                       arguments={"repository": "team/app", "action": "add", "tag": "unexpected"})
+                self.assertEqual(reply["error"]["code"], -32602)
+        self.assertEqual(client.report("list_repositories", tag="unexpected"), [])
+        client.close()
+
+    def test_a_full_output_pipe_does_not_hold_up_cancellation(self):
+        self.repo("comGithub/team/app")
+        # A connection held by git grep closes as soon as the process group dies.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            self.env["FIXTURE_PYTHON"] = sys.executable.replace(os.sep, "/")
+            self.tool("git", f"""
+case " $* " in *" grep "*)
+    exec "$FIXTURE_PYTHON" -I -c 'import socket
+socket.create_connection(("127.0.0.1", {listener.getsockname()[1]})).recv(1)' ;;
+esac
+exec /usr/bin/git "$@" """)
+            for stage in (1, 0):
+                with self.subTest(stage=stage):
+                    self.check_blocked_progress(listener, stage)
+
+    def check_blocked_progress(self, listener, stage):
+        paused, resume = threading.Event(), threading.Event()
+
+        class Paused(Client):
+            def read(self):
+                stream = self.process.stdout
+                for _ in range(stage):
+                    self.messages.put(stream.readline())
+                first = stream.read(1)
+                paused.set()
+                resume.wait()
+                self.messages.put(first + stream.readline())
+                super().read()
+
+        client = Paused(self, "--config", str(self.config))
+        self.addCleanup(resume.set)
+        # Stop in the middle of a notification much larger than the pipe.
+        token = "p" * (512 << 10)
+        call = client.send("tools/call", name="search_code", arguments={"pattern": "x"},
+                           _meta={**META, "progressToken": token})
+        self.assertTrue(paused.wait(10))
+        with listener.accept()[0] as search:
+            search.settimeout(5)
+            ping = client.send("ping")
+            client.cancel(call)
+            try:
+                self.assertEqual(search.recv(1), b"")
+            except ConnectionResetError:
+                pass  # A killed process may reset the connection.
+        resume.set()
+        # Only the notification already in flight may finish after cancellation.
+        for value in range(stage + 1):
+            client.progress(token, value)
+        self.assertEqual(client.receive(), {"id": ping, "result": {}})
         client.close()
 
     def test_too_many_calls_are_refused(self):
