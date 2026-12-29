@@ -6321,6 +6321,29 @@ fi""",
         self.assertIn("page 3 failed", out.stderr)
         self.assertEqual(out.stdout, "")
 
+    def test_github_discovery_handles_a_next_link_without_a_last_page(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.tool("gh", r"""
+test "$GH_HOST" = github.com || exit 1
+case "$*" in
+  "api user/repos?per_page=100&affiliation=owner --include")
+    printf 'HTTP/2.0 200 OK\nLink: <https://api.github.com/user/repos?page=2&per_page=100&affiliation=owner>; rel="next"\r\n\r\n'
+    echo '[{"full_name":"me/one","archived":false}]' ;;
+  "api user/repos?per_page=100&affiliation=owner&page=2 --paginate")
+    echo '[{"full_name":"me/two","archived":false}]'
+    test ! -e broken || { echo "page 3 failed" >&2; exit 1; }
+    echo '[{"full_name":"me/three","archived":false}]' ;;
+  *) exit 9 ;;
+esac
+""")
+        args = ("clone", "--owned", "--list", "--forge", "github", "--format=json")
+        self.assertEqual(json.loads(self.cli(*args).stdout),
+                         ["github:me/one", "github:me/two", "github:me/three"])
+        (self.root / "broken").touch()
+        failed = self.cli(*args, code=1)
+        self.assertEqual(failed.stdout, "")
+        self.assertIn("page 3 failed", failed.stderr)
+
     def test_discovery_compares_repository_names_within_each_forge(self):
         forges = {
             "first": {"type": "github", "host": "hub.example", "dir": "first"},

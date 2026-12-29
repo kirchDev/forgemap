@@ -40,7 +40,7 @@ fn api(forge: &Forge, endpoint: &str, option: Option<&str>) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// The first page names the last one, so the rest can load at the same time.
+/// When the first page names the last one, the rest can load at the same time.
 fn github_pages(forge: &Forge, endpoint: &str) -> Result<Vec<Vec<u8>>> {
     let mut first = api(forge, endpoint, Some("--include"))?;
     let end = first
@@ -48,7 +48,13 @@ fn github_pages(forge: &Forge, endpoint: &str) -> Result<Vec<Vec<u8>>> {
         .position(|w| w == b"\r\n\r\n")
         .context("Missing API response headers")?;
     let body = first.split_off(end + 4);
-    let last = last_page(&String::from_utf8_lossy(&first))?;
+    let Some(last) = last_page(&String::from_utf8_lossy(&first))? else {
+        // GitHub omits rel="last" when it cannot calculate the total. Keep the
+        // original host and filters, and let gh follow the remaining pages.
+        let rest = api(forge, &format!("{endpoint}&page=2"), Some("--paginate"))?;
+        ensure!(!rest.trim_ascii().is_empty(), "Empty API response");
+        return Ok(vec![body, rest]);
+    };
     let rest: Vec<_> = (2..=last).collect();
     let mut pages = vec![body];
     for page in git::pool(&rest, 6, |n| {
@@ -59,13 +65,16 @@ fn github_pages(forge: &Forge, endpoint: &str) -> Result<Vec<Vec<u8>>> {
     Ok(pages)
 }
 
-fn last_page(headers: &str) -> Result<usize> {
+fn last_page(headers: &str) -> Result<Option<usize>> {
     let Some(link) = headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("link").then_some(value)
     }) else {
-        return Ok(1);
+        return Ok(Some(1));
     };
+    if link.contains("rel=\"next\"") && !link.contains("rel=\"last\"") {
+        return Ok(None);
+    }
     link.split(',')
         .find(|part| part.contains("rel=\"last\""))
         .and_then(|part| part.split_once('<')?.1.split_once('>'))
@@ -74,6 +83,7 @@ fn last_page(headers: &str) -> Result<usize> {
             let (_, page) = url.query_pairs().find(|(key, _)| key == "page")?;
             page.parse().ok()
         })
+        .map(Some)
         .context("Unexpected API pagination header")
 }
 
