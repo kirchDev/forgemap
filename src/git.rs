@@ -9,6 +9,7 @@ use crate::{
     platform,
     projects::{Projects, folder},
     tree,
+    version::Version,
 };
 use anstyle::Style;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -22,6 +23,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::OnceLock,
 };
 
 /// Read independent repository state concurrently while retaining scan order in reports.
@@ -328,6 +330,14 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
+
+fn quiet_glab(cmd: &mut Command) {
+    cmd.env("GLAB_NO_PROMPT", "1")
+        .env("GLAB_CHECK_UPDATE", "false")
+        .env("GLAB_SEND_TELEMETRY", "false")
+        .env("GLAB_NO_MINDER_PROMPT", "true");
+}
+
 /// Network commands must finish even when an SSH helper is hung.
 pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
     output_within(command, std::time::Duration::from_secs(30))
@@ -461,10 +471,7 @@ pub fn look_up(f: &Forge, slug: &str, origin: &str) -> Result<Option<Remote>> {
             (format!("repos/{slug}"), "full_name")
         }
         "gitlab" => {
-            cmd.env("GLAB_NO_PROMPT", "1")
-                .env("GLAB_CHECK_UPDATE", "false")
-                .env("GLAB_SEND_TELEMETRY", "false")
-                .env("GLAB_NO_MINDER_PROMPT", "true");
+            quiet_glab(&mut cmd);
             let project: String = url::form_urlencoded::byte_serialize(slug.as_bytes()).collect();
             (format!("projects/{project}"), "path_with_namespace")
         }
@@ -704,8 +711,52 @@ fn github_mirror_credentials(cmd: &mut Command, forge: &Forge) -> Result<()> {
     Ok(())
 }
 
-fn gitlab_mirror_target(ctx: &Loaded, forge: &Forge, repo: &Repo) -> Result<String> {
+/// Development builds can report `glab DEV ()`. Only a successful invocation
+/// with no release number is an unknown version.
+fn glab_version(forge: &Forge) -> Result<Option<&'static Version>> {
+    static VERSION: OnceLock<Result<Option<Version>, String>> = OnceLock::new();
+    let check = || -> Result<Option<Version>> {
+        ensure!(
+            installed("glab"),
+            "glab is not installed. Install the GitLab CLI"
+        );
+        let mut cmd = adapter(forge)?;
+        quiet_glab(&mut cmd);
+        let out = network(cmd.arg("--version")).context("Cannot run glab --version")?;
+        ensure!(
+            out.status.success(),
+            "glab --version failed ({})",
+            out.status
+        );
+        let output = String::from_utf8_lossy(&out.stdout);
+        Ok(["glab version ", "Current glab version: ", "glab "]
+            .into_iter()
+            .find_map(|prefix| output.strip_prefix(prefix))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(Version::parse))
+    };
+    VERSION
+        .get_or_init(|| check().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(|e| anyhow!(e.clone()))
+}
+
+/// glab reads a host like git:8443 as a URL, even without the two slashes.
+fn glab_reads_as_url(host: &str) -> bool {
+    host.split_once(':').is_some_and(|(name, _)| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "git" | "ssh" | "http" | "https"
+        )
+    })
+}
+
+/// glab passes an explicit URL straight to Git. Use the project's own address
+/// for the configured protocol, including the server's SSH port.
+fn gitlab_announced_target(ctx: &Loaded, forge: &Forge, repo: &Repo) -> Result<String> {
     let mut cmd = adapter(forge)?;
+    quiet_glab(&mut cmd);
     let protocol = network(cmd.args(["config", "get", "git_protocol", "--host", &forge.host]))?;
     ensure!(
         protocol.status.success(),
@@ -1227,6 +1278,7 @@ pub fn clone_one(
     let mut c = forge_command(f)?;
     let mut sources = Vec::new();
     let mut announced = None;
+    let mut gitlab_path = None;
     let gitea = f.kind == "gitea";
     let target = if let Some(prefix) = &prefix {
         let target;
@@ -1239,7 +1291,25 @@ pub fn clone_one(
         };
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
-            None if mirror && f.kind == "gitlab" => gitlab_mirror_target(ctx, f, &r)?,
+            None if mirror && f.kind == "gitlab" => gitlab_announced_target(ctx, f, &r)?,
+            None if f.kind == "gitlab" && r.owner.contains('/') => {
+                ensure!(
+                    crate::address::is_host(&f.host),
+                    "GitLab needs a host with an optional port"
+                );
+                // From 1.134 a configured host wins over a same-named group.
+                // Older versions would take the host prefix for another group.
+                match glab_version(f)? {
+                    Some(v) if !v.at_least(1, 134, 0) => r.slug(),
+                    Some(_) if !glab_reads_as_url(&f.host) => {
+                        // Only glab gets the prefix. The SSH check needs the plain slug.
+                        let slug = r.slug();
+                        gitlab_path = Some(format!("{}/{slug}", f.host));
+                        slug
+                    }
+                    _ => gitlab_announced_target(ctx, f, &r)?,
+                }
+            }
             None if !f.uses_git() => r.slug(),
             Some("ssh") if gitea => {
                 // Given an SSH address, gt asks the server for it again and uses the second
@@ -1270,7 +1340,9 @@ pub fn clone_one(
     if !f.uses_git() {
         c.arg("repo");
     }
-    c.arg("clone").arg(&target).arg(&r.path);
+    c.arg("clone")
+        .arg(gitlab_path.as_ref().unwrap_or(&target))
+        .arg(&r.path);
     if gitea {
         // With a parent, gt would make the default branch of a fork track the parent.
         c.arg("--no-upstream");

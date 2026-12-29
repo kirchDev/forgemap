@@ -4908,6 +4908,7 @@ cat "$HOME/project"
         self.tool("glab", """
 echo "$*" >> "$HOME/calls"
 case "$*" in
+    --version) echo "glab 1.134.0 (fixture)";;
     *"namespaces/team%2Fapps"*) echo '{"id":7,"full_path":"Team/Apps"}';;
     *"--method POST"*) echo '{"id":42}';;
     "repo clone "*) git init -q "$4" && git -C "$4" remote add origin "https://git.example/Team/Apps/New.git";;
@@ -4917,6 +4918,7 @@ esac
         target = self.root / "lab/team/apps/new"
         self.assertEqual(self.cli("create", "lab:team/apps/new").stdout, f"{target}\n")
         calls = (self.home / "calls").read_bytes()
+        self.assertIn(b"repo clone git.example/team/apps/new ", calls)
         self.assertEqual(self.cli("clone", "lab:team/apps/new").stdout, f"{target}\n")
         self.assertEqual(self.cli("clone", "lab:Team/Apps/New").stdout, f"{target}\n")
         self.assertEqual(self.cli("path", "--cloned", "lab:Team/Apps/New").stdout, f"{target}\n")
@@ -5737,6 +5739,117 @@ fi
                  "https://forge.example/team/-/demo/-/another/repo.git")
         self.assertEqual(self.cli("clone", "two:team/-/demo", code=1).stdout, "")
 
+    def test_gitlab_clone_disambiguates_groups_named_like_configured_hosts(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "lab": {"dir": "lab", "type": "gitlab", "host": "lab.example:8443"},
+        }}))
+        self.tool("glab", """
+test "$GITLAB_HOST" = lab.example:8443 || exit 99
+if [ "$1" = --version ]; then
+    test "$GLAB_CHECK_UPDATE" = false && test "$GLAB_SEND_TELEMETRY" = false || exit 98
+    echo version >> calls
+    echo "$GLAB_VERSION (fixture)"
+    exit 0
+fi
+test "$1 $2" = "repo clone" || exit 97
+echo "$3" >> calls
+""")
+        calls = self.root / "calls"
+        # A hostname in glab's configuration can be a single label too.
+        paths = ["gitlab.com/group/api", "work/group/web"]
+        for version, prefix in [
+            ("glab version 1.37.0", ""),
+            ("Current glab version: 1.53.0", ""),
+            ("glab 1.133.0", ""),
+            ("glab 1.134.0", "lab.example:8443/"),
+            ("glab 1.141.0+build", "lab.example:8443/"),
+        ]:
+            with self.subTest(version=version):
+                self.env["GLAB_VERSION"] = version
+                calls.unlink(missing_ok=True)
+                self.cli("clone", *(f"lab:{path}" for path in paths))
+                self.assertCountEqual(calls.read_text().splitlines(),
+                                      ["version", *(prefix + path for path in paths)])
+                calls.unlink()
+        self.cli("clone", "lab:work/a", "lab:work/b")
+        self.cli("clone", "--https", "lab:work/group/a", "lab:work/group/b")
+        self.assertCountEqual(calls.read_text().splitlines(), [
+            "work/a", "work/b", "https://lab.example:8443/work/group/a.git",
+            "https://lab.example:8443/work/group/b.git",
+        ])
+
+    def test_gitlab_clone_requires_a_working_glab_before_resolving_a_nested_group(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+            "lab": {"dir": "lab", "type": "gitlab", "host": "lab.example"},
+        }}))
+        slug = "lab:work/group/app"
+        path = self.env["PATH"]
+        self.env["PATH"] = str(self.tools)
+        self.assertIn("glab is not installed", self.cli("clone", slug, code=1).stderr)
+        self.env["PATH"] = path
+        self.tool("glab", """
+if [ "$1" = --version ]; then echo "glab 1.141.0 (fixture)"; exit 42; fi
+echo "$*" >> calls
+""")
+        self.assertIn("glab --version failed", self.cli("clone", slug, code=1).stderr)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertFalse((self.root / "lab").exists())
+
+    def test_gitlab_clone_uses_the_announced_url_for_dev_builds_and_hosts_that_look_like_schemes(self):
+        self.tool("glab", r"""
+test "$GITLAB_HOST" = "$EXPECTED_HOST" || exit 99
+case "$*" in
+    --version) echo "$GLAB_VERSION" ;;
+    "config get git_protocol --host $EXPECTED_HOST") echo "$GLAB_GIT_PROTOCOL" ;;
+    "api projects/$PROJECT --include")
+        printf 'HTTP/2.0 200 OK\r\n\r\n'
+        cat "$HOME/project" ;;
+    "repo clone "*)
+        echo "$3" >> "$HOME/clones"
+        git init -q "$4" && git -C "$4" remote add origin "$3" ;;
+    *) exit 98 ;;
+esac
+""")
+        def announce(slug, **fields):
+            self.env["PROJECT"] = quote(slug, safe="")
+            (self.home / "project").write_text(json.dumps({"path_with_namespace": slug, **fields}))
+
+        for host, version in (("git", "glab 1.141.0 (fixture)"), ("lab.example", "glab DEV ()")):
+            self.env["GLAB_VERSION"] = version
+            self.env["EXPECTED_HOST"] = f"{host}:8443"
+            (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
+                "lab": {"dir": "lab", "type": "gitlab", "host": f"{host}:8443"},
+            }}))
+            for protocol in ("ssh", "https"):
+                with self.subTest(protocol=protocol, version=version):
+                    self.env["GLAB_GIT_PROTOCOL"] = protocol
+                    slug = f"work/group/{host}-{protocol}"
+                    ssh = f"ssh://git@{host}:2222/{slug}.git"
+                    web = f"https://{host}:8443/{slug}.git"
+                    announce(slug, ssh_url_to_repo=ssh, http_url_to_repo=web)
+                    self.cli("clone", f"lab:{slug}")
+                    self.assertEqual(self.git(self.root / "lab" / slug, "remote", "get-url", "origin"),
+                                     ssh if protocol == "ssh" else web)
+        (self.home / "clones").unlink()
+        slug = "work/group/invalid"
+        for protocol, fields in [
+            ("ssh", {"ssh_url_to_repo": f"ssh://git@elsewhere.example:2222/{slug}.git"}),
+            ("ssh", {"ssh_url_to_repo": "ssh://git@lab.example:2222/work/group/other.git"}),
+            ("ssh", {"http_url_to_repo": f"https://lab.example:8443/{slug}.git"}),
+            ("https", {"http_url_to_repo": f"https://lab.example:9443/{slug}.git"}),
+            ("https", {"http_url_to_repo": f"https://name@lab.example:8443/{slug}.git"}),
+        ]:
+            with self.subTest(fields=fields):
+                announce(slug, **fields)
+                self.env["GLAB_GIT_PROTOCOL"] = protocol
+                failed = self.cli("clone", f"lab:{slug}", code=1)
+                self.assertIn("did not announce a matching clone address", failed.stderr)
+                self.assertFalse((self.home / "clones").exists())
+        self.env["GLAB_GIT_PROTOCOL"] = "invalid"
+        failed = self.cli("clone", "lab:work/group/invalid", code=1)
+        self.assertIn("Invalid Git protocol from glab", failed.stderr)
+        self.assertFalse((self.root / "lab/work/group/invalid").exists())
+
     def test_only_gitlab_web_input_shortens_page_links(self):
         (self.root / "forgemap.config.json").write_text(json.dumps({"forges": {
             "lab": {"dir": "lab", "type": "gitlab", "host": "lab.example"},
@@ -6076,7 +6189,9 @@ fi""",
         self.tool(
             "glab",
             """test "$GITLAB_HOST" = lab.example || exit 1
-if [ "$1" = api ]; then
+if [ "$1" = --version ]; then
+  echo 'glab 1.133.0 (fixture)'
+elif [ "$1" = api ]; then
   case "$*" in *membership=true*) ;; *) exit 1 ;; esac
   case "$*" in *--paginate*) ;; *) exit 1 ;; esac
   echo '[{"path_with_namespace":"group/sub/new","archived":false}]'
@@ -6491,8 +6606,8 @@ git init -q "$4" && git -C "$4" remote add origin "https://github.com/$3.git" ""
         del self.env["GIT_TERMINAL_PROMPT"]
         # A child that asks on the terminal unless it was told not to.
         ask = """for dest; do :; done
-if [ -n "$GIT_TERMINAL_PROMPT$GH_PROMPT_DISABLED$NO_PROMPT" ]; then
-  echo "${0##*/} $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED $NO_PROMPT" >> refused
+if [ -n "$GIT_TERMINAL_PROMPT$GH_PROMPT_DISABLED$GLAB_NO_PROMPT$NO_PROMPT" ]; then
+  echo "${0##*/} $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED $GLAB_NO_PROMPT $NO_PROMPT" >> refused
 fi
 if ! read -r answer; then
   echo "fatal: could not read Username for 'https://host': terminal prompts disabled" >&2
@@ -6517,7 +6632,7 @@ command -p git init -q "$dest" """
             self.assertRegex(out.stderr, rf"(?m)^{slug}: Clone failed.*--sequential")
         self.assertEqual(
             sorted((self.root / "refused").read_text().splitlines()),
-            ["gh 0 1 1", "git 0 1 1", "glab 0 1 1"],
+            ["gh 0 1 1 1", "git 0 1 1 1", "glab 0 1 1 1"],
         )
         self.assertFalse((self.root / "answers").exists())
         (self.root / "refused").unlink()
@@ -6669,7 +6784,8 @@ exit 255""")
     def clone_doubles(self):
         # Both CLIs take `repo clone <slug> <path>`.
         for name, host in (("gh", "github.com"), ("glab", "lab.example")):
-            self.tool(name, f"""echo "$3" >> "{self.root}/cloned"
+            self.tool(name, f"""if [ "$1" = --version ]; then echo "Current glab version: 1.53.0"; exit 0; fi
+echo "$3" >> "{self.root}/cloned"
 case "$3" in *broken*) echo unavailable >&2; exit 1;; esac
 git init -q "$4" && git -C "$4" remote add origin "git@{host}:$3.git" """)
 
