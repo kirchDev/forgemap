@@ -7,6 +7,7 @@ import threading
 import unittest
 
 import collection
+from mcp import Client
 from collection import Fixture
 
 
@@ -123,6 +124,22 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         self.assertCountEqual(self.adds(), [str(self.root / "comGithub" / name) for name in
                               ("Me/tool", "team/created", "team/new", "team/existing", "team/restored")])
         self.assertEqual(self.log.read_text().count("mcp url --json"), 4)
+
+    def test_registration_opt_out_for_existing_mcp_clones_and_import_without_config_writes(self):
+        self.server()
+        existing = self.repo("comGithub/team/tool", "https://github.com/team/tool")
+        imported = self.repo("collection/hub/team/app", "https://github.com/team/app")
+        for enabled in (False, "auto"):
+            self.config.write_text(json.dumps({"integrations": {"t3code": enabled}}))
+            client = Client(self, "--config", str(self.config))
+            client.initialize()
+            client.report("clone_repository", repository="team/tool")
+            client.close()
+            self.cli("import", self.root / "collection", "--no-write-config", "--no-remote-check")
+            self.assertFalse((self.root / "collection/forgemap.config.yaml").exists())
+            if not enabled:
+                self.assertEqual(self.log.read_text(), "")
+        self.assertEqual(self.adds(), [str(existing), str(imported)])
 
     def test_import_registers_only_final_checkouts(self):
         self.server()
