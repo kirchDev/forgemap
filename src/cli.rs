@@ -20,6 +20,21 @@ fn no_hooks() -> Arg {
         "Skip the hooks of your user-level config for new clones",
     )
 }
+fn agent_sessions() -> Arg {
+    let help = "Try to migrate supported Claude Code and Codex session state";
+    flag("agents", help).long_help(format!(
+        "{help}.\n\
+         If ownership is unclear or the checkout has paginated Codex history,\n\
+         forgemap warns and leaves that agent's state in place.\n\
+         The checkout can still move."
+    ))
+}
+fn t3_help(action: &str) -> String {
+    format!(
+        "With t3 on PATH and T3 Code running locally, {action}\n\
+         Set integrations.t3code to false to disable automatic registration."
+    )
+}
 pub fn command() -> Command {
     Command::new("forgemap")
         .about("Manage a local repository layout")
@@ -97,6 +112,9 @@ fn backup() -> Command {
 fn restore() -> Command {
     Command::new("restore")
         .about("Clone the repositories from a backup file that are missing in the layout")
+        .after_long_help(t3_help(
+            "restore can add newly cloned checkouts as projects.",
+        ))
         .arg(
             Arg::new("file")
                 .help("File written by forgemap backup")
@@ -357,7 +375,7 @@ fn validate() -> Command {
             "fix",
             "Move misplaced checkouts to their local origin's layout path",
         ))
-        .arg(flag("agents", "Carry agent session state when moving a checkout").requires("fix"))
+        .arg(agent_sessions().requires("fix"))
         .arg(flag("yes", "Skip confirmation for layout repairs").requires("fix"))
         .arg(flag("json", "Emit a machine-readable JSON report"))
         .arg(
@@ -372,6 +390,10 @@ fn validate() -> Command {
 fn sync() -> Command {
     Command::new("sync")
         .about("Run git fetch (or --pull) across every cloned repo, in parallel")
+        .after_long_help(t3_help(
+            "sync can add every selected main checkout as a project.\n\
+             --changed limits only the report. A dry run skips registration.",
+        ))
         .arg(flag(
             "dry-run",
             "Show which repositories would be fetched, pulled or skipped",
@@ -595,7 +617,7 @@ fn move_command() -> Command {
 .arg(flag("all","Move every repo whose folder does not match its origin"))
 .arg(flag("remote-check","Ask the forge whether the remote moved, and repoint origin too"))
 .arg(flag("no-remote-check","Disable remote-check").conflicts_with("remote-check"))
-.arg(flag("agents","Carry Claude Code and Codex session state along, so resume keeps working"))
+.arg(agent_sessions())
 .arg(flag("dry-run","Only report what would happen; never prompt or move"))
 .arg(flag("yes","Skip the confirmation for --all"))
 .arg(option("config","Path to the forgemap config (overrides walk-up discovery)").value_parser(value_parser!(PathBuf)))
@@ -624,6 +646,10 @@ fn mcp() -> Command {
              cannot delete or move repositories, run other commands or change the config. An \
              agent with a shell should use the CLI and the agent skill instead.",
         )
+        .after_long_help(t3_help(
+            "the clone, create, fork and fetch tools can add projects.\n\
+             An unfiltered fetch can register every main checkout.",
+        ))
         .arg(
             option(
                 "config",
@@ -647,6 +673,8 @@ fn info() -> Command {
 
 fn import() -> Command {
     Command::new("import").about("Adopt an existing repo tree: reconcile folders against git remotes and derive a config")
+.after_long_help(t3_help("import can add checkouts as projects,\n\
+    even with --no-write-config and --no-remote-check. It uses the paths after any --fix moves."))
 .arg(Arg::new("path").help("Directory laid out as <server>/<owner>/<repo>").required(true).value_parser(value_parser!(PathBuf)))
 .arg(option("type","Layout type (currently only \"forgemap\")"))
 .arg(option("format","Output format: pretty (default), json, or yaml"))
@@ -659,8 +687,12 @@ fn import() -> Command {
 .arg(flag("force","Overwrite an existing config instead of augmenting it"))
 }
 
+const T3_REMOVAL: &str = "After deletion, forgemap may also remove a T3 Code project it created.\n\
+    T3 cannot detect every change or use. Set integrations.t3code to false to keep projects.";
+
 fn delete() -> Command {
     Command::new("delete").about("Delete one local repo by slug, behind the same safety gates as cleanup (no staleness requirement)")
+.after_long_help(T3_REMOVAL)
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL").required(true))
 .arg(flag("dry-run","Only report what would happen; never prompt or delete"))
 .arg(flag("yes","Skip the interactive confirmation (deletes immediately)"))
@@ -681,6 +713,10 @@ fn completion() -> Command {
 fn create() -> Command {
     Command::new("create")
         .about("Create a forge repository and clone it into the configured layout")
+        .after_long_help(t3_help(
+            "create can register the new checkout.\n\
+             With --no-clone there is no checkout to register.",
+        ))
         .arg(
             Arg::new("slug")
                 .help("Repository to create (same forms as clone)")
@@ -707,6 +743,7 @@ fn fork() -> Command {
         .about(
             "Fork a repository into your namespace and clone the fork into the configured layout",
         )
+        .after_long_help(t3_help("forgemap can add your local fork as a project."))
         .arg(
             Arg::new("slug")
                 .help("Repository to fork (same forms as clone)")
@@ -718,6 +755,8 @@ fn fork() -> Command {
 
 fn clone() -> Command {
     Command::new("clone").about("Clone one or more repos into the local layout, or discover uncloned repos")
+.after_long_help(t3_help("clone can add new and existing checkouts as projects.\n\
+    Mirrors and linked worktrees are skipped."))
 .arg(Arg::new("slug").help("owner/repo, forge:owner/repo, or full URL — several, space-separated, are cloned in parallel").num_args(1..).conflicts_with_all(["all","forge","namespace","owned","filter","archived","no-forks"]))
 .arg(flag("list","List eligible uncloned repositories without cloning").conflicts_with_all(["slug","all","yes","ssh","https","concurrency","sequential","submodules","shallow","partial","no-hooks"]))
 .arg(flag("mirror","Clone every ref into a bare mirror").conflicts_with_all(["list","branch","submodules","shallow","partial"]))
@@ -743,6 +782,7 @@ fn clone() -> Command {
 
 fn cleanup() -> Command {
     Command::new("cleanup").about("List stale, clean, fully-pushed repos whose remote still exists, then delete them locally after confirmation")
+.after_long_help(T3_REMOVAL)
 .arg(option("days","Minimum age in days since the last commit (default 365)"))
 .arg(option("forge","Restrict to a single forge alias"))
 .arg(tag_filter())

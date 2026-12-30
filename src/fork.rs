@@ -354,6 +354,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
     .with_context(retry)?;
     set_upstream(ctx, &cloned.repo, &original, cloned.created).with_context(retry)?;
     hooks.run(ctx, &cloned)?;
+    crate::t3::register(ctx, std::iter::once(cloned.repo.path.as_path()));
     crate::output::path(a, &cloned.repo.path)
 }
 

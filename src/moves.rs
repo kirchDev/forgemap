@@ -306,6 +306,8 @@ impl Plan {
                 return Ok(false);
             }
             if from != to {
+                // A case-only rename can make both spellings resolve to the new path.
+                let previous = crate::config::physical(from);
                 relocate(from, to)?;
                 let finish = repair(to, &nested).and_then(|()| self.update_origin());
                 if let Err(failure) = finish {
@@ -323,6 +325,7 @@ impl Plan {
                         to.display()
                     )));
                 }
+                crate::t3::moved(&previous, to);
             } else {
                 self.update_origin()?;
             }

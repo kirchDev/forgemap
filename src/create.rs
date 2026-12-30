@@ -283,6 +283,7 @@ pub fn run(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             )
         })?;
         hooks.run(ctx, &cloned)?;
+        crate::t3::register(ctx, std::iter::once(cloned.repo.path.as_path()));
         return crate::output::path(a, &cloned.repo.path);
     }
     crate::output::result(a, serde_json::json!({"slug":repo.qualified()}))

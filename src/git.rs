@@ -9,6 +9,7 @@ use crate::{
     platform,
     projects::{Projects, folder},
     tree,
+    version::Version,
 };
 use anstyle::Style;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -17,11 +18,12 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::OnceLock,
 };
 
 /// Read independent repository state concurrently while retaining scan order in reports.
@@ -132,8 +134,14 @@ pub fn tool(name: &str) -> Command {
 
 /// Whether `tool` finds the program.
 pub fn installed(name: &str) -> bool {
+    executable(name).is_some()
+}
+
+pub fn executable(name: &str) -> Option<PathBuf> {
     let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&search_path()).any(|dir| platform::is_executable(&dir.join(&name)))
+    std::env::split_paths(&search_path())
+        .map(|dir| dir.join(&name))
+        .find(|path| platform::is_executable(path))
 }
 
 /// Let Git discover the checkout and enforce ownership, then verify the exact root.
@@ -223,6 +231,20 @@ fn verify_mirror(path: &Path, git_dir: &Path) -> Result<()> {
         "Expected a mirror of every origin ref"
     );
     Ok(())
+}
+
+/// A temporary gitfile lets Git discover the staged mirror with
+/// `safe.bareRepository=explicit` and still check ownership. A marker inside
+/// the staging folder would expose an unfinished mirror to the layout scanner.
+fn mirror_check_dir(git_dir: &Path) -> Result<tempfile::TempDir> {
+    use std::io::Write;
+    let check = tempfile::tempdir()?;
+    platform::restrict_dir(check.path())?;
+    let dir = platform::private_dir(check.path())?;
+    let mut marker = fs::File::create_new(dir.join(".git"))?;
+    marker.write_all(b"gitdir: ")?;
+    marker.write_all(git_dir.as_os_str().as_encoded_bytes())?;
+    Ok(check)
 }
 
 /// Whether a checkout is a linked worktree. Fails if it is no checkout at all.
@@ -328,48 +350,81 @@ pub fn adapter(f: &Forge) -> Result<Command> {
         .env("GIT_SSH_COMMAND", BATCH_SSH);
     Ok(c)
 }
+
+fn quiet_glab(cmd: &mut Command) {
+    cmd.env("GLAB_NO_PROMPT", "1")
+        .env("GLAB_CHECK_UPDATE", "false")
+        .env("GLAB_SEND_TELEMETRY", "false")
+        .env("GLAB_NO_MINDER_PROMPT", "true");
+}
+
 /// Network commands must finish even when an SSH helper is hung.
 pub(crate) fn network(command: &mut Command) -> std::io::Result<Output> {
     output_within(command, std::time::Duration::from_secs(30))
 }
 
-/// Temporary output files avoid a full pipe blocking the child before it exits.
-fn output_within(command: &mut Command, limit: std::time::Duration) -> std::io::Result<Output> {
-    use std::{
-        io::{Read, Seek},
-        time::{Duration, Instant},
-    };
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut group = platform::Group::spawn(
-        command
-            .stdin(Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?),
-    )?;
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        if let Some(s) = group.0.try_wait()? {
-            break s;
-        }
-        if Instant::now() >= deadline {
-            group.kill()?;
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    stdout.rewind()?;
-    stderr.rewind()?;
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    stdout.read_to_end(&mut out)?;
-    stderr.read_to_end(&mut err)?;
-    Ok(Output {
-        status,
-        stdout: out,
-        stderr: err,
-    })
+pub(crate) fn output_within(
+    command: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<Output> {
+    Captured::spawn(command)?.wait(limit)
 }
+
+/// Separate launch failures from errors after a command may have taken effect.
+pub(crate) struct Captured {
+    group: platform::Group,
+    stdout: fs::File,
+    stderr: fs::File,
+}
+
+impl Captured {
+    pub(crate) fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        // Temporary files avoid a full pipe blocking the child before it exits.
+        let stdout = tempfile::tempfile()?;
+        let stderr = tempfile::tempfile()?;
+        let group = platform::Group::spawn(
+            command
+                .stdin(Stdio::null())
+                .stdout(stdout.try_clone()?)
+                .stderr(stderr.try_clone()?),
+        )?;
+        Ok(Self {
+            group,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub(crate) fn wait(mut self, limit: std::time::Duration) -> std::io::Result<Output> {
+        use std::{
+            io::{Read, Seek},
+            time::{Duration, Instant},
+        };
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(s) = self.group.0.try_wait()? {
+                break s;
+            }
+            if Instant::now() >= deadline {
+                self.group.kill()?;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        self.stdout.rewind()?;
+        self.stderr.rewind()?;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        self.stdout.read_to_end(&mut out)?;
+        self.stderr.read_to_end(&mut err)?;
+        Ok(Output {
+            status,
+            stdout: out,
+            stderr: err,
+        })
+    }
+}
+
 /// What a forge says about a repository.
 pub struct Remote {
     pub path: String,
@@ -458,10 +513,7 @@ pub fn look_up(f: &Forge, slug: &str, origin: &str) -> Result<Option<Remote>> {
             (format!("repos/{slug}"), "full_name")
         }
         "gitlab" => {
-            cmd.env("GLAB_NO_PROMPT", "1")
-                .env("GLAB_CHECK_UPDATE", "false")
-                .env("GLAB_SEND_TELEMETRY", "false")
-                .env("GLAB_NO_MINDER_PROMPT", "true");
+            quiet_glab(&mut cmd);
             let project: String = url::form_urlencoded::byte_serialize(slug.as_bytes()).collect();
             (format!("projects/{project}"), "path_with_namespace")
         }
@@ -701,8 +753,52 @@ fn github_mirror_credentials(cmd: &mut Command, forge: &Forge) -> Result<()> {
     Ok(())
 }
 
-fn gitlab_mirror_target(ctx: &Loaded, forge: &Forge, repo: &Repo) -> Result<String> {
+/// Development builds can report `glab DEV ()`. Only a successful invocation
+/// with no release number is an unknown version.
+fn glab_version(forge: &Forge) -> Result<Option<&'static Version>> {
+    static VERSION: OnceLock<Result<Option<Version>, String>> = OnceLock::new();
+    let check = || -> Result<Option<Version>> {
+        ensure!(
+            installed("glab"),
+            "glab is not installed. Install the GitLab CLI"
+        );
+        let mut cmd = adapter(forge)?;
+        quiet_glab(&mut cmd);
+        let out = network(cmd.arg("--version")).context("Cannot run glab --version")?;
+        ensure!(
+            out.status.success(),
+            "glab --version failed ({})",
+            out.status
+        );
+        let output = String::from_utf8_lossy(&out.stdout);
+        Ok(["glab version ", "Current glab version: ", "glab "]
+            .into_iter()
+            .find_map(|prefix| output.strip_prefix(prefix))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(Version::parse))
+    };
+    VERSION
+        .get_or_init(|| check().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map(Option::as_ref)
+        .map_err(|e| anyhow!(e.clone()))
+}
+
+/// glab reads a host like git:8443 as a URL, even without the two slashes.
+fn glab_reads_as_url(host: &str) -> bool {
+    host.split_once(':').is_some_and(|(name, _)| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "git" | "ssh" | "http" | "https"
+        )
+    })
+}
+
+/// glab passes an explicit URL straight to Git. Use the project's own address
+/// for the configured protocol, including the server's SSH port.
+fn gitlab_announced_target(ctx: &Loaded, forge: &Forge, repo: &Repo) -> Result<String> {
     let mut cmd = adapter(forge)?;
+    quiet_glab(&mut cmd);
     let protocol = network(cmd.args(["config", "get", "git_protocol", "--host", &forge.host]))?;
     ensure!(
         protocol.status.success(),
@@ -1224,6 +1320,7 @@ pub fn clone_one(
     let mut c = forge_command(f)?;
     let mut sources = Vec::new();
     let mut announced = None;
+    let mut gitlab_path = None;
     let gitea = f.kind == "gitea";
     let target = if let Some(prefix) = &prefix {
         let target;
@@ -1236,7 +1333,25 @@ pub fn clone_one(
         };
         match protocol {
             Some("https") => format!("https://{}/{}", f.host, r.remote_path(f, false)),
-            None if mirror && f.kind == "gitlab" => gitlab_mirror_target(ctx, f, &r)?,
+            None if mirror && f.kind == "gitlab" => gitlab_announced_target(ctx, f, &r)?,
+            None if f.kind == "gitlab" && r.owner.contains('/') => {
+                ensure!(
+                    crate::address::is_host(&f.host),
+                    "GitLab needs a host with an optional port"
+                );
+                // From 1.134 a configured host wins over a same-named group.
+                // Older versions would take the host prefix for another group.
+                match glab_version(f)? {
+                    Some(v) if !v.at_least(1, 134, 0) => r.slug(),
+                    Some(_) if !glab_reads_as_url(&f.host) => {
+                        // Only glab gets the prefix. The SSH check needs the plain slug.
+                        let slug = r.slug();
+                        gitlab_path = Some(format!("{}/{slug}", f.host));
+                        slug
+                    }
+                    _ => gitlab_announced_target(ctx, f, &r)?,
+                }
+            }
             None if !f.uses_git() => r.slug(),
             Some("ssh") if gitea => {
                 // Given an SSH address, gt asks the server for it again and uses the second
@@ -1267,7 +1382,9 @@ pub fn clone_one(
     if !f.uses_git() {
         c.arg("repo");
     }
-    c.arg("clone").arg(&target).arg(&r.path);
+    c.arg("clone")
+        .arg(gitlab_path.as_ref().unwrap_or(&target))
+        .arg(&r.path);
     if gitea {
         // With a parent, gt would make the default branch of a fork track the parent.
         c.arg("--no-upstream");
@@ -1450,8 +1567,10 @@ fn clone_mirror(
                 bare.symlink_metadata()?.is_dir(),
                 "Expected a mirror directory"
             );
-            verify_mirror(&bare, &platform::canonicalize(&bare)?)?;
-            let origin = mirror_origin(&mut local_git(&bare), &repo.path)?;
+            let git_dir = platform::canonicalize(&bare)?;
+            let check = mirror_check_dir(&git_dir)?;
+            verify_mirror(check.path(), &git_dir)?;
+            let origin = mirror_origin(&mut local_git(check.path()), &repo.path)?;
             let url = if let Some(alias) = alias.filter(|url| *url != target) {
                 ensure!(
                     alias_origin_matches(forge, &repo, &origin, sources),
@@ -1466,12 +1585,12 @@ fn clone_mirror(
             };
             if let Some(url) = url {
                 git_output(
-                    &mut local_git(&bare),
+                    &mut local_git(check.path()),
                     &repo.path,
                     &["remote", "set-url", "origin", url],
                 )?;
             }
-            verify_mirror_origin(ctx, &repo, &mut local_git(&bare))?;
+            verify_mirror_origin(ctx, &repo, &mut local_git(check.path()))?;
             layout::check_clone_destination(ctx, &repo)?;
             match fs::create_dir(&repo.path) {
                 Ok(()) => (),
@@ -1620,6 +1739,7 @@ pub fn clone_batch(
     let mut results = Vec::new();
     let ssh;
     let unused = std::sync::Mutex::default();
+    let failed_hooks = std::sync::Mutex::new(HashSet::new());
     let io = if slugs.len() == 1 || flag(a, "sequential") {
         CloneIo::Terminal
     } else {
@@ -1637,9 +1757,12 @@ pub fn clone_batch(
             .map(|&i| {
                 let result = clone_one(ctx, &slugs[i], a, mode, io).and_then(|checkout| {
                     if let Some(hooks) = &hooks {
-                        hooks.run(ctx, &checkout)?;
+                        hooks.run(ctx, &checkout).inspect_err(|_| {
+                            let path = crate::config::physical(&checkout.repo.path);
+                            failed_hooks.lock().unwrap().insert(path);
+                        })?;
                     }
-                    Ok(checkout.repo)
+                    Ok(checkout)
                 });
                 if let Err(e) = &result {
                     // Name the resolved repository: the input may carry credentials.
@@ -1661,8 +1784,21 @@ pub fn clone_batch(
     .collect();
     remove_created(unused.into_inner().unwrap());
     clones.sort_by_key(|(i, _)| *i);
+    // A later argument can find the checkout left by a failed hook and skip hooks.
+    let failed_hooks = failed_hooks.into_inner().unwrap();
+    crate::t3::register(
+        ctx,
+        clones.iter().filter_map(|(_, result)| {
+            let checkout = result.as_ref().ok()?;
+            let path = checkout.repo.path.as_path();
+            if !failed_hooks.is_empty() && failed_hooks.contains(&crate::config::physical(path)) {
+                return None;
+            }
+            (!checkout.mirror && (checkout.created || mode != CloneMode::Restore)).then_some(path)
+        }),
+    );
     for (index, result) in clones {
-        match result {
+        match result.map(|checkout| checkout.repo) {
             Ok(repo) if crate::output::structured(a) => {
                 results.push(json!({"slug":repo.qualified(),"path":repo.path.to_str()}))
             }
@@ -2157,6 +2293,9 @@ pub fn sync(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .into_iter()
         .flatten(),
     );
+    if !dry_run {
+        crate::t3::register(ctx, repos.iter().map(|repo| repo.path.as_path()));
+    }
     results.sort_unstable_by_key(|(i, _, _)| *i);
     let mut report = vec![];
     let mut failed = false;

@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Result, bail};
 use clap::ArgMatches;
 use serde_json::{Value, json};
-use std::{env, path::Path};
+use std::{collections::HashMap, env, path::Path};
 
 pub fn info(a: &ArgMatches) -> Result<()> {
     let config = match Loaded::load(a) {
@@ -135,17 +135,6 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         if flag(a, "fix") {
             continue;
         }
-        if cmd == "gh" {
-            if git::success(git::tool("gh").args(["auth", "status"]).output()) {
-                push("gh auth", "ok", "authenticated".into())
-            } else {
-                push(
-                    "gh auth",
-                    "warn",
-                    "not logged in — run `gh auth login`".into(),
-                )
-            }
-        }
         if cmd == "gt" {
             for (alias, f) in targets {
                 let name = format!("gt auth ({alias})");
@@ -154,21 +143,37 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
                     Err(e) => push(&name, "warn", format!("{e:#}")),
                 }
             }
-        } else if cmd == "glab" {
+        } else if matches!(cmd, "gh" | "glab") {
+            // Keep the original check name for a single GitHub forge.
+            let single_github = cmd == "gh" && targets.clone().nth(1).is_none();
+            // Aliases can share a host. Cache only this client's exact hostname
+            // (including any port) for this run, and still report every alias.
+            let mut logins = HashMap::new();
             for (alias, f) in targets {
-                let name = format!("glab auth ({alias})");
-                if git::success(
-                    git::adapter(f)?
-                        .args(["auth", "status", "--hostname", &f.host])
-                        .output(),
-                ) {
+                if f.host.trim().is_empty() {
+                    continue;
+                }
+                let name = if single_github {
+                    "gh auth".to_owned()
+                } else {
+                    format!("{cmd} auth ({alias})")
+                };
+                let mut client = git::adapter(f)?;
+                let authenticated = logins.entry(&f.host).or_insert_with(|| {
+                    git::success(
+                        client
+                            .args(["auth", "status", "--hostname", &f.host])
+                            .output(),
+                    )
+                });
+                if *authenticated {
                     push(&name, "ok", format!("authenticated at {}", f.host))
                 } else {
                     push(
                         &name,
                         "warn",
                         format!(
-                            "not logged in — run `glab auth login --hostname {}`",
+                            "not logged in — run `{cmd} auth login --hostname {}`",
                             f.host
                         ),
                     )
