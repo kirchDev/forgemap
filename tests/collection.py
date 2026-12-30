@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote
 
 import subprocess
 import tempfile
+import time
 import unittest
 
 WINDOWS = os.name == "nt"
@@ -83,7 +84,7 @@ class Fixture(unittest.TestCase):
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
+        self.addCleanup(self.remove, scratch)
         self.root = Path(scratch.name).resolve()
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -117,6 +118,17 @@ class Fixture(unittest.TestCase):
         if "LLVM_PROFILE_FILE" in os.environ:
             self.env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
 
+    def remove(self, scratch):
+        # Windows keeps the working directory of an ended process for a moment.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return scratch.cleanup()
+            except PermissionError:
+                if not WINDOWS or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+
     def cli(self, *args, cwd=None, code=0):
         out = subprocess.run(
             [os.environ["FORGEMAP_FIXTURE_BINARY"], *args],
@@ -125,7 +137,8 @@ class Fixture(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=30,
+            # Only ends a hanging command. Several Git calls take long on a busy Windows runner.
+            timeout=120,
         )
         self.assertEqual(out.returncode, code, (args, out.stdout, out.stderr))
         return out
