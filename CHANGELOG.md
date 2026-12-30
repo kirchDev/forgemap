@@ -1,5 +1,13 @@
 # Changelog
 
+# 0.28.0 (2026-12-30)
+
+## Features
+
+- **t3:** register local checkouts in T3 Code (#315, [d6ad10d](https://github.com/kirchdev/forgemap/commit/d6ad10d27a7335b02eb4432c29e002a5485afa02))
+- extend MCP tools and update forge, agent and package integrations (#317, [8150e3c](https://github.com/kirchdev/forgemap/commit/8150e3c78252c9fd6334bd03efa6072e76e0b031))
+- **t3:** remove eligible projects after local checkout deletion (#319, [6ca4b35](https://github.com/kirchdev/forgemap/commit/6ca4b35159d91926002f33c6800e42080ed98d87))
+
 ## [0.27.0](https://github.com/kirchDev/forgemap/compare/v0.26.1...v0.27.0) (2026-12-23)
 
 
