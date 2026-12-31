@@ -334,10 +334,11 @@ jobs:
       reports: lcov.info
       runner: ubuntu-24.04
 
+  # A change to the docs waits longest for these builds, so they do not wait for
+  # the plan. Each part takes the same decision itself.
   site:
     name: Site
-    needs: plan
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     cache-mode: write
     uses: ./.github/workflows/site.yml
 
@@ -405,4 +406,10 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).coverage != (needs.coverage.outputs.measured == 'success')
         run: |
           echo "::error::The plan and the coverage job disagree about the measurement."
+          exit 1
+      # The same holds for the website. Each of its parts must have its pages.
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs.site.outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
           exit 1
