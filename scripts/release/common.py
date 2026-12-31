@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -97,5 +98,20 @@ def check_source():
     return version
 
 
-if __name__ == "__main__":
+def new_version():
+    """Only the release PR raises the version on main. Read it before a tag exists."""
+    before, after = (json.loads(subprocess.check_output(["git", "show", f"{revision}:package.json"]))["version"]
+                     for revision in ("HEAD^1", "HEAD"))
+    if version_key(after) > version_key(before):
+        output("tag", "v" + after)
+
+
+def preflight():
+    """The builds start before the tag exists. Stop unless they compile what it names."""
+    tag, building = os.environ["TAG"], os.environ["BUILD_TAG"]
+    require(building == tag, f"The draft is {tag}, but this run builds {building or 'nothing'}")
     check_source()
+
+
+if __name__ == "__main__":
+    {"new-version": new_version, "preflight": preflight}[sys.argv[1]]()
