@@ -13,7 +13,7 @@ WORKFLOWS = Path(".github/workflows")
 WRITERS = {
     "ci.yml rust": "compiled dependencies for Clippy and the tests",
     "ci.yml cargo": "compiled dependencies for the type check, build and benchmark",
-    "ci.yml windows-build": "compiled dependencies of the Windows fixtures",
+    "ci.yml windows-build": "compiled dependencies and crate sources of the Windows fixtures",
     "ci.yml windows-extra": "compiled dependencies for Clippy and the launcher",
     "ci.yml binaries": "compiled dependencies of the release builds",
     "ci.yml coverage": "instrumented dependencies",
