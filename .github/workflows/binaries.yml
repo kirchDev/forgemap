@@ -81,7 +81,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/image/bin"
+          mkdir -p "$RUNNER_TEMP/image/bin" "$RUNNER_TEMP/image/lib"
           printf '#!/bin/sh\nprintf "release: 1.101.0\\nhost: lab\\ncommit-hash: %s\\n"\n' "$GITHUB_RUN_ID" > "$RUNNER_TEMP/image/bin/rustc"
           chmod +x "$RUNNER_TEMP/image/bin/rustc"
           rustup toolchain link stable-lab "$RUNNER_TEMP/image"
