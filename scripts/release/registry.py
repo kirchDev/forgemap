@@ -19,6 +19,10 @@ from common import (
     ARCHIVES, RELEASE, TARGETS, check_source, output, parallel, require, sha256, version_key,
 )
 
+# npm serves an accepted version only after a malware scan. That took between
+# 75 and 853 seconds in 72 uploads. Read every 5 seconds for 30 minutes.
+SCAN = (5,) * 360
+
 
 def read(host, path):
     conn = http.client.HTTPSConnection(host, timeout=10)
@@ -38,10 +42,10 @@ def read(host, path):
         conn.close()
 
 
-def needs_publish(name, inspect, *, before):
+def needs_publish(name, inspect, *, before, delays=(1, 2, 4, 8, 15)):
     """Two consistent misses permit one write. Once seen, only poll for visibility."""
     previous = None
-    for delay in (0, 1, 2, 4, 8, 15):
+    for delay in (0, *delays):
         if delay:
             time.sleep(delay)
         try:
@@ -56,7 +60,7 @@ def needs_publish(name, inspect, *, before):
         if before and state == previous == "missing":
             return True
         previous = state
-    raise ValueError(f"Could not verify {name} after six reads ({previous})")
+    raise ValueError(f"Could not verify {name} after {len(delays) + 1} reads ({previous})")
 
 
 def crate_checksum(version):
@@ -179,6 +183,10 @@ def publish_npm(directory, platform, package):
     upload = subprocess.run([
         "bumpthis", "publish", "npm", archive, "--tag", npm_tag(manifest["version"]), "--provenance", "--write",
     ], cwd=archive.parent)
+    if upload.returncode == 0:
+        print(f"npm accepted {name}. Waiting for its scan", flush=True)
+        needs_publish(name, inspect, before=False, delays=SCAN)
+        return
     # An upload error can follow an accepted write. Read back once more,
     # keep the command failure visible and leave any retry to the operator.
     needs_publish(name, inspect, before=False)

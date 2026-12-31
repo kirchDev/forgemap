@@ -512,6 +512,40 @@ class RegistryTests(Fixture):
             self.assertEqual(len(uploads), 7)
             self.assertEqual(verify.call_count, 3)
 
+    def test_accepted_upload_outlasts_the_npm_scan(self):
+        manifest = registry.manifest_for(PACKAGE, "linux-arm64")
+        staged = (manifest, Path("/test/archive.tgz"), "sha512-test")
+        never = float("inf")
+        # The fastest, a usual and the slowest scan of past releases. A failed
+        # upload keeps the short read-back, or a real error would stay hidden.
+        for scan, status, error, longest in [
+            (75, 0, None, 80), (128, 0, None, 133), (853, 0, None, 858), (never, 0, ValueError, 1800),
+            (never, 1, ValueError, 30), (75, 1, ValueError, 30), (10, 1, subprocess.CalledProcessError, 15),
+        ]:
+            clock, uploads = [0], []
+
+            def sleep(seconds):
+                clock[0] += seconds
+
+            def upload(*args, **kwargs):
+                uploads.append(clock[0])
+                return subprocess.CompletedProcess(["fixture"], status)
+
+            def inspect(*args):
+                return "verified" if uploads and clock[0] - uploads[0] >= scan else "missing"
+
+            with self.subTest(scan=scan, status=status), patch("time.sleep", sleep), \
+                    patch.object(registry, "pack", return_value=staged), \
+                    patch.object(registry, "inspect_npm", inspect), \
+                    patch("subprocess.run", upload), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(error) if error else contextlib.nullcontext():
+                    registry.publish_npm(None, "linux-arm64", PACKAGE)
+                self.assertEqual(len(uploads), 1)
+                waited = clock[0] - uploads[0]
+                self.assertLessEqual(waited, longest)
+                if status == 0:
+                    self.assertGreaterEqual(waited, min(scan, longest))
+
     def test_failed_upload_is_checked_but_never_repeated_or_hidden(self):
         manifest = registry.manifest_for(PACKAGE, "win32-x64")
         staged = (manifest, Path("/test/archive.tgz"), "sha512-test")
