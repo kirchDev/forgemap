@@ -12,6 +12,9 @@ on:
     - cron: '34 23 * * 0'
   workflow_dispatch:
 
+# The analysis saves nothing.
+cache-mode: read
+
 jobs:
   codeql:
     name: CodeQL
