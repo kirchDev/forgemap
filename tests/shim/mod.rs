@@ -60,6 +60,11 @@ pub fn launcher() -> &'static [u8] {
     use std::{process::Command, sync::OnceLock};
     static PROGRAM: OnceLock<Vec<u8>> = OnceLock::new();
     PROGRAM.get_or_init(|| {
+        if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && let Some(path) = std::env::var_os("FORGEMAP_TEST_SHIM")
+        {
+            return fs::read(path).unwrap();
+        }
         let git = Command::new("git").arg("--exec-path").output().unwrap();
         // <install>/<system>/libexec/git-core
         let core = String::from_utf8(git.stdout).unwrap();

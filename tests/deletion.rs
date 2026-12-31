@@ -618,8 +618,7 @@ fn nested_checkouts_block_deletion_but_registered_worktrees_do_not() {
     assert!(!repo.exists() && !external.exists());
 }
 
-#[test]
-fn bare_repositories_block_deletion_and_cleanup() {
+fn worktrees_for_nested_repositories() -> (Fixture, PathBuf, PathBuf, PathBuf) {
     let f = Fixture::new();
     let repo = f.repo("parent");
     fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
@@ -630,22 +629,48 @@ fn bare_repositories_block_deletion_and_cleanup() {
         let path = tree.to_str().unwrap();
         f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
     }
+    (f, repo, topic, external)
+}
+
+#[test]
+fn bare_repositories_block_deletion_and_cleanup() {
+    let (f, repo, _, _) = worktrees_for_nested_repositories();
+    for dir in [repo.join("vendor/deep/tool.git"), repo.join("vendor")] {
+        f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
+        f.assert_kept(&nested(&repo, &dir), &INCLUDE_ALL);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn bare_repositories_in_linked_worktrees_are_kept() {
+    let (f, repo, topic, external) = worktrees_for_nested_repositories();
     for (root, dir) in [
-        (&repo, repo.join("vendor/deep/tool.git")),
-        (&repo, repo.join("vendor")),
         (&repo, topic.join("vendor/tool")),
         (&external, external.join("vendor/tool")),
-        (&repo, repo.join(".git/backup/tool.git")),
     ] {
         f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
         f.assert_kept(&nested(root, &dir), &INCLUDE_ALL);
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn repositories_in_git_backups_are_kept() {
+    let (f, repo, _, _) = worktrees_for_nested_repositories();
+    let dir = repo.join(".git/backup/tool.git");
+    f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
+    f.assert_kept(&nested(&repo, &dir), &INCLUDE_ALL);
+    fs::remove_dir_all(&dir).unwrap();
     let hidden = repo.join(".git/backup/tool");
     f.local_checkout(&hidden);
     f.assert_kept(&nested(&repo, &hidden), &INCLUDE_ALL);
     fs::remove_dir_all(hidden).unwrap();
+}
 
+#[test]
+fn bare_repositories_with_linked_objects_are_kept() {
+    let (f, repo, _, _) = worktrees_for_nested_repositories();
     // Git accepts symbolic links for the folders of a repository.
     let linked = repo.join("vendor/linked");
     let store = f.dir.path().join("store");
@@ -888,7 +913,8 @@ const REMOVALS: [&[&str]; 2] = [
 
 /// What can happen in the checkout `$R` while the forge answers, why that keeps it, and the
 /// option that allows it.
-const CHANGES: [(&str, &str, Option<&str>); 9] = [
+type Change = (&'static str, &'static str, Option<&'static str>);
+const WORK: [Change; 3] = [
     (
         r#"echo work > "$R/work""#,
         "uncommitted changes in",
@@ -905,6 +931,8 @@ run stash push -qu"#,
         "stashed work (1 stash)",
         Some("--include-stashed"),
     ),
+];
+const NESTED: [Change; 3] = [
     (
         r#"M=$(git -C "$R" rev-parse --path-format=absolute --git-path modules)
 mkdir -p "$M/lib"; echo work > "$M/lib/HEAD""#,
@@ -921,6 +949,8 @@ mkdir -p "$M/lib"; echo work > "$M/lib/HEAD""#,
         "another repository or checkout",
         None,
     ),
+];
+const LAYOUT: [Change; 3] = [
     (
         r#"git -C "$R" worktree add -q --detach "$R/ignored/tree""#,
         "ignored",
@@ -977,45 +1007,88 @@ github_repo "${{2#repos/}}""#
     }
 }
 
+// Keep each kind of late change independent. On Windows the combined loop
+// took longer than the entire intended CI budget.
 #[test]
-fn changes_while_the_forge_answers_keep_the_repository() {
-    for command in REMOVALS {
-        for (change, reason, option) in CHANGES {
-            let mut others = INCLUDE_ALL.to_vec();
-            others.retain(|other| Some(*other) != option);
-            for (round, flags) in [(1, &[][..]), (2, &[]), (2, &others)] {
-                let f = Fixture::new();
-                let repo = f.parent();
-                f.while_asked(round, "comGithub/tools/parent", change);
-                let out = f.cli(&[command, flags].concat());
-                let all = [out.stdout, out.stderr].concat();
-                let all = String::from_utf8_lossy(&all);
-                let case = format!("{command:?} {flags:?} {round} {change}: {all}");
-                assert!(all.contains(reason), "{case}");
-                assert!(repo.join(".gitignore").is_file(), "{case}");
-                // The report of a cleanup can already say why it keeps the repository.
-                if round == 2 {
-                    assert_eq!(out.status.code(), Some(1), "{case}");
-                    f.assert_asked_twice();
-                }
-            }
-            if let Some(option) = option {
-                let f = Fixture::new();
-                let repo = f.parent();
-                f.while_asked(2, "comGithub/tools/parent", change);
-                let out = f.cli(&[command, &[option]].concat());
-                let err = String::from_utf8_lossy(&out.stderr);
-                assert!(out.status.success() && !repo.exists(), "{change}: {err}");
+fn delete_rechecks_local_work() {
+    check_late_changes(REMOVALS[0], WORK);
+}
+
+#[test]
+fn cleanup_rechecks_local_work() {
+    check_late_changes(REMOVALS[1], WORK);
+}
+
+#[test]
+fn delete_rechecks_nested_repositories() {
+    check_late_changes(REMOVALS[0], NESTED);
+}
+
+#[test]
+fn cleanup_rechecks_nested_repositories() {
+    check_late_changes(REMOVALS[1], NESTED);
+}
+
+#[test]
+fn delete_rechecks_the_layout() {
+    check_late_changes(REMOVALS[0], LAYOUT);
+}
+
+#[test]
+fn cleanup_rechecks_the_layout() {
+    check_late_changes(REMOVALS[1], LAYOUT);
+}
+
+fn check_late_changes<const N: usize>(command: &[&str], changes: [Change; N]) {
+    for (change, reason, option) in changes {
+        let mut others = INCLUDE_ALL.to_vec();
+        others.retain(|other| Some(*other) != option);
+        for (round, flags) in [(1, &[][..]), (2, &[]), (2, &others)] {
+            let f = Fixture::new();
+            let repo = f.parent();
+            f.while_asked(round, "comGithub/tools/parent", change);
+            let out = f.cli(&[command, flags].concat());
+            let all = [out.stdout, out.stderr].concat();
+            let all = String::from_utf8_lossy(&all);
+            let case = format!("{command:?} {flags:?} {round} {change}: {all}");
+            assert!(all.contains(reason), "{case}");
+            assert!(repo.join(".gitignore").is_file(), "{case}");
+            // The report of a cleanup can already say why it keeps the repository.
+            if round == 2 {
+                assert_eq!(out.status.code(), Some(1), "{case}");
                 f.assert_asked_twice();
             }
+        }
+        if let Some(option) = option {
+            let f = Fixture::new();
+            let repo = f.parent();
+            f.while_asked(2, "comGithub/tools/parent", change);
+            let out = f.cli(&[command, &[option]].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && !repo.exists(), "{change}: {err}");
+            f.assert_asked_twice();
         }
     }
 }
 
 #[test]
-fn changes_while_the_forge_answers_keep_the_worktree() {
+fn worktree_removal_rechecks_local_work() {
+    check_late_worktree_changes(WORK);
+}
+
+#[test]
+fn worktree_removal_rechecks_nested_repositories() {
+    check_late_worktree_changes(NESTED);
+}
+
+#[test]
+fn worktree_removal_rechecks_the_layout() {
+    check_late_worktree_changes(LAYOUT);
+}
+
+fn check_late_worktree_changes<const N: usize>(changes: [Change; N]) {
     let all = &INCLUDE_ALL[1..];
-    for (change, reason, option) in CHANGES {
+    for (change, reason, option) in changes {
         // A new commit is another state than the one that the user selected.
         let moved = change.contains("commit");
         let option = option.filter(|_| !moved);
@@ -1045,132 +1118,158 @@ fn changes_while_the_forge_answers_keep_the_worktree() {
 }
 
 #[test]
-fn late_changes_around_external_worktrees_keep_the_repository() {
-    for command in REMOVALS {
-        let run = |f: &Fixture, reason: &str| {
-            let out = f.cli(&[command, &["--include-worktrees"]].concat());
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(1), "{command:?}: {err}");
-            assert!(err.contains(reason), "{command:?}: {err}");
-        };
-        let add = |f: &Fixture, repo: &Path| {
-            let tree = f.dir.path().join("side");
-            let path = tree.to_str().unwrap();
-            f.git(repo, &["worktree", "add", "-q", "--detach", path]);
-            tree
-        };
-        // In the worktree.
-        let f = Fixture::new();
-        let repo = f.parent();
-        let tree = add(&f, &repo);
-        f.while_asked(2, "side", r#"echo work > "$R/work""#);
-        run(&f, "uncommitted changes in");
-        assert!(tree.join("work").is_file() && repo.is_dir());
-
-        // A worktree that was not there before.
-        let f = Fixture::new();
-        let repo = f.parent();
-        f.while_asked(
-            2,
-            "comGithub/tools/parent",
-            r#"git -C "$R" worktree add -q --detach "$HOME/side""#,
-        );
-        run(&f, "its worktrees changed");
-        assert!(f.dir.path().join("side").is_dir() && repo.is_dir());
-
-        // In the repository, while Git removes the worktree.
-        let f = Fixture::new();
-        let repo = f.parent();
-        let tree = add(&f, &repo);
-        f.tool(
-            "git",
-            r#"[ "$1 $2" != "worktree remove" ] || echo work > "$HOME/comGithub/tools/parent/work"
-PATH=${PATH#*:} exec git "$@""#,
-        );
-        run(&f, "uncommitted changes in");
-        assert!(!tree.exists() && repo.join("work").is_file());
-    }
+fn delete_rechecks_external_worktrees() {
+    check_external_worktrees(REMOVALS[0]);
 }
 
 #[test]
-fn only_the_worktrees_of_the_report_are_removed() {
-    for command in REMOVALS {
-        for change in [
-            r#"git -C "$R" worktree add -q "$HOME/new" other"#,
-            r#"git -C "$R" worktree move "$HOME/side" "$HOME/new"; git -C "$R" worktree add -q "$HOME/side" other"#,
-            r#"git -C "$R" worktree remove "$HOME/side"; git -C "$R" worktree add -q "$HOME/side" topic"#,
-            r#"git -C "$HOME/side" checkout -q other"#,
-            r#"git -C "$HOME/side" checkout -q --detach"#,
-        ] {
-            // The first answer comes after the local part of the report.
-            for round in [1, 2] {
-                let f = Fixture::new();
-                let repo = f.parent();
-                f.git(&repo, &["branch", "other"]);
-                let side = f.dir.path().join("side");
-                let path = side.to_str().unwrap();
-                f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
-                f.while_asked(round, "comGithub/tools/parent", change);
-                let out = f.cli(&[command, &INCLUDE_ALL].concat());
-                let err = String::from_utf8_lossy(&out.stderr);
-                let case = format!("{command:?} {round} {change}: {err}");
-                assert_eq!(out.status.code(), Some(1), "{case}");
-                assert!(err.contains("its worktrees changed"), "{case}");
-                assert!(repo.is_dir() && side.is_dir(), "{case}");
-                assert_eq!(f.dir.path().join("new").is_dir(), change.contains("/new"));
-            }
+fn cleanup_rechecks_external_worktrees() {
+    check_external_worktrees(REMOVALS[1]);
+}
+
+fn check_external_worktrees(command: &[&str]) {
+    let run = |f: &Fixture, reason: &str| {
+        let out = f.cli(&[command, &["--include-worktrees"]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command:?}: {err}");
+        assert!(err.contains(reason), "{command:?}: {err}");
+    };
+    let add = |f: &Fixture, repo: &Path| {
+        let tree = f.dir.path().join("side");
+        let path = tree.to_str().unwrap();
+        f.git(repo, &["worktree", "add", "-q", "--detach", path]);
+        tree
+    };
+    // In the worktree.
+    let f = Fixture::new();
+    let repo = f.parent();
+    let tree = add(&f, &repo);
+    f.while_asked(2, "side", r#"echo work > "$R/work""#);
+    run(&f, "uncommitted changes in");
+    assert!(tree.join("work").is_file() && repo.is_dir());
+
+    // A worktree that was not there before.
+    let f = Fixture::new();
+    let repo = f.parent();
+    f.while_asked(
+        2,
+        "comGithub/tools/parent",
+        r#"git -C "$R" worktree add -q --detach "$HOME/side""#,
+    );
+    run(&f, "its worktrees changed");
+    assert!(f.dir.path().join("side").is_dir() && repo.is_dir());
+
+    // In the repository, while Git removes the worktree.
+    let f = Fixture::new();
+    let repo = f.parent();
+    let tree = add(&f, &repo);
+    f.tool(
+        "git",
+        r#"[ "$1 $2" != "worktree remove" ] || echo work > "$HOME/comGithub/tools/parent/work"
+    PATH=${PATH#*:} exec git "$@""#,
+    );
+    run(&f, "uncommitted changes in");
+    assert!(!tree.exists() && repo.join("work").is_file());
+}
+
+#[test]
+fn delete_only_removes_the_reported_worktrees() {
+    check_reported_worktrees(REMOVALS[0]);
+}
+
+#[test]
+fn cleanup_only_removes_the_reported_worktrees() {
+    check_reported_worktrees(REMOVALS[1]);
+}
+
+fn check_reported_worktrees(command: &[&str]) {
+    for change in [
+        r#"git -C "$R" worktree add -q "$HOME/new" other"#,
+        r#"git -C "$R" worktree move "$HOME/side" "$HOME/new"; git -C "$R" worktree add -q "$HOME/side" other"#,
+        r#"git -C "$R" worktree remove "$HOME/side"; git -C "$R" worktree add -q "$HOME/side" topic"#,
+        r#"git -C "$HOME/side" checkout -q other"#,
+        r#"git -C "$HOME/side" checkout -q --detach"#,
+    ] {
+        // The first answer comes after the local part of the report.
+        for round in [1, 2] {
+            let f = Fixture::new();
+            let repo = f.parent();
+            f.git(&repo, &["branch", "other"]);
+            let side = f.dir.path().join("side");
+            let path = side.to_str().unwrap();
+            f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+            f.while_asked(round, "comGithub/tools/parent", change);
+            let out = f.cli(&[command, &INCLUDE_ALL].concat());
+            let err = String::from_utf8_lossy(&out.stderr);
+            let case = format!("{command:?} {round} {change}: {err}");
+            assert_eq!(out.status.code(), Some(1), "{case}");
+            assert!(err.contains("its worktrees changed"), "{case}");
+            assert!(repo.is_dir() && side.is_dir(), "{case}");
+            assert_eq!(f.dir.path().join("new").is_dir(), change.contains("/new"));
         }
     }
 }
 
 #[test]
-fn a_removal_that_stops_names_the_worktrees_that_are_gone() {
-    for (command, change, reason) in [
-        (REMOVALS[0], "echo work > work", "uncommitted changes in"),
-        (REMOVALS[1], "echo work > work", "uncommitted changes in"),
-        (REMOVALS[1], "git config forgemap.frozen true", "frozen"),
-        // Git removes the worktree and fails then.
-        (REMOVALS[0], r#"git "$@"; exit 1"#, "git worktree failed"),
-    ] {
-        for json in [false, true] {
-            let f = Fixture::new();
-            let repo = f.parent();
-            let trees = ["one", "two"].map(|name| native(f.dir.path().join(name)));
-            for tree in &trees {
-                let path = tree.to_str().unwrap();
-                f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
-            }
-            f.tool(
-                "git",
-                &format!(
-                    r#"PATH=${{PATH#*:}}
+fn delete_reports_removed_worktrees_after_a_late_edit() {
+    check_stopped_removal(REMOVALS[0], "echo work > work", "uncommitted changes in");
+}
+
+#[test]
+fn cleanup_reports_removed_worktrees_after_a_late_edit() {
+    check_stopped_removal(REMOVALS[1], "echo work > work", "uncommitted changes in");
+}
+
+#[test]
+fn cleanup_reports_removed_worktrees_after_a_freeze() {
+    check_stopped_removal(REMOVALS[1], "git config forgemap.frozen true", "frozen");
+}
+
+#[test]
+fn delete_reports_removed_worktrees_after_git_fails() {
+    // Git removes the worktree and fails then.
+    check_stopped_removal(REMOVALS[0], r#"git "$@"; exit 1"#, "git worktree failed");
+}
+
+fn check_stopped_removal(command: &[&str], change: &str, reason: &str) {
+    for json in [false, true] {
+        let f = Fixture::new();
+        let repo = f.parent();
+        let trees = ["one", "two"].map(|name| native(f.dir.path().join(name)));
+        for tree in &trees {
+            let path = tree.to_str().unwrap();
+            f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
+        }
+        f.tool(
+            "git",
+            &format!(
+                r#"PATH=${{PATH#*:}}
 [ "$1 $2" != "worktree remove" ] || {{ {change}; }}
 exec git "$@""#
-                ),
-            );
-            let format: &[&str] = if json { &["--format=json"] } else { &[] };
-            let out = f.cli(&[command, &["--include-worktrees"], format].concat());
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(1), "{command:?} {change}: {err}");
-            assert!(repo.is_dir() && !trees[0].exists() && trees[1].is_dir());
-            let gone = format!("Already removed: {}\n", trees[0].display());
-            assert!(err.contains(reason) && err.contains(&gone), "{err}");
-            if json {
-                let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-                let gone = serde_json::json!([trees[0].to_str().unwrap()]);
-                assert_eq!(report["removedWorktrees"], gone);
-                let error = match command[0] {
-                    "delete" => {
-                        assert_eq!(report["deleted"], false);
-                        &report["error"]
-                    }
-                    _ => {
-                        assert_eq!(report["deleted"], serde_json::json!([]));
-                        &report["errors"][0]["error"]
-                    }
-                };
-                assert!(error.as_str().unwrap().contains(reason), "{report}");
-            }
+            ),
+        );
+        let format: &[&str] = if json { &["--format=json"] } else { &[] };
+        let out = f.cli(&[command, &["--include-worktrees"], format].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command:?} {change}: {err}");
+        assert!(repo.is_dir() && !trees[0].exists() && trees[1].is_dir());
+        let gone = format!("Already removed: {}\n", trees[0].display());
+        assert!(err.contains(reason) && err.contains(&gone), "{err}");
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let gone = serde_json::json!([trees[0].to_str().unwrap()]);
+            assert_eq!(report["removedWorktrees"], gone);
+            let error = match command[0] {
+                "delete" => {
+                    assert_eq!(report["deleted"], false);
+                    &report["error"]
+                }
+                _ => {
+                    assert_eq!(report["deleted"], serde_json::json!([]));
+                    &report["errors"][0]["error"]
+                }
+            };
+            assert!(error.as_str().unwrap().contains(reason), "{report}");
         }
     }
 }

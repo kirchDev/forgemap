@@ -34,7 +34,9 @@ YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_
 
 ## Gate
 
-`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 88% Rust line coverage through `pnpm test:coverage`. `src/self_update_tests.rs` runs the updater from a temporary home against a loopback release server; its signing key and release version exist only under `cfg(test)`, never in a shipped build. The `Windows` CI job runs the same tests. `tests/shim` turns a fixture script into a program there. Run the synthetic fixtures with disposable Git, shell and agent state.
+`pnpm check && pnpm typecheck && pnpm test && pnpm build` keeps the stable CI entry points. Check runs oxfmt, `cargo fmt --check`, Clippy on all targets with warnings denied, and Rust tests. Typecheck checks all Cargo targets and build produces the optimized executable. Use Python 3 for CLI fixtures, Node 24 and pnpm 12 for contributor tooling. CI requires at least 88% Rust line coverage through `pnpm test:coverage`. `src/self_update_tests.rs` runs the updater from a temporary home against a loopback release server; its signing key and release version exist only under `cfg(test)`, never in a shipped build. CI runs the local checks in parallel. `pnpm check:meta` runs the formatting, documentation and CI harness tests. The Rust jobs cover the remaining commands. Keep the four local entry points intact.
+
+Windows runs every test. `scripts/ci/windows-plan.py` inventories the Python fixtures, deletion cases and Windows-specific cases. One Windows runner builds test binaries and the fixture launcher for the current run. Each matrix job checks the bundle digest, then cross-checks its Rust selectors against the binaries. `windows-rest.py` discovers other Cargo test targets and runs unit tests and doctests. Keep the sharded suites in sync with that exclusion. Linux uses independent fixture processes for collection and T3 on GitHub Actions. Explicit selectors still go to unittest. Run `pnpm test:ci` after changing the partitioning. `tests/shim` turns a fixture script into a program there. Run the synthetic fixtures with disposable Git, shell and agent state.
 
 ## House style
 
@@ -52,7 +54,7 @@ Tooling mirrors the kirchDev scaffold (`../scaffold/`) — diff against it befor
 - `apps/www` builds forgemap.dev with Nuxt and `@kirchdev/duxt` from `docs/`: its own pnpm root and lockfile, so a root install never pulls in Nuxt. `pnpm generate` there must stay green; it fails on a broken link, so link repository files outside `docs/` by their GitHub URL.
 - Every `:partly` comparison cell needs a short hover note explaining the limitation or condition, verified against the project's documentation or source. Use notes on `:yes` and `:no` only when the mark could otherwise mislead. See the [comparison guidelines](docs/6.contributing/3.website.md#write-comparison-tables).
 - `apps/www/wrangler.jsonc` names the Worker `forgemap-www` and holds **no `routes`**: hostnames, routes, DNS and the `docs` environment live in `kirchDev/infrastructure`, which attaches the routes to that name.
-- `.github/workflows/site.yml` builds on pull requests and publishes only from `main`, called by `release.yml` after each release or run by hand.
+- `.github/workflows/ci.yml` calls `site.yml` for PRs without deployment secrets. It verifies checkout and release sources in parallel. Site publication is restricted to `main` pushes, the release workflow and manual runs on `main`.
 
 ## Releases and CI
 

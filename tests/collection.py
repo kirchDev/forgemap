@@ -172,7 +172,9 @@ class Fixture(unittest.TestCase):
         p = self.root / path
         p.mkdir(parents=True)
         self.git(p, "init", "-qb", "main")
-        self.git(p, "commit", "-qm", "seed", "--allow-empty")
+        # These new repositories need no maintenance. A background Git process
+        # can otherwise remove objects/maintenance.lock during a tree assertion.
+        self.git(p, "-c", "maintenance.auto=false", "commit", "-qm", "seed", "--allow-empty")
         if origin:
             self.git(p, "remote", "add", "origin", origin)
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -4597,52 +4599,61 @@ echo "$*" >> "$HOME/calls"
         self.assertEqual(self.gitea_calls(), [])
 
     def test_gitea_ssh_clones_stay_on_hosts_of_the_forge(self):
+        self.check_gitea_ssh_hosts("ssh", [])
+
+    def test_gitea_ssh_override_stays_on_hosts_of_the_forge(self):
+        self.check_gitea_ssh_hosts("https", ["--ssh"])
+
+    def check_gitea_ssh_hosts(self, setting, args):
         tea = self.gitea(aliases=["tea-work"])
         app, transport = tea / "me/app", self.home / "transport"
         self.gitea_repo("me/two")
-        for setting, args in (("ssh", []), ("https", ["--ssh"])):
-            self.gitea_protocol(setting)
-            for fields in ({"ssh_url": "git@else.example:me/app.git"}, {"ssh_url": "git@git.example:me/other.git"},
-                           {"ssh_url": ""}, {"ssh_url": "https://git.example:3000/me/app.git"},
-                           {"ssh_url": "ssh://g%69t@git.example:2222/me/app.git"},
-                           {"ssh_url": "ssh://git@git.example:2222/me/a%70p.git"},
-                           {"ssh_url": "ssh://git@git.example:2222/me/app.git?x"},
-                           {"ssh_url": "ssh://git@git.example:2222/me/app.git\n"},
-                           {"ssh_url": "ssh://git@git.example:2222/sub/me/app.git"},
-                           {"clone_url": "https://else.example/me/app.git"},
-                           {"clone_url": "https://m%65@git.example:3000/me/app.git"},
-                           {"clone_url": "https://me@git.example:3000/me/app.git"},
-                           {"clone_url": "https://git.example:3000/me/app.git#x"}):
-                with self.subTest(setting=setting, fields=fields):
-                    self.gitea_repo("me/app", **fields)
-                    err = self.cli("clone", "me/app", *args, code=1).stderr
-                    self.assertIn("announces the address", err)
-                    err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
-                    self.assertNotIn("Cloned tea:me/app", err)
-                    self.assertIn("Cloned tea:me/two", err)
-                    self.assertFalse(app.exists())
-                    remove_tree(tea / "me/two")
-            self.assertIn("does not exist", self.cli("clone", "me/gone", *args, code=1).stderr)
-            # A second answer of the server does not replace the checked address.
-            self.gitea_repo("me/app")
-            self.gitea_repo("me/app", ".next", ssh_url="git@else.example:me/app.git")
-            self.cli("clone", "me/app", *args)
-            for address in (transport.read_text().strip(), self.git(app, "config", "remote.origin.url")):
-                self.assertEqual(address, "ssh://git@git.example:2222/me/app.git")
-            remove_tree(app)
-            self.gitea_repo("me/app")
-            self.gitea_repo("me/app", ".next", clone_url="https://git.example:3000/me/other.git")
-            err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
-            self.assertIn("changed the address", err)
-            self.assertIn(f"renamed the repository to tea:me/other. The checkout stays at {app}", err)
-            self.assertNotIn("Cloned tea:me/app", err)
-            self.assertTrue(app.exists())
-            remove_tree(tea)
-            self.gitea_repo("me/app", full_name="team/tool")
-            self.assertIn("tea:me/app is now team/tool", self.cli("clone", "me/app", *args, code=1).stderr)
-            self.assertFalse(app.exists())
-            self.gitea_repo("me/app")
-            self.gitea_protocol("https")
+        self.gitea_protocol(setting)
+        for fields in ({"ssh_url": "git@else.example:me/app.git"}, {"ssh_url": "git@git.example:me/other.git"},
+                       {"ssh_url": ""}, {"ssh_url": "https://git.example:3000/me/app.git"},
+                       {"ssh_url": "ssh://g%69t@git.example:2222/me/app.git"},
+                       {"ssh_url": "ssh://git@git.example:2222/me/a%70p.git"},
+                       {"ssh_url": "ssh://git@git.example:2222/me/app.git?x"},
+                       {"ssh_url": "ssh://git@git.example:2222/me/app.git\n"},
+                       {"ssh_url": "ssh://git@git.example:2222/sub/me/app.git"},
+                       {"clone_url": "https://else.example/me/app.git"},
+                       {"clone_url": "https://m%65@git.example:3000/me/app.git"},
+                       {"clone_url": "https://me@git.example:3000/me/app.git"},
+                       {"clone_url": "https://git.example:3000/me/app.git#x"}):
+            with self.subTest(setting=setting, fields=fields):
+                self.gitea_repo("me/app", **fields)
+                err = self.cli("clone", "me/app", *args, code=1).stderr
+                self.assertIn("announces the address", err)
+                err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
+                self.assertNotIn("Cloned tea:me/app", err)
+                self.assertIn("Cloned tea:me/two", err)
+                self.assertFalse(app.exists())
+                remove_tree(tea / "me/two")
+        self.assertIn("does not exist", self.cli("clone", "me/gone", *args, code=1).stderr)
+        # A second answer of the server does not replace the checked address.
+        self.gitea_repo("me/app")
+        self.gitea_repo("me/app", ".next", ssh_url="git@else.example:me/app.git")
+        self.cli("clone", "me/app", *args)
+        for address in (transport.read_text().strip(), self.git(app, "config", "remote.origin.url")):
+            self.assertEqual(address, "ssh://git@git.example:2222/me/app.git")
+        remove_tree(app)
+        self.gitea_repo("me/app")
+        self.gitea_repo("me/app", ".next", clone_url="https://git.example:3000/me/other.git")
+        err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
+        self.assertIn("changed the address", err)
+        self.assertIn(f"renamed the repository to tea:me/other. The checkout stays at {app}", err)
+        self.assertNotIn("Cloned tea:me/app", err)
+        self.assertTrue(app.exists())
+        remove_tree(tea)
+        self.gitea_repo("me/app", full_name="team/tool")
+        self.assertIn("tea:me/app is now team/tool", self.cli("clone", "me/app", *args, code=1).stderr)
+        self.assertFalse(app.exists())
+
+    def test_gitea_https_and_batch_clones_check_the_origin(self):
+        tea = self.gitea(aliases=["tea-work"])
+        app = tea / "me/app"
+        self.gitea_repo("me/two")
+        self.gitea_protocol("https")
         # The origin is checked over HTTPS and in batches as well.
         for path, named in (("me/other.git", True), ("me/a%70p.git", False), ("me/app.git?x", False)):
             self.gitea_repo("me/app", clone_url=f"https://git.example:3000/{path}")
@@ -4811,9 +4822,12 @@ echo "$*" >> "$HOME/calls"
                 "tea": {"type": "gitea", "host": host, "dir": "tea"}}}))
             self.assertIn("A scheme or a path is not supported", self.cli("clone", "me/app", code=1).stderr)
 
-    def test_deletion_needs_an_origin_that_the_forge_announces(self):
+    def gitea_origin(self):
         self.gitea(aliases=["ssh.example", "tea-work"])
-        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        return self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+
+    def test_gitea_deletion_checks_the_http_address(self):
+        repo = self.gitea_origin()
         self.kept_by_origin(repo, "me/app", {
             "https://git.example:3000/me/app.git": True,
             "https://me@GIT.example:3000/me/app": True,
@@ -4821,12 +4835,17 @@ echo "$*" >> "$HOME/calls"
             "https://m%65@git.example:3000/me/app.git": False,
             "https://git.example:3000/me/a%70p.git": False,
             "https://git.example:3000/me/app.git?x": False,
-            "ssh://g%69t@git.example:2222/me/app.git": False,
-            "ssh://git@git.example:2222/me/app.git#x": False,
-            "ssh://git:x@git.example:2222/me/app.git": False,
             "http://git.example:3000/me/app.git": False,
             "https://git.example/me/app.git": False,
             "https://git.example:3001/me/app.git": False,
+        })
+
+    def test_gitea_deletion_checks_the_ssh_address(self):
+        repo = self.gitea_origin()
+        self.kept_by_origin(repo, "me/app", {
+            "ssh://g%69t@git.example:2222/me/app.git": False,
+            "ssh://git@git.example:2222/me/app.git#x": False,
+            "ssh://git:x@git.example:2222/me/app.git": False,
             "ssh://git@git.example:2222/me/app.git": True,
             "ssh://git@git.example:2223/me/app.git": False,
             "ssh://me@git.example:2222/me/app.git": False,
@@ -4835,6 +4854,9 @@ echo "$*" >> "$HOME/calls"
             "ssh://git@ssh.example:2222/me/app.git": False,
             "git@tea-work:me/app.git": False,
         })
+
+    def test_gitea_deletion_checks_rewrites_and_renames(self):
+        repo = self.gitea_origin()
         self.accepts_a_port_from_git(repo, "me/app", "git.example")
         for url in ("ssh://g%69t@git.example:2222/me/app.git", "ssh://git@git.example:2222/sub/me/app.git"):
             self.gitea_repo("me/app", ssh_url=url)
@@ -4842,6 +4864,9 @@ echo "$*" >> "$HOME/calls"
         # An old name still leads to the repository.
         self.gitea_repo("me/app", full_name="me/new", clone_url="https://git.example:3000/me/new.git")
         self.kept_by_origin(repo, "me/app", {"https://git.example:3000/me/app.git": True})
+
+    def test_gitea_worktree_removal_checks_the_port(self):
+        repo = self.gitea_origin()
         self.gitea_repo("me/app")
         worktree = self.root / "linked"
         self.git(repo, "worktree", "add", "-qb", "topic", worktree)
@@ -4852,6 +4877,9 @@ echo "$*" >> "$HOME/calls"
         self.git(repo, "remote", "set-url", "origin", "ssh://git@git.example:2222/me/app.git")
         self.cli("wt", "remove", "topic", "--yes", cwd=repo)
         self.assertFalse(worktree.exists())
+
+    def test_gitea_deletion_checks_the_announced_ssh_host(self):
+        repo = self.gitea_origin()
         self.gitea_repo("me/app", ssh_url="git@ssh.example:me/app.git")
         self.kept_by_origin(repo, "me/app", {
             "git@ssh.example:me/app.git": True,
@@ -8695,5 +8723,37 @@ wait""")
         self.assertTrue(marker.exists())
 
 
+def run_tests(workers):
+    """The CLI cases have isolated homes. Keep unittest's normal discovery and results."""
+    # Explicit selections (including Windows shards) always reach unittest intact.
+    if sys.platform != "linux" or os.getenv("GITHUB_ACTIONS") != "true" or sys.argv[1:] != ["-v"]:
+        unittest.main()
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ids(suite):
+        for case in suite:
+            if isinstance(case, unittest.TestSuite):
+                yield from ids(case)
+            else:
+                yield case.id().removeprefix("__main__.")
+
+    loader = unittest.TestLoader()
+    tests = list(ids(loader.loadTestsFromModule(sys.modules["__main__"])))
+    if loader.errors or not tests or len(set(tests)) != len(tests):
+        raise RuntimeError(f"Cannot partition the CLI tests: {loader.errors}")
+    workers = min(workers, len(tests))
+
+    def run(index):
+        group = tests[index::workers]
+        return subprocess.run([sys.executable, sys.argv[0], "-v", *group]).returncode
+
+    with ThreadPoolExecutor(workers) as pool:
+        results = list(pool.map(run, range(workers)))
+    print(f"Ran {len(tests)} CLI cases in {workers} groups", flush=True)
+    sys.exit(int(any(results)))
+
+
 if __name__ == "__main__":
-    unittest.main()
+    run_tests(6)

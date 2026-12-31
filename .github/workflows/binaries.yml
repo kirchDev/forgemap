@@ -1,18 +1,11 @@
 name: Native binaries
 on:
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - '**/*.rs'
-      - 'Cargo.*'
-      - rust-toolchain.toml
-      - src/shell/**
-      - .github/workflows/binaries.yml
   workflow_call:
     inputs:
       tag:
         type: string
-        required: true
+        # Only the release caller sets a tag. PRs run all five smoke tests too.
+        default: ''
 jobs:
   binaries:
     permissions:
@@ -24,15 +17,15 @@ jobs:
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
           - { target: aarch64-apple-darwin, runner: macos-15 }
-          - { target: x86_64-apple-darwin, runner: macos-15-intel }
           - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+    timeout-minutes: 30
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
       TAG: ${{ inputs.tag }}
       # A new Windows does not have the C runtime of Visual Studio.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-    steps:
+    steps: &build
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -40,16 +33,43 @@ jobs:
           fetch-depth: 0
       - name: Install system C compiler for musl
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build and execute the release archive's binary
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+      # only the -sys crate can change that alias. Use the runner's work volume.
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install the pinned toolchain and target
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform and trust boundary
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: native-${{ inputs.tag != '' && 'release' || 'ci' }}-${{ env.TARGET }}
+      - name: Build the archive and run the local smoke test
+        id: pack
         shell: bash
         run: |
           set -eu
-          rustup target add "$TARGET"
           cargo build --release --locked --target "$TARGET"
           name=forgemap
           if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
           bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$RUNNER_OS" = Windows ]; then
             version=$("$bin" --version)
             if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
@@ -58,10 +78,61 @@ jobs:
           fi
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
-          # Through stdout, because tar reads the drive in a Windows path as a host.
-          tar -czf - -C "target/$TARGET/release" "$name" > "$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - id: upload
+        # An untagged push only warms Cargo caches. The archive and its Intel
+        # consumer are required together for every PR build and release.
+        if: &use-archives github.event_name != 'push' || inputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: binary-${{ matrix.target }}
-          path: ${{ runner.temp }}/forgemap-${{ matrix.target }}.tar.gz
+          # A rerun may have a lower artifact ID. Even a download by exact ID
+          # first reduces the inventory to a single artifact per name.
+          name: binary-${{ github.run_attempt }}-${{ env.TARGET }}
+          path: ${{ runner.temp }}/forgemap-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
+          retention-days: ${{ inputs.tag == '' && 1 || github.retention_days }}
+
+  # The compiler runs faster on Apple Silicon. Start the Intel smoke test as
+  # soon as its archive is ready, independently of the other four builds.
+  intel:
+    name: Build Intel macOS
+    runs-on: macos-15
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    env:
+      TARGET: x86_64-apple-darwin
+      TAG: ${{ inputs.tag }}
+    steps: *build
+
+  intel-test:
+    name: Run on Intel macOS
+    needs: intel
+    if: *use-archives
+    runs-on: macos-15-intel
+    permissions: {}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.intel.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.intel.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify the exact archive and run it on Intel
+        shell: bash
+        env:
+          SHA256: ${{ needs.intel.outputs.sha256 }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          file=forgemap-x86_64-apple-darwin.tar.gz
+          test -n "$SHA256"
+          test "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" = "$SHA256"
+          test "$(tar -tzf "$file")" = forgemap
+          tar -xzf "$file" forgemap
+          test "$(lipo -archs forgemap)" = x86_64
+          version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin ./forgemap --version)
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
