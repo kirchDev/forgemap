@@ -16,8 +16,7 @@ WRITERS = {
     "ci.yml coverage": "instrumented dependencies",
     "promotion-pr.yml promotion-pr": "never runs on main",
     "release.yml site": "social cards",
-    "site.yml build": "social cards",
-    "site.yml publish": "saves nothing, the next change to that file can drop it",
+    "site.yml build": "social cards, also on dev for its pull requests",
 }
 
 # A called workflow may ask for these modes. Beyond them GitHub does not even start the run.

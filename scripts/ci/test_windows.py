@@ -21,12 +21,12 @@ from windows_inventory import inventory, rust_tests
 
 HERE = Path(__file__).resolve().parent
 RUNNER = runpy.run_path(str(HERE / "windows-run.py"))
-WORKFLOW = HERE.parents[1] / ".github/workflows/ci.yml"
+WORKFLOWS = HERE.parents[1] / ".github/workflows"
 
 
-def workflow_step(name, commands="", **env):
+def workflow_step(name, commands="", workflow="ci.yml", **env):
     """Run the shell code of a CI step in the current directory, after stand-ins for its commands."""
-    _, step = WORKFLOW.read_text(encoding="utf-8").split(f"name: {name}\n")
+    _, step = (WORKFLOWS / workflow).read_text(encoding="utf-8").split(f"name: {name}\n")
     script = textwrap.dedent(re.search(r"\n +run: \|\n((?: {10}.*\n)+)", step)[1])
     return subprocess.run(["bash", "-eo", "pipefail", "-c", f"{commands}\n{script}"],
                           env={**os.environ, **env}, capture_output=True, text=True)
@@ -258,7 +258,7 @@ class WindowsTests(unittest.TestCase):
                 git("commit", "-qm", "ci")
                 revisions.append(git("rev-parse", "HEAD"))
 
-            def checkout(name, sha, failures=0):
+            def checkout(name, sha, failures=0, step="Check out the revision", workflow="ci.yml"):
                 Path(name).mkdir()
                 # Count the attempts and let the first ones fail like a network error.
                 stub = f"""cd {name}
@@ -271,19 +271,22 @@ class WindowsTests(unittest.TestCase):
                       fi
                       command git "$@"
                     }}"""
-                return workflow_step("Check out the revision", stub, TOKEN="secret-token", RUNNER_TEMP="D:\\a\\_temp",
+                return workflow_step(step, stub, workflow, TOKEN="secret-token", RUNNER_TEMP="D:\\a\\_temp",
                                      GITHUB_SERVER_URL=f"file://{td}/server", GITHUB_REPOSITORY="a/b",
                                      GITHUB_SHA=sha, GITHUB_ENV=f"{td}/{name}.env")
 
             # Not the newest commit: a push during the run must not change what is tested.
-            for name, failures in (("first", 0), ("retried", 2)):
-                step = checkout(name, revisions[2], failures)
+            # The native build counts all commits for its version. The others need the parent.
+            for name, failures, commits, *step in (("first", 0, 2), ("retried", 2, 2), (
+                    "native", 1, 3, "Check out the revision on Windows", "binaries.yml")):
+                step = checkout(name, revisions[2], failures, *step)
                 self.assertEqual(step.returncode, 0, step.stderr)
                 self.assertEqual(step.stdout.count("pause"), failures)
-                self.assertEqual(git("rev-parse", "HEAD", "HEAD^1", cwd=name).split(), revisions[2:0:-1])
+                self.assertEqual(git("rev-list", "HEAD", cwd=name).split(), revisions[2::-1][:commits])
                 self.assertEqual(Path(name, "file").read_text(), "2")
                 self.assertEqual(git("status", "--porcelain", cwd=name), "")
-                self.assertEqual(Path(name + ".env").read_text(), "CARGO_HOME=D:\\a\\_temp\\cargo\n")
+                if commits == 2:
+                    self.assertEqual(Path(name + ".env").read_text(), "CARGO_HOME=D:\\a\\_temp\\cargo\n")
                 self.assertIn(f"GITHUB_SHA={revisions[2]}\n", Path(name, ".git/environment").read_text())
                 secrets = ("secret-token", base64.b64encode(b"x-access-token:secret-token").decode())
                 for file in Path(name).rglob("*"):
