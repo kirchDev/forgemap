@@ -29,6 +29,10 @@ concurrency:
 permissions:
   contents: read
 
+# Every branch and the release builds read what main saves, so only the jobs
+# that fill those caches may write them. See scripts/ci/test_caches.py.
+cache-mode: read
+
 # Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
 env:
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -99,6 +103,7 @@ jobs:
 
   # Node / Gate is independently required by branch protection. The Rust
   # commands behind the local pnpm scripts run in the corresponding jobs below.
+  # It saves no pnpm store, because a download is as fast as restoring one.
   node:
     name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
     uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
@@ -109,6 +114,7 @@ jobs:
     name: Rust
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
+    cache-mode: write
     uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       locked: true
@@ -120,6 +126,7 @@ jobs:
     name: Cargo (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).cargo
+    cache-mode: write
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -150,6 +157,7 @@ jobs:
   windows-build:
     name: Build Windows fixtures
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    cache-mode: write
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:
@@ -224,6 +232,7 @@ jobs:
     name: Windows (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).windows-extra
+    cache-mode: write
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -257,6 +266,7 @@ jobs:
     name: Native binaries
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).binaries
+    cache-mode: write
     uses: ./.github/workflows/binaries.yml
 
   coverage:
@@ -265,6 +275,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).coverage
+    cache-mode: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -316,6 +327,7 @@ jobs:
     name: Site
     needs: plan
     if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
+    cache-mode: write
     uses: ./.github/workflows/site.yml
 
   delivery:
