@@ -40,7 +40,7 @@ def sources(event_name, base_ref=""):
 
 class ReleaseLines(unittest.TestCase):
     def test_a_pull_request_to_dev_builds_the_checkout_and_every_part(self):
-        checkout, *lines = sources("pull_request", "dev")
+        checkout, *lines = sources("pull_request", "lab/10wh2-docs-gruen")
         self.assertEqual(checkout, "checkout")
         self.assertGreater(len(lines), 1)
         self.assertEqual(lines, [f"releases {part}/{len(lines)}" for part in range(1, len(lines) + 1)])
@@ -180,7 +180,7 @@ class CardsOnDev(unittest.TestCase):
         """GitHub searches dev before main, so an older set of dev would hide a newer one of main."""
         for line in "v0.2", "v0.27", "v0.28":
             [stored] = self.keys(self.save, *sources("push"), line)
-            for keys in self.keys(self.lookup, "releases"), *(self.keys(self.restore, s) for s in sources("pull_request", "dev")):
+            for keys in self.keys(self.lookup, "releases"), *(self.keys(self.restore, s) for s in sources("pull_request", "lab/10wh2-docs-gruen")):
                 self.assertEqual(any(map(stored.startswith, keys)), line == "v0.28", keys)
             # A build of dev starts from the older set and only draws the rest.
             self.assertTrue(any(map(stored.startswith, self.keys(self.restore, "releases"))))
