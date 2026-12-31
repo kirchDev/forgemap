@@ -1,7 +1,11 @@
 //! Programs that stand in for Git, the forge clients and package managers.
 #![allow(dead_code, reason = "not every test file needs all of this")]
 
-use std::{ffi::OsString, fs, path::Path};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use forgemap::platform::canonicalize;
 
@@ -66,10 +70,9 @@ pub fn launcher() -> &'static [u8] {
         {
             return fs::read(path).unwrap();
         }
-        let git = Command::new("git").arg("--exec-path").output().unwrap();
         // <install>/<system>/libexec/git-core
-        let core = String::from_utf8(git.stdout).unwrap();
-        let install = Path::new(core.trim()).ancestors().nth(3).unwrap();
+        let core = git_core();
+        let install = core.ancestors().nth(3).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("launcher.exe");
         let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/shim/program.rs");
@@ -82,6 +85,29 @@ pub fn launcher() -> &'static [u8] {
         assert!(status.success());
         fs::read(exe).unwrap()
     })
+}
+
+/// The folder of Git itself. The `git.exe` that PATH finds first on Windows only starts
+/// this one, which doubles the processes. tests/windows.rs keeps using it.
+pub fn git_directory() -> Option<PathBuf> {
+    #[cfg(unix)]
+    return None;
+    #[cfg(windows)]
+    {
+        static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        // <install>/<system>/libexec/git-core
+        let find = || git_core().ancestors().nth(2).unwrap().join("bin");
+        Some(DIRECTORY.get_or_init(find).clone())
+    }
+}
+
+#[cfg(windows)]
+fn git_core() -> PathBuf {
+    let git = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .unwrap();
+    PathBuf::from(String::from_utf8(git.stdout).unwrap().trim())
 }
 
 /// Link to a folder. On Windows this is a junction.
