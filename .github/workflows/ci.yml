@@ -49,20 +49,9 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+      - name: Select the jobs that read a changed file
         id: plan
-        with:
-          mode: select
-          jobs: >-
-            {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
-            "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
-            "site":"node","delivery":"rust"}
-          include: '{"site":["docs/","apps/www/"]}'
-          # Keep the Windows compiler cache on push. The workers, release
-          # contract tests and report do not populate a shared cache.
-          events: >-
-            {"coverage-report":["pull_request"],"site":["pull_request"],
-            "windows":["pull_request"],"delivery":["pull_request"]}
+        run: python3 scripts/ci/plan.py
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
