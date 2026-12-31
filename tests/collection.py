@@ -4822,9 +4822,12 @@ echo "$*" >> "$HOME/calls"
                 "tea": {"type": "gitea", "host": host, "dir": "tea"}}}))
             self.assertIn("A scheme or a path is not supported", self.cli("clone", "me/app", code=1).stderr)
 
-    def test_deletion_needs_an_origin_that_the_forge_announces(self):
+    def gitea_origin(self):
         self.gitea(aliases=["ssh.example", "tea-work"])
-        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        return self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+
+    def test_gitea_deletion_checks_the_http_address(self):
+        repo = self.gitea_origin()
         self.kept_by_origin(repo, "me/app", {
             "https://git.example:3000/me/app.git": True,
             "https://me@GIT.example:3000/me/app": True,
@@ -4832,12 +4835,17 @@ echo "$*" >> "$HOME/calls"
             "https://m%65@git.example:3000/me/app.git": False,
             "https://git.example:3000/me/a%70p.git": False,
             "https://git.example:3000/me/app.git?x": False,
-            "ssh://g%69t@git.example:2222/me/app.git": False,
-            "ssh://git@git.example:2222/me/app.git#x": False,
-            "ssh://git:x@git.example:2222/me/app.git": False,
             "http://git.example:3000/me/app.git": False,
             "https://git.example/me/app.git": False,
             "https://git.example:3001/me/app.git": False,
+        })
+
+    def test_gitea_deletion_checks_the_ssh_address(self):
+        repo = self.gitea_origin()
+        self.kept_by_origin(repo, "me/app", {
+            "ssh://g%69t@git.example:2222/me/app.git": False,
+            "ssh://git@git.example:2222/me/app.git#x": False,
+            "ssh://git:x@git.example:2222/me/app.git": False,
             "ssh://git@git.example:2222/me/app.git": True,
             "ssh://git@git.example:2223/me/app.git": False,
             "ssh://me@git.example:2222/me/app.git": False,
@@ -4846,6 +4854,9 @@ echo "$*" >> "$HOME/calls"
             "ssh://git@ssh.example:2222/me/app.git": False,
             "git@tea-work:me/app.git": False,
         })
+
+    def test_gitea_deletion_checks_rewrites_and_renames(self):
+        repo = self.gitea_origin()
         self.accepts_a_port_from_git(repo, "me/app", "git.example")
         for url in ("ssh://g%69t@git.example:2222/me/app.git", "ssh://git@git.example:2222/sub/me/app.git"):
             self.gitea_repo("me/app", ssh_url=url)
@@ -4853,6 +4864,9 @@ echo "$*" >> "$HOME/calls"
         # An old name still leads to the repository.
         self.gitea_repo("me/app", full_name="me/new", clone_url="https://git.example:3000/me/new.git")
         self.kept_by_origin(repo, "me/app", {"https://git.example:3000/me/app.git": True})
+
+    def test_gitea_worktree_removal_checks_the_port(self):
+        repo = self.gitea_origin()
         self.gitea_repo("me/app")
         worktree = self.root / "linked"
         self.git(repo, "worktree", "add", "-qb", "topic", worktree)
@@ -4863,6 +4877,9 @@ echo "$*" >> "$HOME/calls"
         self.git(repo, "remote", "set-url", "origin", "ssh://git@git.example:2222/me/app.git")
         self.cli("wt", "remove", "topic", "--yes", cwd=repo)
         self.assertFalse(worktree.exists())
+
+    def test_gitea_deletion_checks_the_announced_ssh_host(self):
+        repo = self.gitea_origin()
         self.gitea_repo("me/app", ssh_url="git@ssh.example:me/app.git")
         self.kept_by_origin(repo, "me/app", {
             "git@ssh.example:me/app.git": True,

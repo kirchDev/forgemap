@@ -79,9 +79,12 @@ jobs:
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
       - id: upload
+        if: github.event_name == 'pull_request' || inputs.tag != '' || env.TARGET == 'x86_64-apple-darwin'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: binary-${{ env.TARGET }}
+          # A rerun may have a lower artifact ID. Even a download by exact ID
+          # first reduces the inventory to a single artifact per name.
+          name: binary-${{ github.run_attempt }}-${{ env.TARGET }}
           path: ${{ runner.temp }}/forgemap-${{ env.TARGET }}.tar.gz
           if-no-files-found: error
           retention-days: ${{ inputs.tag == '' && 1 || github.retention_days }}

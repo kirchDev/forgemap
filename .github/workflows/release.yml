@@ -104,6 +104,8 @@ jobs:
 
   preflight:
     name: Preflight
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs: release
     if: needs.release.outputs.tag-name != ''
     runs-on: ubuntu-24.04
@@ -149,7 +151,9 @@ jobs:
 
   assets:
     name: Sign, attach and publish the release
-    needs: [release, binaries]
+    needs: [release, preflight, binaries]
+    outputs:
+      attempt: ${{ github.run_attempt }}
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
     environment:
@@ -170,7 +174,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: binary-*
+          pattern: binary-${{ needs.preflight.outputs.attempt }}-*
           merge-multiple: true
           path: dist/release
       # A step of its own, so no package manager runs where the key is.
@@ -216,7 +220,7 @@ jobs:
       # holds by then.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: signed-release
+          name: signed-release-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/release
           if-no-files-found: error
           retention-days: 30
@@ -303,7 +307,7 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: signed-release
+          name: signed-release-${{ github.run_id }}-${{ needs.assets.outputs.attempt }}
           path: dist/release
       # Checked again before packing: each archive listed once in the signed
       # SHA256SUMS, its digest matching, signed for this tag, file and digest.

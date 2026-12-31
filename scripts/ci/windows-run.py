@@ -11,7 +11,9 @@ from pathlib import Path
 
 from windows_inventory import SHARDED, inventory
 
-BUNDLE = Path("target/windows-fixtures")
+# Cargo's target/ can be restored from a different run. Only put fresh
+# output in this run's transfer directory.
+BUNDLE = Path("dist/windows-fixtures")
 
 
 def selection(raw, tests):
@@ -81,7 +83,7 @@ def prepare():
         raise ValueError("Cannot locate the shell of Git for Windows")
     # MSVC can create auxiliary files next to the executable. Transfer only
     # the launcher, keeping the strict file inventory on both ends.
-    launcher = Path("target/debug/launcher.exe")
+    launcher = BUNDLE.parent / "launcher.exe"
     subprocess.run(
         ["rustc", "--edition=2024", "-Ctarget-feature=+crt-static", "-o",
          launcher, "tests/shim/program.rs"],
@@ -95,7 +97,7 @@ def prepare():
 def unpack(expected):
     if not expected or bundle_digest() != expected:
         raise ValueError("Windows test bundle does not match this build")
-    Path("target/debug").mkdir(exist_ok=True)
+    Path("target/debug").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(BUNDLE / "forgemap.exe", "target/debug/forgemap.exe")
     return {target: str(BUNDLE / f"{target}.exe") for target in SHARDED}
 

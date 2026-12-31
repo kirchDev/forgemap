@@ -5,8 +5,8 @@ import os
 
 from windows_inventory import inventory
 
-# Rounded Windows seconds from the first split run (PR #326). Keep only slow
-# cases. Split loops share the original estimate until we have separate runs.
+# Rounded Windows seconds from PRs #326, #329 and #332. Keep only slow cases.
+# Split loops share the original estimate until we have separate runs.
 # The inventory alone decides which tests exist, even if a timing goes stale.
 DEFAULT = {"agents": 1.3, "collection": 1.2, "mcp": 1.5, "t3": 6.6, "deletion": 2, "windows": 2}
 SECONDS = {
@@ -26,9 +26,13 @@ SECONDS = {
     "collection.Collection.test_color_only_styles_text_for_people": 7,
     "collection.Collection.test_commands_need_a_home_only_where_they_use_it": 17,
     "collection.Collection.test_deletion_finds_unpushed_work_in_shallow_and_partial_clones": 15,
-    "collection.Collection.test_deletion_needs_an_origin_that_the_forge_announces": 45,
     "collection.Collection.test_failed_submodule_keeps_the_checkout_and_names_the_git_command": 6,
     "collection.Collection.test_gitea_deletes_only_after_a_clear_answer": 25,
+    "collection.Collection.test_gitea_deletion_checks_rewrites_and_renames": 14,
+    "collection.Collection.test_gitea_deletion_checks_the_announced_ssh_host": 9,
+    "collection.Collection.test_gitea_deletion_checks_the_http_address": 13,
+    "collection.Collection.test_gitea_deletion_checks_the_ssh_address": 14,
+    "collection.Collection.test_gitea_worktree_removal_checks_the_port": 5,
     "collection.Collection.test_gitea_forks_into_the_account_and_checks_the_answer": 6,
     "collection.Collection.test_gitea_https_and_batch_clones_check_the_origin": 20,
     "collection.Collection.test_gitea_ssh_clones_stay_on_hosts_of_the_forge": 20,
@@ -46,7 +50,10 @@ SECONDS = {
     "collection.Collection.test_sync_serializes_linked_ref_stores_within_the_worker_limit": 7,
     "deletion::a_bare_repository_in_the_root_of_a_checkout_blocks_deletion": 12,
     "deletion::a_worktree_in_another_one_is_removed_first": 14,
-    "deletion::bare_repositories_block_deletion_and_cleanup": 34,
+    "deletion::bare_repositories_block_deletion_and_cleanup": 17,
+    "deletion::bare_repositories_in_linked_worktrees_are_kept": 17,
+    "deletion::bare_repositories_with_linked_objects_are_kept": 12,
+    "deletion::cleanup_rechecks_external_worktrees": 23,
     "deletion::cleanup_only_removes_the_reported_worktrees": 30,
     "deletion::cleanup_rechecks_local_work": 25,
     "deletion::cleanup_rechecks_nested_repositories": 25,
@@ -56,13 +63,14 @@ SECONDS = {
     "deletion::committed_bare_repositories_block_only_with_local_changes": 10,
     "deletion::committed_links_do_not_cover_the_data_of_a_bare_repository": 10,
     "deletion::delete_only_removes_the_reported_worktrees": 30,
+    "deletion::delete_rechecks_external_worktrees": 23,
     "deletion::delete_rechecks_local_work": 25,
     "deletion::delete_rechecks_nested_repositories": 25,
     "deletion::delete_rechecks_the_layout": 25,
     "deletion::delete_reports_removed_worktrees_after_a_late_edit": 33,
     "deletion::delete_reports_removed_worktrees_after_git_fails": 33,
-    "deletion::files_in_the_folder_of_an_unused_submodule_count_as_changes": 25,
-    "deletion::late_changes_around_external_worktrees_keep_the_repository": 36,
+    "deletion::files_in_the_folder_of_an_unused_submodule_count_as_changes": 45,
+    "deletion::repositories_in_git_backups_are_kept": 17,
     "deletion::nested_checkouts_block_deletion_but_registered_worktrees_do_not": 18,
     "deletion::submodule_data_blocks_deletion_and_cleanup_until_it_is_gone": 17,
     "deletion::worktree_removal_rechecks_local_work": 18,

@@ -139,6 +139,10 @@ class WindowsTests(unittest.TestCase):
             shell.touch()
             debug = Path("target/debug")
             debug.mkdir(parents=True)
+            # A previous cache generation also stored the transfer directory.
+            cached = Path("target/windows-fixtures")
+            cached.mkdir()
+            (cached / "forgemap.exe").write_text("stale")
             (debug / "forgemap.exe").write_text("cli")
             for name in targets:
                 (debug / name).write_text(name)
@@ -156,6 +160,7 @@ class WindowsTests(unittest.TestCase):
 
             with patch("subprocess.run", side_effect=compile_target):
                 RUNNER["prepare"]()
+            self.assertEqual((cached / "forgemap.exe").read_text(), "stale")
             (debug / "forgemap.exe").unlink()
             key, digest = Path("out").read_text().strip().split("=")
             self.assertEqual(key, "digest")

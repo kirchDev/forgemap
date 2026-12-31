@@ -58,7 +58,9 @@ jobs:
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
             "site":"node"}
           include: '{"site":["docs/","apps/www/"]}'
-          events: '{"coverage-report":["pull_request"],"site":["pull_request"]}'
+          # The dev warmup needs the Windows compiler cache. The test
+          # workers only consume an artifact from the current run.
+          events: '{"coverage-report":["pull_request"],"site":["pull_request"],"windows":["pull_request"]}'
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
@@ -152,9 +154,10 @@ jobs:
         run: python scripts/ci/windows-run.py --prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
+        if: fromJSON(needs.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
-          path: target/windows-fixtures/
+          path: dist/windows-fixtures/
           if-no-files-found: error
           retention-days: 7
           compression-level: 1
@@ -177,7 +180,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.windows-build.outputs.artifact }}
           merge-multiple: true
-          path: target/windows-fixtures
+          path: dist/windows-fixtures
       - name: Verify the build and run the assigned cases
         env:
           CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
@@ -225,6 +228,8 @@ jobs:
 
   coverage:
     name: Rust coverage
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).coverage
     runs-on: ubuntu-latest
@@ -254,8 +259,9 @@ jobs:
           workspaces: . -> target/llvm-cov-target
       - run: pnpm test:coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: fromJSON(needs.plan.outputs.jobs).coverage-report
         with:
-          name: coverage
+          name: coverage-${{ github.run_attempt }}
           path: coverage/lcov.info
           if-no-files-found: error
           retention-days: 7
@@ -270,6 +276,7 @@ jobs:
       checks: write
     uses: kirchDev/workflows/.github/workflows/_coverage.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
+      artifact: coverage-${{ needs.coverage.outputs.attempt }}
       reports: lcov.info
 
   site:

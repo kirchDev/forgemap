@@ -618,8 +618,7 @@ fn nested_checkouts_block_deletion_but_registered_worktrees_do_not() {
     assert!(!repo.exists() && !external.exists());
 }
 
-#[test]
-fn bare_repositories_block_deletion_and_cleanup() {
+fn worktrees_for_nested_repositories() -> (Fixture, PathBuf, PathBuf, PathBuf) {
     let f = Fixture::new();
     let repo = f.repo("parent");
     fs::write(repo.join(".gitignore"), "/.worktrees/\nvendor/\n").unwrap();
@@ -630,22 +629,48 @@ fn bare_repositories_block_deletion_and_cleanup() {
         let path = tree.to_str().unwrap();
         f.git(&repo, &["worktree", "add", "-q", "--detach", path]);
     }
+    (f, repo, topic, external)
+}
+
+#[test]
+fn bare_repositories_block_deletion_and_cleanup() {
+    let (f, repo, _, _) = worktrees_for_nested_repositories();
+    for dir in [repo.join("vendor/deep/tool.git"), repo.join("vendor")] {
+        f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
+        f.assert_kept(&nested(&repo, &dir), &INCLUDE_ALL);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn bare_repositories_in_linked_worktrees_are_kept() {
+    let (f, repo, topic, external) = worktrees_for_nested_repositories();
     for (root, dir) in [
-        (&repo, repo.join("vendor/deep/tool.git")),
-        (&repo, repo.join("vendor")),
         (&repo, topic.join("vendor/tool")),
         (&external, external.join("vendor/tool")),
-        (&repo, repo.join(".git/backup/tool.git")),
     ] {
         f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
         f.assert_kept(&nested(root, &dir), &INCLUDE_ALL);
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn repositories_in_git_backups_are_kept() {
+    let (f, repo, _, _) = worktrees_for_nested_repositories();
+    let dir = repo.join(".git/backup/tool.git");
+    f.git(&repo, &["init", "-q", "--bare", dir.to_str().unwrap()]);
+    f.assert_kept(&nested(&repo, &dir), &INCLUDE_ALL);
+    fs::remove_dir_all(&dir).unwrap();
     let hidden = repo.join(".git/backup/tool");
     f.local_checkout(&hidden);
     f.assert_kept(&nested(&repo, &hidden), &INCLUDE_ALL);
     fs::remove_dir_all(hidden).unwrap();
+}
 
+#[test]
+fn bare_repositories_with_linked_objects_are_kept() {
+    let (f, repo, _, _) = worktrees_for_nested_repositories();
     // Git accepts symbolic links for the folders of a repository.
     let linked = repo.join("vendor/linked");
     let store = f.dir.path().join("store");
@@ -1093,51 +1118,58 @@ fn check_late_worktree_changes<const N: usize>(changes: [Change; N]) {
 }
 
 #[test]
-fn late_changes_around_external_worktrees_keep_the_repository() {
-    for command in REMOVALS {
-        let run = |f: &Fixture, reason: &str| {
-            let out = f.cli(&[command, &["--include-worktrees"]].concat());
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.code(), Some(1), "{command:?}: {err}");
-            assert!(err.contains(reason), "{command:?}: {err}");
-        };
-        let add = |f: &Fixture, repo: &Path| {
-            let tree = f.dir.path().join("side");
-            let path = tree.to_str().unwrap();
-            f.git(repo, &["worktree", "add", "-q", "--detach", path]);
-            tree
-        };
-        // In the worktree.
-        let f = Fixture::new();
-        let repo = f.parent();
-        let tree = add(&f, &repo);
-        f.while_asked(2, "side", r#"echo work > "$R/work""#);
-        run(&f, "uncommitted changes in");
-        assert!(tree.join("work").is_file() && repo.is_dir());
+fn delete_rechecks_external_worktrees() {
+    check_external_worktrees(REMOVALS[0]);
+}
 
-        // A worktree that was not there before.
-        let f = Fixture::new();
-        let repo = f.parent();
-        f.while_asked(
-            2,
-            "comGithub/tools/parent",
-            r#"git -C "$R" worktree add -q --detach "$HOME/side""#,
-        );
-        run(&f, "its worktrees changed");
-        assert!(f.dir.path().join("side").is_dir() && repo.is_dir());
+#[test]
+fn cleanup_rechecks_external_worktrees() {
+    check_external_worktrees(REMOVALS[1]);
+}
 
-        // In the repository, while Git removes the worktree.
-        let f = Fixture::new();
-        let repo = f.parent();
-        let tree = add(&f, &repo);
-        f.tool(
-            "git",
-            r#"[ "$1 $2" != "worktree remove" ] || echo work > "$HOME/comGithub/tools/parent/work"
-PATH=${PATH#*:} exec git "$@""#,
-        );
-        run(&f, "uncommitted changes in");
-        assert!(!tree.exists() && repo.join("work").is_file());
-    }
+fn check_external_worktrees(command: &[&str]) {
+    let run = |f: &Fixture, reason: &str| {
+        let out = f.cli(&[command, &["--include-worktrees"]].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command:?}: {err}");
+        assert!(err.contains(reason), "{command:?}: {err}");
+    };
+    let add = |f: &Fixture, repo: &Path| {
+        let tree = f.dir.path().join("side");
+        let path = tree.to_str().unwrap();
+        f.git(repo, &["worktree", "add", "-q", "--detach", path]);
+        tree
+    };
+    // In the worktree.
+    let f = Fixture::new();
+    let repo = f.parent();
+    let tree = add(&f, &repo);
+    f.while_asked(2, "side", r#"echo work > "$R/work""#);
+    run(&f, "uncommitted changes in");
+    assert!(tree.join("work").is_file() && repo.is_dir());
+
+    // A worktree that was not there before.
+    let f = Fixture::new();
+    let repo = f.parent();
+    f.while_asked(
+        2,
+        "comGithub/tools/parent",
+        r#"git -C "$R" worktree add -q --detach "$HOME/side""#,
+    );
+    run(&f, "its worktrees changed");
+    assert!(f.dir.path().join("side").is_dir() && repo.is_dir());
+
+    // In the repository, while Git removes the worktree.
+    let f = Fixture::new();
+    let repo = f.parent();
+    let tree = add(&f, &repo);
+    f.tool(
+        "git",
+        r#"[ "$1 $2" != "worktree remove" ] || echo work > "$HOME/comGithub/tools/parent/work"
+    PATH=${PATH#*:} exec git "$@""#,
+    );
+    run(&f, "uncommitted changes in");
+    assert!(!tree.exists() && repo.join("work").is_file());
 }
 
 #[test]
