@@ -2,10 +2,10 @@
 name: CI
 
 on:
-  # Every merge already passed CI on the up-to-date candidate. Only warm
-  # shared caches on dev when a toolchain, dependency or cache recipe changes.
+  # A promotion cannot count on dev's caches. Warm each base branch only
+  # when a toolchain, dependency or cache recipe changes.
   push:
-    branches: [dev]
+    branches: [dev, main]
     paths:
       - .cargo/**
       - .github/workflows/binaries.yml
@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      jobs: ${{ steps.plan.outputs.jobs }}
+      jobs: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
       windows: ${{ steps.shards.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,7 +58,7 @@ jobs:
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
             "site":"node","delivery":"rust"}
           include: '{"site":["docs/","apps/www/"]}'
-          # Keep the Windows compiler cache on dev. The workers, release
+          # Keep the Windows compiler cache on push. The workers, release
           # contract tests and report do not populate a shared cache.
           events: >-
             {"coverage-report":["pull_request"],"site":["pull_request"],
@@ -74,9 +74,24 @@ jobs:
           tests: ${{ steps.inventory.outputs.tests }}
           timings: ${{ steps.inventory.outputs.timings }}
           shards: 36
-      - name: Show the required jobs
+      # Only on main, a version bump starts the real release builds. The
+      # independent Node check still runs. Keep normal planning for all PRs
+      # and fall back to the full warmup when either version is unreadable.
+      - name: Leave the compiler runners to a new release
+        id: warmup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           JOBS: ${{ steps.plan.outputs.jobs }}
+        run: |
+          set -euo pipefail
+          version='.version | strings | select(length > 0)'
+          if before=$(git show HEAD^1:package.json | jq -er "$version") &&
+             after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
+            jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Show the required jobs
+        env:
+          JOBS: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
         run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
 
   # Node / Gate is independently required by branch protection. The Rust
@@ -313,7 +328,7 @@ jobs:
           python3 -B -m unittest discover -s scripts/release -v
 
   gate:
-    # dev pushes share a commit with the promotion PR. Reserve both required
+    # A dev push shares a commit with the promotion PR. Reserve both required
     # check names for the ready PR, even if its warmup finishes first.
     name: ${{ github.event_name == 'push' && 'Warmup' || github.event.pull_request.draft && 'Draft' || 'CI' }} / Gate
     needs:
