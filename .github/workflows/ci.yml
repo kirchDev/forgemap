@@ -308,7 +308,9 @@ jobs:
       measured: ${{ steps.measure.outcome }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     cache-mode: write
-    runs-on: ubuntu-latest
+    # The plan job says why this is 24.04 and when to go back. The Rust job runs
+    # the same tests and stays on ubuntu-latest, so both images are tested.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
