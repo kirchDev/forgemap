@@ -208,7 +208,7 @@ jobs:
           persist-credentials: false
       # A step of its own, so no package manager runs where the key is.
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: scripts/release/minisign.sh
       - name: Require all five archives from this run, revision and build attempt
         id: stage
         env:
@@ -334,7 +334,7 @@ jobs:
           name: signed-release-${{ github.run_id }}-${{ needs.assets.outputs.attempt }}
           path: dist/release
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: scripts/release/minisign.sh
       - uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
         with:
           version: bumpthis-v0.13.1
@@ -365,7 +365,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: scripts/release/minisign.sh
       - name: Verify the public archives and prepare the formula
         id: formula
         env:

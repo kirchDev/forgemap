@@ -25,6 +25,7 @@ import homebrew
 import registry
 from common import ARCHIVES, FILES, RELEASE, SIGNED, TARGETS, sha256
 
+MINISIGN = Path(__file__).resolve().with_name("minisign.sh")
 VERSION = "0.29.0"
 SHA = "a" * 40
 PACKAGE = {
@@ -34,11 +35,12 @@ PACKAGE = {
 }
 
 
-def make_tar(path, files):
+def make_tar(path, files, mode=0o644):
     with tarfile.open(path, "w:gz") as tar:
         for name, content in files:
             item = tarfile.TarInfo(name)
             item.size = len(content)
+            item.mode = mode
             tar.addfile(item, io.BytesIO(content))
 
 
@@ -273,6 +275,30 @@ class NativeTests(Fixture):
         (RELEASE / ARCHIVES["win32-x64"]).unlink()
         with self.assertRaises(ValueError):
             assets.verify_signed(expected)
+
+    def test_only_the_pinned_minisign_reaches_the_path(self):
+        for name, command in [("good", "echo minisign fixture"), ("bad", "touch executed")]:
+            make_tar(Path(name), [("minisign-linux/x86_64/minisign", f"#!/bin/sh\n{command}\n".encode())], 0o755)
+        digest = re.search(r"(?m)^digest=([0-9a-f]{64})$", MINISIGN.read_text())[1]
+        Path("minisign.sh").write_text(MINISIGN.read_text().replace(digest, sha256(Path("good"))))
+        Path("tools").mkdir()
+        # The last curl argument is the output file.
+        Path("tools/curl").write_text('#!/bin/sh\nfor file; do :; done\n[ -z "$ARCHIVE" ] && exit 22\ncp "$ARCHIVE" "$file"\n')
+        Path("tools/sudo").write_text('#!/bin/sh\necho "$@" >> sudo.log\n')
+        for tool in ("curl", "sudo"):
+            Path("tools", tool).chmod(0o755)
+        for archive, status, installed, packages in [
+            ("good", 0, True, False), ("bad", 1, False, False), ("", 0, False, True),
+        ]:
+            Path("path").unlink(missing_ok=True)
+            result = subprocess.run(["bash", "minisign.sh"], capture_output=True, text=True, env=dict(
+                os.environ, PATH=f"{Path('tools').resolve()}:{os.environ['PATH']}", RUNNER_TEMP=os.getcwd(),
+                GITHUB_PATH="path", ARCHIVE=archive))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(Path("path").exists(), installed)
+            self.assertEqual(Path("sudo.log").exists(), packages)
+            self.assertFalse(Path("executed").exists())
+        self.assertEqual(Path("sudo.log").read_text(), "apt-get update\napt-get install -y minisign\n")
 
     def test_draft_retry_uploads_only_missing_and_checks_before_and_after(self):
         for name in SIGNED:
