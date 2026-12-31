@@ -27,11 +27,10 @@ def compiler():
 def install():
     try:
         expected = compiler()
-        if code := subprocess.run(["rustup", "toolchain", "install", "--no-self-update"]).returncode:
-            sys.exit(code)
+        subprocess.run(["rustup", "toolchain", "install", "--no-self-update"], check=True)
     finally:
         READY.touch()
-    actual = subprocess.run(["rustc", "-vV"], stdout=subprocess.PIPE, text=True).stdout
+    actual = subprocess.run(["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True).stdout
     if not set(expected) <= set(actual.splitlines()):
         sys.exit(f"The cache key names {expected}, but this compiler is installed:\n{actual}")
 

@@ -70,14 +70,15 @@ class WindowsRustTests(unittest.TestCase):
                 self.assertIn(f"not {version}", error)
 
     def test_the_job_fails_without_the_compiler_that_the_key_names(self):
-        for installed, code in ((COMPILER, 0), (COMPILER.replace("1.100.1", "1.101.0"), 1),
-                                (COMPILER.replace("x86_64", "aarch64"), 1), ("", 1)):
-            self.tool("rustup", '[ "$*" = "toolchain install --no-self-update" ]')
-            self.tool("rustc", f"printf '{installed}'")
-            self.assertEqual(self.result("--install")[2], code, installed)
+        self.tool("rustup", '[ "$*" = "toolchain install --no-self-update" ]')
+        for installed, status, code in ((COMPILER, 0, 0), (COMPILER, 9, 1), (COMPILER.replace("1.100.1", "1.101.0"), 0, 1),
+                                        (COMPILER.replace("x86_64", "aarch64"), 0, 1), ("", 0, 1)):
+            self.tool("rustc", f"printf '{installed}'; exit {status}")
+            self.assertEqual(self.result("--install")[2], code, (installed, status))
         self.ready.unlink()
+        self.tool("rustc", f"printf '{COMPILER}'")
         self.tool("rustup", "exit 7")
-        self.assertEqual(self.result("--install")[2], 7)
+        self.assertEqual(self.result("--install")[2], 1)
         self.assertTrue(self.ready.exists(), "a waiting command must not outlast a failed installation")
 
     def test_any_other_command_waits_for_the_installation_and_keeps_its_result(self):
