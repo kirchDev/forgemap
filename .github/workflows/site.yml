@@ -38,9 +38,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A pull request checks the release lines in parts. The version switcher
-        # needs all of them, so production always builds and publishes the whole.
-        source: ${{ fromJSON(github.event_name == 'pull_request' && '["checkout","releases 1/4","releases 2/4","releases 3/4","releases 4/4"]' || '["releases"]') }}
+        # A pull request to dev checks the release lines in parts. Only the whole
+        # has the full version switcher and content database, so a pull request to
+        # main builds exactly what production publishes afterwards.
+        source: >-
+          ${{ fromJSON(
+          github.event_name != 'pull_request' && '["releases"]' ||
+          github.base_ref != 'dev' && '["checkout","releases"]' ||
+          '["checkout","releases 1/4","releases 2/4","releases 3/4","releases 4/4"]'
+          ) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:

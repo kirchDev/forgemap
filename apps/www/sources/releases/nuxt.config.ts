@@ -6,6 +6,7 @@ import {
   refIsTag,
   refName
 } from '@kirchdev/duxt/sources-resolve';
+import { readSource, takePart } from '../parts';
 
 const [discovered] = resolveLatestRefs([
   {
@@ -32,21 +33,10 @@ const lines = refs.filter(
 );
 const [current] = lines;
 
-// A pull request checks the lines side by side: 'releases 2/4' builds every
-// fourth minor version. Each part keeps the newest release, because the pages of
-// the other lines link to it, and `main` takes the place it leaves free.
-const [, part = 1, parts = 1] = process.env
-  .DOCS_SOURCE!.split(/[ /]/)
-  .map(Number);
-const publishableRefs = lines.filter((ref) => {
-  const [, minor] = refName(refIsTag(ref) ? ref : current!).split('.');
-  return ref === current || !((Number(minor) - part) % parts);
-});
-const publishedAliases = Object.fromEntries(
-  publishableRefs.filter(refIsTag).map((ref) => {
-    const tag = refName(ref);
-    return [tag, releaseAliases[tag] ?? []];
-  })
+const { refs: publishableRefs, releaseAliases: publishedAliases } = takePart(
+  lines,
+  releaseAliases,
+  readSource(process.env.DOCS_SOURCE)!
 );
 
 const releaseSources = [

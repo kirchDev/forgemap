@@ -1,10 +1,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { defineNuxtConfig } from 'nuxt/config';
+import { readSource } from './sources/parts';
 
 // What the site publishes: the release lines when DOCS_SOURCE=releases, the
 // pages of this checkout otherwise. A layer each, because Content reads the
 // sources at build time and the browser reads the same file without `process`.
-const released = /^releases( |$)/.test(process.env.DOCS_SOURCE ?? '');
+const released = readSource(process.env.DOCS_SOURCE) !== undefined;
 const sources = released ? './sources/releases' : './sources/checkout';
 
 // Every icon is put into the site, and `provider: 'none'` below forbids asking for
