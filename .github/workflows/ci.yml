@@ -49,7 +49,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+      - &plan
+        uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
         id: plan
         with:
           mode: select
@@ -77,9 +78,11 @@ jobs:
       # Only on main, a version bump starts the real release builds. The
       # independent Node check still runs. Keep normal planning for all PRs
       # and fall back to the full warmup when either version is unreadable.
-      - name: Leave the compiler runners to a new release
+      - &warmup
+        name: Leave the compiler runners to a new release
         id: warmup
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
         env:
           JOBS: ${{ steps.plan.outputs.jobs }}
         run: |
@@ -141,10 +144,12 @@ jobs:
         if: matrix.task == 'benchmarks'
         run: cargo bench --locked --bench scan -- --test
 
+  # The groups wait for this job, so it does not wait for the plan. It takes the
+  # same decision itself and ends early when the change needs no Windows build.
+  # The gate keeps judging by the plan job.
   windows-build:
     name: Build Windows fixtures
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).windows-build
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:
@@ -153,7 +158,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - *plan
+      - *warmup
       # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
       # only the -sys crate can change that alias. Use the runner's work volume.
       - &windows-registry
@@ -161,17 +169,19 @@ jobs:
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
         env:
           CARGO_TERM_VERBOSE: 'true'
         run: python scripts/ci/windows-run.py --prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
-        if: fromJSON(needs.plan.outputs.jobs).windows
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
           path: dist/windows-fixtures.tar
@@ -359,3 +369,10 @@ jobs:
       - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
         with:
           needs: ${{ toJSON(needs) }}
+      # The Windows build starts before the plan and takes its own decision. The
+      # plan counts, so a build that it asked for must have left its digest.
+      - name: Hold the Windows build to the plan
+        if: fromJSON(needs.plan.outputs.jobs).windows-build && needs.windows-build.outputs.digest == ''
+        run: |
+          echo "::error::The plan asked for the Windows build, but its job did not build."
+          exit 1
