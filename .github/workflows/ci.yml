@@ -58,9 +58,11 @@ jobs:
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
             "site":"node","delivery":"rust"}
           include: '{"site":["docs/","apps/www/"]}'
-          # The dev warmup needs the Windows compiler cache. The test
-          # workers only consume an artifact from the current run.
-          events: '{"coverage-report":["pull_request"],"site":["pull_request"],"windows":["pull_request"]}'
+          # Keep the Windows compiler cache on dev. The workers, release
+          # contract tests and report do not populate a shared cache.
+          events: >-
+            {"coverage-report":["pull_request"],"site":["pull_request"],
+            "windows":["pull_request"],"delivery":["pull_request"]}
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
