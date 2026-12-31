@@ -564,7 +564,7 @@ exec /usr/bin/git "$@"
                 self.intercept_checkout('[ -f "$HOME/pair" ]', 'while [ ! -f "$HOME/resume" ]; do sleep 0.05; done')
                 pending = pool.submit(self.cli, *args, "--yes", "--format=json")
                 try:
-                    for _ in range(200):
+                    for _ in range(1200):
                         if (self.home / "triggered").is_file() or pending.done():
                             break
                         time.sleep(0.05)

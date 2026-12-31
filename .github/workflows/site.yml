@@ -3,6 +3,7 @@
 # The documentation site, forgemap.dev. A pull request that touches it only
 # builds the pages of that branch and checks the published release-line setup.
 # Pushes to main, release.yml and manual runs on main build and publish the site.
+# The merge of a release PR leaves that to its release.
 # A push to dev only stores the social cards for the pull requests to dev.
 name: Site
 
@@ -15,18 +16,33 @@ on:
         description: Rebuild the release index after the tag becomes public.
         type: boolean
         default: false
+      build-for:
+        description: Only build the site, for the release of this tag. It is not public yet.
+        type: string
+        default: ''
+      artifact:
+        description: The site that such a build of the same run has prepared.
+        type: string
+        default: ''
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: false
       CLOUDFLARE_ACCOUNT_ID:
         required: false
+    outputs:
+      artifact:
+        description: The prepared site, if it shows that release.
+        value: ${{ jobs.build.outputs.artifact }}
+      # Empty if any part has not generated its pages.
+      generated:
+        value: ${{ jobs.build.outputs.generated && !jobs.build.outputs.missing && 'yes' || '' }}
   # After a rotated token, or to bring a docs change on `main` online again.
   workflow_dispatch:
 
 # Serialize the build and upload together, including the call from release.yml.
-# PR builds are independent of the production queue.
+# PR builds and the early build of a release are independent of the production queue.
 concurrency:
-  group: site-${{ github.ref == 'refs/heads/main' && 'production' || github.run_id }}
+  group: site-${{ github.ref == 'refs/heads/main' && !inputs.build-for && 'production' || github.run_id }}
   queue: max
 
 permissions:
@@ -49,10 +65,16 @@ jobs:
           '["checkout","releases 1/4","releases 2/4","releases 3/4","releases 4/4"]'
           ) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A release waits for its early build, even if that hangs. Then it builds the site again.
+    timeout-minutes: ${{ inputs.build-for && 10 || 30 }}
+    # An empty value never replaces another one. So a single part that generated
+    # nothing shows, whichever ends last.
     outputs:
-      commit: ${{ steps.publish.outputs.commit }}
+      commit: ${{ steps.publish.outputs.commit || steps.source.outputs.prepared }}
+      artifact: ${{ steps.publish.outputs.artifact || inputs.artifact }}
       attempt: ${{ github.run_attempt }}
+      generated: ${{ steps.generate.outcome == 'success' && 'yes' || '' }}
+      missing: ${{ steps.generate.outcome != 'success' && matrix.source || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -62,6 +84,11 @@ jobs:
           # The pages show when they were last changed, read from the history.
           fetch-depth: 0
           persist-credentials: false
+
+      # CI does not let a pull request wait for its plan, so each part decides itself.
+      - uses: ./.github/actions/plan
+        if: github.event_name == 'pull_request'
+        id: plan
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -94,22 +121,44 @@ jobs:
           restore-keys: ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
           lookup-only: true
 
-      # A queued push may already have a successor. Release and manual
-      # refreshes still need to rebuild the index against the newest main.
+      # A queued push may already have a successor. The merge of a release PR waits
+      # for its release, because the site would name a version that is not public yet.
+      # Release and manual refreshes still rebuild the index against the newest main,
+      # unless main and all tags are still what this release has prepared its site from.
       - name: Select this build
-        if: steps.stored.outputs.cache-matched-key == ''
+        if: >-
+          steps.stored.outputs.cache-matched-key == '' &&
+          (github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site)
         id: source
         env:
+          ARTIFACT: ${{ inputs.artifact }}
+          BEFORE: ${{ github.event.before }}
           COMMIT: ${{ steps.checkout.outputs.commit }}
-          REFRESH: ${{ inputs.after-release }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          REFRESH: ${{ inputs.after-release || inputs.build-for != '' }}
         run: |
           set -euo pipefail
           test -n "$COMMIT"
-          if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true && "$COMMIT" != "$GITHUB_SHA" ]]; then
-            echo "Skipping superseded push $GITHUB_SHA"
-          else
-            echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          if [[ -n "$ARTIFACT" && "$ARTIFACT" == "site-$(bash scripts/ci/site-state.sh origin)-"* ]]; then
+            echo "prepared=$COMMIT" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+            if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+              echo "Skipping superseded push $GITHUB_SHA"
+              exit 0
+            fi
+            # release.yml looks for the same version and PR. In any doubt, this run publishes.
+            if [[ "$GITHUB_REF" == refs/heads/main ]] && bash scripts/ci/release-changes.sh "$BEFORE" "$GITHUB_SHA" &&
+              python3 -B scripts/release/common.py check-raised-version &&
+              gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" | jq -e 'any(.[];
+                .merged_at and .merge_commit_sha == env.GITHUB_SHA and .base.ref == "main" and
+                .head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == "bumpthis/release/main")'; then
+              echo "Leaving the site to the release of $GITHUB_SHA"
+              exit 0
+            fi
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
 
       # No store cache: 283 MB take longer to restore than the packages to download.
       - name: Install dependencies
@@ -159,38 +208,55 @@ jobs:
           path: apps/www/node_modules/.cache/nuxt-seo/og-image
           key: ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-${{ steps.generate.outputs.cards }}
 
+      # A newer page has its own run, which publishes this one, too. The merge of a
+      # release PR has none, so this build still goes online. Its changed lines are
+      # proof enough here: at worst, an older but valid site is online until that run
+      # or the release replaces it. The early build of a release only counts if main
+      # and all tags on GitHub are still those of this checkout, and if the site
+      # knows the new tag. Its artifact has a name of its own, because the release
+      # may have to build the same state again in the same attempt.
       - name: Check that the generated site is still current
         id: publish
         if: github.ref == 'refs/heads/main' && steps.source.outputs.commit != ''
         env:
-          GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.source.outputs.commit }}
           REFRESH: ${{ inputs.after-release }}
+          TAG: ${{ inputs.build-for }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
-            latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er .object.sha)
-            if [[ "$latest" != "$COMMIT" ]]; then
+          state=$(bash scripts/ci/site-state.sh .)
+          if [[ -n "$TAG" ]]; then
+            if [[ "$state" != "$(bash scripts/ci/site-state.sh origin)" ]] ||
+               ! grep -q "^/${TAG//./[.]} " apps/www/.output/public/_redirects; then
+              echo "::warning::This site is not what $TAG will show. Its release builds the site again."
+              exit 0
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+            git fetch --quiet --no-tags origin main
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$COMMIT" ]] &&
+              ! bash scripts/ci/release-changes.sh FETCH_HEAD^1 FETCH_HEAD; then
               echo "A newer push superseded $COMMIT during generation"
               exit 0
             fi
           fi
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "artifact=site-$state-${TAG:+early-}$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
+      # A release can be retried for 30 days.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.publish.outputs.commit != ''
         with:
-          name: site-${{ github.run_attempt }}
+          name: ${{ steps.publish.outputs.artifact }}
           path: apps/www/.output/public
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ inputs.build-for && 30 || 1 }}
 
   # A job of its own, so that no build step runs where the token is.
   publish:
     name: Publish
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.commit != ''
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && !inputs.build-for && needs.build.outputs.commit != ''
     timeout-minutes: 15
     # No step saves a cache, so no installed package may write one either.
     cache-mode: read
@@ -218,8 +284,19 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: site-${{ needs.build.outputs.attempt }}
+          name: ${{ needs.build.outputs.artifact }}
           path: apps/www/.output/public
+
+      # A rerun of this job alone uploads what an earlier attempt has built.
+      - name: Check that nothing has changed since that build
+        if: needs.build.outputs.attempt != github.run_attempt
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          if [[ "$ARTIFACT" != "site-$(bash scripts/ci/site-state.sh origin)-"* ]]; then
+            echo "::error::main or a tag has changed since this site was built. Run Site on main instead."
+            exit 1
+          fi
 
       - name: Upload to Cloudflare
         working-directory: apps/www
