@@ -9,6 +9,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      after-release:
+        description: Rebuild the release index after the tag becomes public.
+        type: boolean
+        default: false
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: false
@@ -37,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
-      commit: ${{ steps.checkout.outputs.commit }}
+      commit: ${{ steps.publish.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -48,28 +53,96 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # A queued push may already have a successor. Release and manual
+      # refreshes still need to rebuild the index against the newest main.
+      - name: Select this build
+        id: source
+        env:
+          COMMIT: ${{ steps.checkout.outputs.commit }}
+          REFRESH: ${{ inputs.after-release }}
+        run: |
+          set -euo pipefail
+          test -n "$COMMIT"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true && "$COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded push $GITHUB_SHA"
+          else
+            echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.source.outputs.commit != ''
         with:
           package_json_file: apps/www/package.json
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.source.outputs.commit != ''
         with:
           node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: apps/www/pnpm-lock.yaml
 
       - name: Install dependencies
+        if: steps.source.outputs.commit != ''
         working-directory: apps/www
         run: pnpm install --frozen-lockfile
 
+      # The site's Git tree covers the lockfile, templates, fonts, app settings
+      # and public logos. nuxt-og-image keys each card by its own content and
+      # renderer. A daily suffix lets it refresh expired entries on stable sites.
+      - name: Identify the card renderer
+        if: steps.source.outputs.commit != ''
+        id: cards
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          echo "prefix=cards-v1-$RUNNER_OS-$RUNNER_ARCH-$(node --version)-$(git rev-parse HEAD:apps/www)-$SOURCE-" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.source.outputs.commit != ''
+        with:
+          path: apps/www/node_modules/.cache/nuxt-seo/og-image
+          key: ${{ steps.cards.outputs.prefix }}${{ steps.cards.outputs.day }}
+          restore-keys: ${{ steps.cards.outputs.prefix }}
+
       - name: Generate the pages
+        if: steps.source.outputs.commit != ''
         working-directory: apps/www
         env:
           DOCS_SOURCE: ${{ matrix.source }}
-        run: pnpm generate
+          FORGEMAP_OG_CACHE: 'true'
+        run: |
+          set -euo pipefail
+          cards=node_modules/.cache/nuxt-seo/og-image
+          if [[ -d "$cards" ]] && ! (cd "$cards" && sha256sum -- *.png | cmp -s - .checksums); then
+            echo "::warning::Discarding an incomplete image cache"
+            mv "$cards" "$RUNNER_TEMP/invalid-og-cache"
+          fi
+          pnpm generate
+          if compgen -G "$cards/*.png" > /dev/null; then
+            (cd "$cards" && sha256sum -- *.png > .checksums)
+          fi
+
+      - name: Check that the generated site is still current
+        id: publish
+        if: github.ref == 'refs/heads/main' && steps.source.outputs.commit != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+          REFRESH: ${{ inputs.after-release }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er .object.sha)
+            if [[ "$latest" != "$COMMIT" ]]; then
+              echo "A newer push superseded $COMMIT during generation"
+              exit 0
+            fi
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.event_name != 'pull_request'
+        if: steps.publish.outputs.commit != ''
         with:
           name: site
           path: apps/www/.output/public
@@ -81,7 +154,7 @@ jobs:
   publish:
     name: Publish
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.commit != ''
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     environment:
