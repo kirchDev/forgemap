@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.28.1 (2026-12-31)
+
+## Bug Fixes
+
+- **deps:** update transitive website dependencies (#323, [c90a50e](https://github.com/kirchdev/forgemap/commit/c90a50e3c2631e16c63b7978b5ba4e525d93321c))
+
 # 0.28.0 (2026-12-30)
 
 ## Features
