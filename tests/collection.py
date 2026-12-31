@@ -40,6 +40,10 @@ pwd() { builtin pwd -W; }
 PWD=$(pwd)
 """ if WINDOWS else ""
 PWD = 'pwd() { cygpath -w "$PWD"; }\n' if WINDOWS else ""
+# To find a command, PowerShell reads every manifest in its module path. CI images
+# install dozens of modules there. Its own modules are enough for these scripts.
+MODULES = '$env:PSModulePath = "$PSHOME/Modules"\n'
+SETUP = {"bash": PWD, "powershell": MODULES}
 
 
 def allocated(path):
@@ -1039,7 +1043,7 @@ fi""")
                 wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
                 invocation = "fm cd team/project --format=json"
                 if shell == "powershell":
-                    args = [exe, "-NoProfile", "-Command", wrapper + "\n" + invocation + "\n(Get-Location).Path"]
+                    args = [exe, "-NoProfile", "-Command", MODULES + wrapper + "\n" + invocation + "\n(Get-Location).Path"]
                 else:
                     args = [exe, "-c", PWD + wrapper + "\n" + invocation + "\npwd"]
                 out = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
@@ -1618,7 +1622,7 @@ fi""")
             script = self.root / ("check.ps1" if shell == "powershell" else "check")
             option = ["-NoProfile", "-File"] if shell == "powershell" else []
             where = "(Get-Location).Path" if shell == "powershell" else "pwd"
-            setup = PWD if shell == "bash" else ""
+            setup = SETUP.get(shell, "")
             for start, line, expected in [
                 (self.root, "fm cd app-docs", docs),
                 (self.root, "fm cd app-docs --color never", docs),
@@ -2686,7 +2690,7 @@ fm() { printf '%s\\n' "$@" >> completed; }
             load, option = f"{command} | source", ["--no-config"]
         else:
             load, option = f'eval "$({command})"', ["-f"] if shell == "zsh" else []
-        setup = PWD if shell == "bash" else ""
+        setup = SETUP.get(shell, "")
         script.write_text(f"{setup}{before}\n{load}\n{lines}\n")
         return subprocess.run([exe, *option, script], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=60)
@@ -2888,7 +2892,7 @@ fcd() { printf 'fcd:%s\\n' "$@" >> completed; }
         for slug in quoted:
             (self.root / "comGithub" / slug / ".git").mkdir(parents=True)
         script = self.root / "check.ps1"
-        script.write_text(wrapper + """
+        script.write_text(MODULES + wrapper + """
 $ErrorActionPreference = 'Stop'
 $line = 'fm cd team/q'
 $parsed = @(foreach ($match in (TabExpansion2 $line $line.Length).CompletionMatches) {
