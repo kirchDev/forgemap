@@ -157,7 +157,7 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
-          path: target/windows-fixtures/
+          path: dist/windows-fixtures/
           if-no-files-found: error
           retention-days: 7
           compression-level: 1
@@ -180,7 +180,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.windows-build.outputs.artifact }}
           merge-multiple: true
-          path: target/windows-fixtures
+          path: dist/windows-fixtures
       - name: Verify the build and run the assigned cases
         env:
           CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
