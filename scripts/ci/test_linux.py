@@ -16,6 +16,7 @@ class LinuxGroups(unittest.TestCase):
             script = f"tests/{module}.py"
             with (
                 self.subTest(module=module),
+                patch.object(sys, "platform", "linux"),
                 patch.object(sys, "argv", [script, "-v"]),
                 patch.object(sys, "path", ["tests", *sys.path]),
                 patch.dict(os.environ, GITHUB_ACTIONS="true"),

@@ -19,7 +19,7 @@ RUNNER = runpy.run_path(str(HERE / "windows-run.py"))
 
 
 class WindowsTests(unittest.TestCase):
-    def test_planner_covers_every_declared_method_and_deletion_test(self):
+    def test_planner_covers_every_declared_method_and_rust_test(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             subprocess.run(
@@ -40,11 +40,12 @@ class WindowsTests(unittest.TestCase):
                 for method in ast.walk(suite):
                     if isinstance(method, ast.FunctionDef) and method.name.startswith("test"):
                         declared.append(f"{source.stem}.{suite.name}.{method.name}")
-        self.assertCountEqual(declared, [case for case in cases if not case.startswith("deletion::")])
-        deletion = [case for case in cases if case.startswith("deletion::")]
-        source = Path("tests/deletion.rs").read_text(encoding="utf-8")
-        self.assertEqual(len(deletion), source.count("#[test]"))
-        self.assertGreater(len(deletion), 1)
+        self.assertCountEqual(declared, [case for case in cases if "::" not in case])
+        for target in ("deletion", "windows"):
+            selected = [case for case in cases if case.startswith(target + "::")]
+            source = Path(f"tests/{target}.rs").read_text(encoding="utf-8")
+            self.assertEqual(len(selected), source.count("#[test]"))
+            self.assertGreater(len(selected), 1)
 
     def test_malformed_missing_duplicate_and_unknown_ids_fail(self):
         tests = inventory()
@@ -70,33 +71,67 @@ class WindowsTests(unittest.TestCase):
             with patch.object(Path, "read_text", return_value=source), self.assertRaises(ValueError):
                 rust_tests("deletion")
 
+    @staticmethod
+    def artifact(name, executable):
+        return json.dumps({"reason": "compiler-artifact", "target": {"kind": ["test"], "name": name},
+                           "executable": executable})
+
     def test_only_exact_selected_names_run_and_failure_propagates(self):
         tests = inventory()
         wrapper = ("collection", "collection_workflows")
         cases = [case for case in tests if tests[case] == wrapper][:2]
         deletion = next(case for case in tests if case.startswith("deletion::"))
-        selected = RUNNER["selection"](json.dumps([*cases, deletion]), tests)
-        names = {name for _, name in tests.values()}
-        listing = "".join(f"{name}: test\n" for name in sorted(names))
-        with patch("subprocess.run") as cargo:
-            cargo.return_value.stdout = listing
-            cargo.return_value.returncode = 101
+        windows = next(case for case in tests if case.startswith("windows::"))
+        selected = RUNNER["selection"](json.dumps([*cases, deletion, windows]), tests)
+        targets = ["collection", "deletion", "windows"]
+
+        def invoke(args, **kwargs):
+            if args[0] == "cargo":
+                artifacts = [self.artifact(name, name + ".exe") for name in targets]
+                artifacts.append(json.dumps({"reason": "build-finished", "success": True}))
+                return subprocess.CompletedProcess(args, 0, stdout="\n".join(artifacts))
+            if args[1] == "--list":
+                names = {name for target, name in tests.values() if args[0] == target + ".exe"}
+                listing = "".join(f"{name}: test\n" for name in sorted(names))
+                return subprocess.CompletedProcess(args, 0, stdout=listing)
+            return subprocess.CompletedProcess(args, 101 if args[0] == "deletion.exe" else 0)
+
+        with patch("subprocess.run", side_effect=invoke) as cargo:
             self.assertEqual(RUNNER["run"](tests, selected), 101)
-        check, execute = cargo.call_args_list
-        base = ["cargo", "test", "--locked", "--no-fail-fast", "--test", "collection", "--test", "deletion", "--"]
-        self.assertEqual(check.args[0], base + ["--list", "--format", "terse"])
-        self.assertTrue(check.kwargs["check"])
-        self.assertEqual(execute.args[0], base + ["--exact", *sorted([wrapper[1], tests[deletion][1]])])
+        build, *calls = cargo.call_args_list
+        self.assertEqual(build.args[0], ["cargo", "test", "--locked", "--no-run",
+                         "--message-format=json-render-diagnostics", "--test", "collection",
+                         "--test", "deletion", "--test", "windows"])
+        self.assertTrue(build.kwargs["check"])
+        self.assertCountEqual([c.args[0] for c in calls[:3]],
+                              [[t + ".exe", "--list", "--format", "terse"] for t in targets])
+        self.assertCountEqual([c.args[0] for c in calls[3:]],
+                              [[tests[case][0] + ".exe", "--exact", tests[case][1]]
+                               for case in (cases[0], deletion, windows)])
+        execute = next(c for c in calls[3:] if c.args[0][0] == "collection.exe")
         self.assertEqual(execute.kwargs["env"]["FORGEMAP_WINDOWS_CASES"].splitlines(), cases)
+
+    def test_missing_extra_and_duplicate_executables_fail_before_listing(self):
+        artifact = self.artifact("deletion", "deletion.exe")
+        for output in ("", "bad JSON", self.artifact("deletion", None), artifact + "\n" + artifact,
+                       artifact + "\n" + self.artifact("other", "other.exe")):
+            with self.subTest(output=output), patch("subprocess.run") as cargo:
+                cargo.return_value.stdout = output
+                with self.assertRaises(ValueError):
+                    RUNNER["build"](["deletion"])
+                cargo.assert_called_once()
 
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}
         for listing in ("", "renamed: test\n", "one: test\nnew: test\n", "one: test\none: test\n"):
             with self.subTest(listing=listing), patch("subprocess.run") as cargo:
-                cargo.return_value.stdout = listing
+                cargo.side_effect = [
+                    subprocess.CompletedProcess([], 0, stdout=self.artifact("deletion", "test.exe")),
+                    subprocess.CompletedProcess([], 0, stdout=listing),
+                ]
                 with self.assertRaises(ValueError):
                     RUNNER["run"](tests, list(tests))
-                cargo.assert_called_once()
+                self.assertEqual(cargo.call_count, 2)
 
 
 if __name__ == "__main__":

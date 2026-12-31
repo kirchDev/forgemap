@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 
 
+SHARDED = ("collection", "deletion", "windows")
+
+
 def rust_tests(target):
     # The Linux planner has no Windows binaries. Only accept the plain top-level
     # tests we can name here. The runner also compares against libtest --list.
@@ -41,6 +44,8 @@ def inventory():
         raise ValueError("Expected unique module.Class.method IDs")
 
     tests = {case: ("collection", by_module[case.partition(".")[0]]) for case in cases}
-    _, deletion = rust_tests("deletion")
-    tests.update({f"deletion::{name}": ("deletion", name) for name in deletion})
+    for target in SHARDED:
+        if target != "collection":
+            _, names = rust_tests(target)
+            tests.update({f"{target}::{name}": (target, name) for name in names})
     return tests

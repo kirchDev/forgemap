@@ -4597,52 +4597,61 @@ echo "$*" >> "$HOME/calls"
         self.assertEqual(self.gitea_calls(), [])
 
     def test_gitea_ssh_clones_stay_on_hosts_of_the_forge(self):
+        self.check_gitea_ssh_hosts("ssh", [])
+
+    def test_gitea_ssh_override_stays_on_hosts_of_the_forge(self):
+        self.check_gitea_ssh_hosts("https", ["--ssh"])
+
+    def check_gitea_ssh_hosts(self, setting, args):
         tea = self.gitea(aliases=["tea-work"])
         app, transport = tea / "me/app", self.home / "transport"
         self.gitea_repo("me/two")
-        for setting, args in (("ssh", []), ("https", ["--ssh"])):
-            self.gitea_protocol(setting)
-            for fields in ({"ssh_url": "git@else.example:me/app.git"}, {"ssh_url": "git@git.example:me/other.git"},
-                           {"ssh_url": ""}, {"ssh_url": "https://git.example:3000/me/app.git"},
-                           {"ssh_url": "ssh://g%69t@git.example:2222/me/app.git"},
-                           {"ssh_url": "ssh://git@git.example:2222/me/a%70p.git"},
-                           {"ssh_url": "ssh://git@git.example:2222/me/app.git?x"},
-                           {"ssh_url": "ssh://git@git.example:2222/me/app.git\n"},
-                           {"ssh_url": "ssh://git@git.example:2222/sub/me/app.git"},
-                           {"clone_url": "https://else.example/me/app.git"},
-                           {"clone_url": "https://m%65@git.example:3000/me/app.git"},
-                           {"clone_url": "https://me@git.example:3000/me/app.git"},
-                           {"clone_url": "https://git.example:3000/me/app.git#x"}):
-                with self.subTest(setting=setting, fields=fields):
-                    self.gitea_repo("me/app", **fields)
-                    err = self.cli("clone", "me/app", *args, code=1).stderr
-                    self.assertIn("announces the address", err)
-                    err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
-                    self.assertNotIn("Cloned tea:me/app", err)
-                    self.assertIn("Cloned tea:me/two", err)
-                    self.assertFalse(app.exists())
-                    remove_tree(tea / "me/two")
-            self.assertIn("does not exist", self.cli("clone", "me/gone", *args, code=1).stderr)
-            # A second answer of the server does not replace the checked address.
-            self.gitea_repo("me/app")
-            self.gitea_repo("me/app", ".next", ssh_url="git@else.example:me/app.git")
-            self.cli("clone", "me/app", *args)
-            for address in (transport.read_text().strip(), self.git(app, "config", "remote.origin.url")):
-                self.assertEqual(address, "ssh://git@git.example:2222/me/app.git")
-            remove_tree(app)
-            self.gitea_repo("me/app")
-            self.gitea_repo("me/app", ".next", clone_url="https://git.example:3000/me/other.git")
-            err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
-            self.assertIn("changed the address", err)
-            self.assertIn(f"renamed the repository to tea:me/other. The checkout stays at {app}", err)
-            self.assertNotIn("Cloned tea:me/app", err)
-            self.assertTrue(app.exists())
-            remove_tree(tea)
-            self.gitea_repo("me/app", full_name="team/tool")
-            self.assertIn("tea:me/app is now team/tool", self.cli("clone", "me/app", *args, code=1).stderr)
-            self.assertFalse(app.exists())
-            self.gitea_repo("me/app")
-            self.gitea_protocol("https")
+        self.gitea_protocol(setting)
+        for fields in ({"ssh_url": "git@else.example:me/app.git"}, {"ssh_url": "git@git.example:me/other.git"},
+                       {"ssh_url": ""}, {"ssh_url": "https://git.example:3000/me/app.git"},
+                       {"ssh_url": "ssh://g%69t@git.example:2222/me/app.git"},
+                       {"ssh_url": "ssh://git@git.example:2222/me/a%70p.git"},
+                       {"ssh_url": "ssh://git@git.example:2222/me/app.git?x"},
+                       {"ssh_url": "ssh://git@git.example:2222/me/app.git\n"},
+                       {"ssh_url": "ssh://git@git.example:2222/sub/me/app.git"},
+                       {"clone_url": "https://else.example/me/app.git"},
+                       {"clone_url": "https://m%65@git.example:3000/me/app.git"},
+                       {"clone_url": "https://me@git.example:3000/me/app.git"},
+                       {"clone_url": "https://git.example:3000/me/app.git#x"}):
+            with self.subTest(setting=setting, fields=fields):
+                self.gitea_repo("me/app", **fields)
+                err = self.cli("clone", "me/app", *args, code=1).stderr
+                self.assertIn("announces the address", err)
+                err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
+                self.assertNotIn("Cloned tea:me/app", err)
+                self.assertIn("Cloned tea:me/two", err)
+                self.assertFalse(app.exists())
+                remove_tree(tea / "me/two")
+        self.assertIn("does not exist", self.cli("clone", "me/gone", *args, code=1).stderr)
+        # A second answer of the server does not replace the checked address.
+        self.gitea_repo("me/app")
+        self.gitea_repo("me/app", ".next", ssh_url="git@else.example:me/app.git")
+        self.cli("clone", "me/app", *args)
+        for address in (transport.read_text().strip(), self.git(app, "config", "remote.origin.url")):
+            self.assertEqual(address, "ssh://git@git.example:2222/me/app.git")
+        remove_tree(app)
+        self.gitea_repo("me/app")
+        self.gitea_repo("me/app", ".next", clone_url="https://git.example:3000/me/other.git")
+        err = self.cli("clone", "me/app", "me/two", *args, code=1).stderr
+        self.assertIn("changed the address", err)
+        self.assertIn(f"renamed the repository to tea:me/other. The checkout stays at {app}", err)
+        self.assertNotIn("Cloned tea:me/app", err)
+        self.assertTrue(app.exists())
+        remove_tree(tea)
+        self.gitea_repo("me/app", full_name="team/tool")
+        self.assertIn("tea:me/app is now team/tool", self.cli("clone", "me/app", *args, code=1).stderr)
+        self.assertFalse(app.exists())
+
+    def test_gitea_https_and_batch_clones_check_the_origin(self):
+        tea = self.gitea(aliases=["tea-work"])
+        app = tea / "me/app"
+        self.gitea_repo("me/two")
+        self.gitea_protocol("https")
         # The origin is checked over HTTPS and in batches as well.
         for path, named in (("me/other.git", True), ("me/a%70p.git", False), ("me/app.git?x", False)):
             self.gitea_repo("me/app", clone_url=f"https://git.example:3000/{path}")
