@@ -43,6 +43,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       commit: ${{ steps.publish.outputs.commit }}
+      attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -144,7 +145,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.publish.outputs.commit != ''
         with:
-          name: site
+          name: site-${{ github.run_attempt }}
           path: apps/www/.output/public
           include-hidden-files: true
           if-no-files-found: error
@@ -182,7 +183,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: site
+          name: site-${{ needs.build.outputs.attempt }}
           path: apps/www/.output/public
 
       - name: Upload to Cloudflare

@@ -228,6 +228,8 @@ jobs:
 
   coverage:
     name: Rust coverage
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).coverage
     runs-on: ubuntu-latest
@@ -259,7 +261,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: fromJSON(needs.plan.outputs.jobs).coverage-report
         with:
-          name: coverage
+          name: coverage-${{ github.run_attempt }}
           path: coverage/lcov.info
           if-no-files-found: error
           retention-days: 7
@@ -274,6 +276,7 @@ jobs:
       checks: write
     uses: kirchDev/workflows/.github/workflows/_coverage.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
+      artifact: coverage-${{ needs.coverage.outputs.attempt }}
       reports: lcov.info
 
   site:
