@@ -5,7 +5,8 @@ import os
 
 from windows_inventory import inventory
 
-# Rounded CPU seconds of each case alone on a windows-2025 runner. Keep only slow cases and
+# Rounded CPU seconds of each case alone on a windows-2025 runner. A shard keeps its
+# cores busy, so these predict its time better than durations. Keep only slow cases and
 # all parts of a split loop: `pnpm test:ci` reports a name without a test, so none gets lost.
 # The inventory alone decides which tests exist, even if a timing goes stale.
 DEFAULT = {"agents": 1, "collection": 1.3, "mcp": 1.1, "t3": 2.1, "deletion": 2, "windows": 1.4}
@@ -175,18 +176,13 @@ SECONDS = {
     "windows::removing_a_worktree_deletes_junctions_and_not_their_targets": 3,
     "windows::verbatim_paths_reach_neither_git_nor_the_output": 9
 }
-# The suites of a shard run side by side, but a Python module runs its cases one after
-# another. The slowest shards all ended with `collection`, which has the most to do. So
-# the seconds of the others count less.
-BESIDE_COLLECTION = 0.3
 
 
 def timings(tests):
     result = {}
     for case, (target, _) in tests.items():
         suite = case.partition(".")[0] if target == "collection" else target
-        seconds = SECONDS.get(case, DEFAULT.get(suite, 2))
-        result[case] = seconds if suite == "collection" else round(seconds * BESIDE_COLLECTION, 2)
+        result[case] = SECONDS.get(case, DEFAULT.get(suite, 2))
     return result
 
 
