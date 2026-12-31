@@ -515,14 +515,19 @@ class RegistryTests(Fixture):
     def test_accepted_upload_outlasts_the_npm_scan(self):
         manifest = registry.manifest_for(PACKAGE, "linux-arm64")
         staged = (manifest, Path("/test/archive.tgz"), "sha512-test")
-        never = float("inf")
-        # The fastest, a usual and the slowest scan of past releases. A failed
-        # upload keeps the short read-back, or a real error would stay hidden.
-        for scan, status, error, longest in [
-            (75, 0, None, 80), (128, 0, None, 133), (853, 0, None, 858), (never, 0, ValueError, 1800),
-            (never, 1, ValueError, 30), (75, 1, ValueError, 30), (10, 1, subprocess.CalledProcessError, 15),
+        never, failed = float("inf"), subprocess.CalledProcessError
+        # The fastest, a usual and the slowest scan of past releases, also with a
+        # slow registry. A failed upload keeps the short read-back, or a real
+        # error would stay hidden. A conflicting version stops at once.
+        for scan, read, status, state, error, longest in [
+            (75, 0, 0, "verified", None, 80), (128, 1, 0, "verified", None, 135),
+            (853, 0, 0, "verified", None, 858), (853, 10, 0, "verified", None, 878),
+            (never, 0, 0, "", ValueError, 1800), (never, 1, 0, "", ValueError, 1801),
+            (never, 10, 0, "", ValueError, 1810), (never, 700, 0, "", ValueError, 2500),
+            (75, 1, 0, "conflict", ValueError, 82), (never, 0, 1, "", ValueError, 30),
+            (75, 0, 1, "verified", ValueError, 30), (10, 0, 1, "verified", failed, 15),
         ]:
-            clock, uploads = [0], []
+            clock, reads, uploads = [0], [], []
 
             def sleep(seconds):
                 clock[0] += seconds
@@ -532,9 +537,16 @@ class RegistryTests(Fixture):
                 return subprocess.CompletedProcess(["fixture"], status)
 
             def inspect(*args):
-                return "verified" if uploads and clock[0] - uploads[0] >= scan else "missing"
+                reads.append(clock[0])
+                clock[0] += read
+                if not uploads or clock[0] - uploads[0] < scan:
+                    return "missing"
+                if state == "conflict":
+                    raise ValueError("Conflicting archive")
+                return state
 
-            with self.subTest(scan=scan, status=status), patch("time.sleep", sleep), \
+            with self.subTest(scan=scan, read=read, status=status), patch("time.sleep", sleep), \
+                    patch("time.monotonic", lambda: clock[0]), \
                     patch.object(registry, "pack", return_value=staged), \
                     patch.object(registry, "inspect_npm", inspect), \
                     patch("subprocess.run", upload), contextlib.redirect_stdout(io.StringIO()):
@@ -543,8 +555,9 @@ class RegistryTests(Fixture):
                 self.assertEqual(len(uploads), 1)
                 waited = clock[0] - uploads[0]
                 self.assertLessEqual(waited, longest)
+                self.assertLess(reads[-1] - uploads[0], registry.SCAN)
                 if status == 0:
-                    self.assertGreaterEqual(waited, min(scan, longest))
+                    self.assertGreaterEqual(waited, min(scan, registry.SCAN - read - 5))
 
     def test_failed_upload_is_checked_but_never_repeated_or_hidden(self):
         manifest = registry.manifest_for(PACKAGE, "win32-x64")

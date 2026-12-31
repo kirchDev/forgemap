@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from itertools import chain, repeat
 from pathlib import Path
 
 from assets import binary, verify_signed
@@ -19,9 +20,9 @@ from common import (
     ARCHIVES, RELEASE, TARGETS, check_source, output, parallel, require, sha256, version_key,
 )
 
-# npm serves an accepted version only after a malware scan. That took between
-# 75 and 853 seconds in 72 uploads. Read every 5 seconds for 30 minutes.
-SCAN = (5,) * 360
+# npm lists an accepted version only after a malware scan, about 75 to 853
+# seconds later in 72 past uploads. Wait for at most 30 minutes.
+SCAN = 30 * 60
 
 
 def read(host, path):
@@ -42,12 +43,19 @@ def read(host, path):
         conn.close()
 
 
-def needs_publish(name, inspect, *, before, delays=(1, 2, 4, 8, 15)):
-    """Two consistent misses permit one write. Once seen, only poll for visibility."""
-    previous = None
-    for delay in (0, *delays):
+def needs_publish(name, inspect, *, before, limit=None):
+    """Two consistent misses permit one write. Once seen, only poll for visibility.
+
+    A limit in seconds replaces the six reads and includes the time of slow ones.
+    No read starts after it, so only the last one can still end later.
+    """
+    previous, reads, start = None, 0, time.monotonic()
+    for delay in (0, 1, 2, 4, 8, 15) if limit is None else chain([0], repeat(5)):
+        if limit is not None and time.monotonic() - start + delay >= limit:
+            break
         if delay:
             time.sleep(delay)
+        reads += 1
         try:
             state = inspect()
         except (OSError, http.client.HTTPException):
@@ -60,7 +68,7 @@ def needs_publish(name, inspect, *, before, delays=(1, 2, 4, 8, 15)):
         if before and state == previous == "missing":
             return True
         previous = state
-    raise ValueError(f"Could not verify {name} after {len(delays) + 1} reads ({previous})")
+    raise ValueError(f"Could not verify {name} after {reads} reads ({previous})")
 
 
 def crate_checksum(version):
@@ -185,7 +193,7 @@ def publish_npm(directory, platform, package):
     ], cwd=archive.parent)
     if upload.returncode == 0:
         print(f"npm accepted {name}. Waiting for its scan", flush=True)
-        needs_publish(name, inspect, before=False, delays=SCAN)
+        needs_publish(name, inspect, before=False, limit=SCAN)
         return
     # An upload error can follow an accepted write. Read back once more,
     # keep the command failure visible and leave any retry to the operator.
