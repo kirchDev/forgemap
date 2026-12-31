@@ -5,10 +5,13 @@ import contextlib
 import json
 import math
 import os
+import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +20,15 @@ from windows_inventory import inventory, rust_tests
 
 HERE = Path(__file__).resolve().parent
 RUNNER = runpy.run_path(str(HERE / "windows-run.py"))
+WORKFLOW = HERE.parents[1] / ".github/workflows/ci.yml"
+
+
+def unpack_archive(digest):
+    """Run the shell code that a group starts with in the current directory."""
+    _, step = WORKFLOW.read_text(encoding="utf-8").split("- name: Verify the archive before unpacking it\n")
+    script = textwrap.dedent(re.search(r"\n +run: \|\n((?: {10}.*\n)+)", step)[1])
+    return subprocess.run(["bash", "-eo", "pipefail", "-c", script], env={**os.environ, "CI_DIGEST": digest},
+                          capture_output=True, text=True)
 
 
 class WindowsTests(unittest.TestCase):
@@ -128,12 +140,14 @@ class WindowsTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 RUNNER["build"](["deletion"])
 
-    def test_prepare_produces_the_only_bundle_accepted_by_the_shards(self):
+    @contextlib.contextmanager
+    def prepared(self):
+        """Build the archive with stand-ins for the compilers in a temporary workspace."""
+        targets = ("collection", "deletion", "windows")
         with (tempfile.TemporaryDirectory() as td, contextlib.chdir(td),
               patch.dict(os.environ, GITHUB_REPOSITORY="a/b", GITHUB_RUN_ID="42", GITHUB_SHA="a" * 40,
                          GITHUB_OUTPUT="out"), patch("subprocess.check_output",
-                         return_value="Git/mingw64/libexec/git-core")):
-            targets = ("collection", "deletion", "windows")
+                         return_value="Git/mingw64/libexec/git-core") as git):
             shell = Path("Git/usr/bin/sh.exe")
             shell.parent.mkdir(parents=True)
             shell.touch()
@@ -146,6 +160,9 @@ class WindowsTests(unittest.TestCase):
             (debug / "forgemap.exe").write_text("cli")
             for name in targets:
                 (debug / name).write_text(name)
+            for source in ("scripts/ci/windows-run.py", "scripts/ci/windows_inventory.py", "tests/shim/mod.rs"):
+                Path(source).parent.mkdir(parents=True, exist_ok=True)
+                Path(source).write_text(source)
 
             def compile_target(args, **kwargs):
                 if args[0] == "cargo":
@@ -161,51 +178,56 @@ class WindowsTests(unittest.TestCase):
             with patch("subprocess.run", side_effect=compile_target):
                 RUNNER["prepare"]()
             self.assertEqual((cached / "forgemap.exe").read_text(), "stale")
-            (debug / "forgemap.exe").unlink()
             key, digest = Path("out").read_text().strip().split("=")
             self.assertEqual(key, "digest")
-            binaries = RUNNER["unpack"](digest)
-            self.assertEqual((debug / "forgemap.exe").read_text(), "cli")
-            self.assertEqual((RUNNER["BUNDLE"] / "launcher.exe").read_text(), "shim")
-            self.assertEqual([Path(binaries[t]).read_text() for t in targets], list(targets))
+            # A group starts with the archive in an empty workspace.
+            archive = RUNNER["ARCHIVE"].read_bytes()
+            for path in ("dist", "target", "scripts", "tests"):
+                shutil.rmtree(path)
+            RUNNER["ARCHIVE"].parent.mkdir()
+            RUNNER["ARCHIVE"].write_bytes(archive)
+            yield digest, git
 
-    def test_bundle_requires_the_same_run_revision_workspace_git_and_every_file(self):
-        with (tempfile.TemporaryDirectory() as td, contextlib.chdir(td),
-              patch.dict(os.environ, GITHUB_REPOSITORY="a/b", GITHUB_RUN_ID="42", GITHUB_SHA="a" * 40),
-              patch("subprocess.check_output", return_value="C:/Git/bin") as git):
-            bundle = RUNNER["BUNDLE"]
-            bundle.mkdir(parents=True)
-            for name in ("collection", "deletion", "windows", "launcher", "forgemap"):
-                (bundle / f"{name}.exe").write_text(name)
-            digest = RUNNER["bundle_digest"]()
+    def test_a_group_unpacks_everything_it_runs_from_the_archive_of_its_build(self):
+        with self.prepared() as (digest, _):
+            step = unpack_archive(digest)
+            self.assertEqual(step.returncode, 0, step.stderr)
+            for source in ("scripts/ci/windows-run.py", "scripts/ci/windows_inventory.py", "tests/shim/mod.rs"):
+                self.assertEqual(Path(source).read_text(), source)
+            binaries = RUNNER["unpack"]()
+            self.assertEqual(Path("target/debug/forgemap.exe").read_text(), "cli")
+            self.assertEqual((RUNNER["BUNDLE"] / "launcher.exe").read_text(), "shim")
+            self.assertEqual({t: Path(b).read_text() for t, b in binaries.items()},
+                             {t: t for t in ("collection", "deletion", "windows")})
+            self.assertFalse(list(RUNNER["BUNDLE"].glob("*.pdb")))
+
+    def test_a_wrong_digest_or_a_damaged_archive_stops_before_anything_is_unpacked(self):
+        with self.prepared() as (digest, _):
+            archive = RUNNER["ARCHIVE"].read_bytes()
+            damaged = bytearray(archive)
+            damaged[len(archive) // 2] ^= 1
+            for expected, content in (("", archive), ("0" * 64, archive), (digest[:-1], archive),
+                                      (digest, bytes(damaged)), (digest, archive[:-512]), (digest, None)):
+                RUNNER["ARCHIVE"].unlink(missing_ok=True)
+                if content is not None:
+                    RUNNER["ARCHIVE"].write_bytes(content)
+                self.assertNotEqual(unpack_archive(expected).returncode, 0)
+                self.assertFalse(any(Path(p).exists() for p in ("scripts", "tests", "dist/windows-fixtures")))
+
+    def test_a_group_requires_the_run_revision_workspace_and_git_of_the_build(self):
+        with self.prepared() as (digest, git):
+            self.assertEqual(unpack_archive(digest).returncode, 0)
             for key in ("GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_REPOSITORY"):
                 with patch.dict(os.environ, {key: "changed"}), self.assertRaises(ValueError):
-                    RUNNER["unpack"](digest)
+                    RUNNER["unpack"]()
             with patch.object(Path, "cwd", return_value=Path("elsewhere")), self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
+                RUNNER["unpack"]()
             git.return_value = "C:/Other/bin"
             with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
-            git.return_value = "C:/Git/bin"
-            for invalid in ("", None, "unknown"):
-                with self.assertRaises(ValueError):
-                    RUNNER["unpack"](invalid)
+                RUNNER["unpack"]()
             self.assertFalse(Path("target/debug/forgemap.exe").exists())
-            binaries = RUNNER["unpack"](digest)
-            self.assertCountEqual(binaries, ["collection", "deletion", "windows"])
-            self.assertEqual(Path("target/debug/forgemap.exe").read_text(), "forgemap")
-            extra = bundle / "extra"
-            extra.touch()
-            with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
-            extra.unlink()
-            file = bundle / "windows.exe"
-            file.write_text("changed")
-            with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
-            file.unlink()
-            with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
+            git.return_value = "Git/mingw64/libexec/git-core"
+            self.assertCountEqual(RUNNER["unpack"](), ["collection", "deletion", "windows"])
 
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}

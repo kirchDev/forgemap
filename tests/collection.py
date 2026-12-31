@@ -34,12 +34,18 @@ if WINDOWS:
     # Shell scripts must not get Windows line endings.
     Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
 
-# The shell of Git for Windows has paths of its own. Show those that forgemap sees.
-TOOL_PATHS = """[ -z "$HOME" ] || HOME=$(cygpath -m "$HOME")
+# The shell of Git for Windows has paths of its own. Show those that forgemap sees. The
+# launcher passes them, and the script only asks for them if a shell starts it.
+TOOL_PATHS = """[ -z "$HOME" ] || HOME=${FIXTURE_HOME:-$(cygpath -m "$HOME")}
 pwd() { builtin pwd -W; }
-PWD=$(pwd)
+PWD=${FIXTURE_PWD:-$(pwd)}
+unset FIXTURE_HOME FIXTURE_PWD
 """ if WINDOWS else ""
 PWD = 'pwd() { cygpath -w "$PWD"; }\n' if WINDOWS else ""
+# To find a command, PowerShell reads every manifest in its module path. CI images
+# install dozens of modules there. Its own modules are enough for these scripts.
+MODULES = '$env:PSModulePath = "$PSHOME/Modules"\n'
+SETUP = {"bash": PWD, "powershell": MODULES}
 
 
 def allocated(path):
@@ -1039,7 +1045,7 @@ fi""")
                 wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
                 invocation = "fm cd team/project --format=json"
                 if shell == "powershell":
-                    args = [exe, "-NoProfile", "-Command", wrapper + "\n" + invocation + "\n(Get-Location).Path"]
+                    args = [exe, "-NoProfile", "-Command", MODULES + wrapper + "\n" + invocation + "\n(Get-Location).Path"]
                 else:
                     args = [exe, "-c", PWD + wrapper + "\n" + invocation + "\npwd"]
                 out = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
@@ -1618,7 +1624,7 @@ fi""")
             script = self.root / ("check.ps1" if shell == "powershell" else "check")
             option = ["-NoProfile", "-File"] if shell == "powershell" else []
             where = "(Get-Location).Path" if shell == "powershell" else "pwd"
-            setup = PWD if shell == "bash" else ""
+            setup = SETUP.get(shell, "")
             for start, line, expected in [
                 (self.root, "fm cd app-docs", docs),
                 (self.root, "fm cd app-docs --color never", docs),
@@ -2686,7 +2692,7 @@ fm() { printf '%s\\n' "$@" >> completed; }
             load, option = f"{command} | source", ["--no-config"]
         else:
             load, option = f'eval "$({command})"', ["-f"] if shell == "zsh" else []
-        setup = PWD if shell == "bash" else ""
+        setup = SETUP.get(shell, "")
         script.write_text(f"{setup}{before}\n{load}\n{lines}\n")
         return subprocess.run([exe, *option, script], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=60)
@@ -2888,7 +2894,7 @@ fcd() { printf 'fcd:%s\\n' "$@" >> completed; }
         for slug in quoted:
             (self.root / "comGithub" / slug / ".git").mkdir(parents=True)
         script = self.root / "check.ps1"
-        script.write_text(wrapper + """
+        script.write_text(MODULES + wrapper + """
 $ErrorActionPreference = 'Stop'
 $line = 'fm cd team/q'
 $parsed = @(foreach ($match in (TabExpansion2 $line $line.Length).CompletionMatches) {
@@ -4459,16 +4465,22 @@ esac
 if [ "$*" = --version ]; then echo asked >> "$HOME/versions"; cat "$HOME/version"; exit; fi
 echo "$*" >> "$HOME/calls"
 fail() { echo "{\\"error\\":{\\"code\\":1,\\"message\\":\\"$1\\"$2}}" >&2; exit 1; }
-answer() { echo "$HOME/repos/$(echo "$1" | tr / +)"; }
+# Sets $answer to the file for a repository, without starting a process.
+answer() {
+    answer=$HOME/repos/ rest=$1
+    while [ "$rest" != "${rest#*/}" ]; do answer=$answer${rest%%/*}+ rest=${rest#*/}; done
+    answer=$answer$rest
+}
 [ "$1 $2" = "--host git.example:3000" ] && [ -z "$GITEA_CLI_REPO" ] && [ -n "$GITEA_CLI_NO_UPDATE_NOTIFIER" ] || exit 98
 shift 2
 [ "$1" != --no-input ] || shift
 [ ! -e "$HOME/broken" ] || { cat "$HOME/broken" >&2; exit 1; }
 case "$1 $2" in
     "repo view")
-        cat "$(answer "$3")" 2>/dev/null || fail "repository $3 not found" ',"status":404'
+        answer "$3"
+        cat "$answer" 2>/dev/null || fail "repository $3 not found" ',"status":404'
         # The server can answer the next request differently.
-        [ ! -e "$(answer "$3").next" ] || mv "$(answer "$3").next" "$(answer "$3")";;
+        [ ! -e "$answer.next" ] || mv "$answer.next" "$answer";;
     "config get") cat "$HOME/protocol";;
     "repo list") cat "$HOME/page$8" 2>/dev/null || echo '[]';;
     "repo create") echo "https://git.example:3000/$3";;
@@ -4487,9 +4499,9 @@ case "$1 $2" in
             *:*) field=ssh_url slug=${3#*:};;
             *) field=clone_url slug=$3; ! grep -q '"ssh"' "$HOME/protocol" || field=ssh_url;;
         esac
-        repo=$(answer "${slug%.git}")
-        [ -e "$repo" ] || fail "repository ${slug%.git} not found" ',"status":404'
-        url=$(tr , '\\n' < "$repo" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
+        answer "${slug%.git}"
+        [ -e "$answer" ] || fail "repository ${slug%.git} not found" ',"status":404'
+        url=$(tr , '\\n' < "$answer" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
         git ls-remote --get-url "$url" > "$HOME/transport"
         git init -q "$4" && git -C "$4" remote add origin "$url";;
     *) exit 99;;

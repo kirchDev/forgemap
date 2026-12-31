@@ -66,7 +66,8 @@ case "$*" in
             [ -f "$file" ] || continue
             id=${file##*/}
             [ -z "$UUIDS" ] || id=${id#project-}
-            path=$(cat "$file")
+            # This runs for every project. Unlike `cat`, `read` starts no process.
+            IFS= read -r path < "$file"
             if [ "$5" = "$id" ] || [ "$5" = "$path" ]; then
                 if [ -n "$PRECHECK" ] && [ -d "$path" ]; then
                     case "$path:$5" in
@@ -121,7 +122,7 @@ case "$*" in
         echo "Added project $id (example) at $3.";;
     "project remove "*)
         [ "$#" = 3 ] && [ -f "$HOME/project-$3" ] || exit 2
-        path=$(cat "$HOME/project-$3")
+        IFS= read -r path < "$HOME/project-$3"
         [ ! -e "$path" ] && [ -d "$(parent_of "$path")" ] || exit 3
         [ -z "$(ls -A)" ] && [ "$PWD" != "$HOME" ] || exit 4
         case "$REPLY" in
