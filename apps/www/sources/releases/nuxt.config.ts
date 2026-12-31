@@ -6,7 +6,7 @@ import {
   refIsTag,
   refName
 } from '@kirchdev/duxt/sources-resolve';
-import { readSource, takePart } from '../parts';
+import { drawsCard, readSource, takePart } from '../parts';
 
 const [discovered] = resolveLatestRefs([
   {
@@ -33,10 +33,11 @@ const lines = refs.filter(
 );
 const [current] = lines;
 
+const part = readSource(process.env.DOCS_SOURCE)!;
 const { refs: publishableRefs, releaseAliases: publishedAliases } = takePart(
   lines,
   releaseAliases,
-  readSource(process.env.DOCS_SOURCE)!
+  part
 );
 
 const releaseSources = [
@@ -103,6 +104,18 @@ export default defineNuxtConfig({
       );
     },
     'nitro:init'(nitro) {
+      if (part.parts > 1) {
+        // No other part has the pages of these versions, nor their cards.
+        const own = publishableRefs
+          .filter((ref) => ref !== current)
+          .map((ref) => (typeof ref === 'object' && ref.label) || refName(ref));
+        nitro.hooks.hook('prerender:generate', ({ route, contents }) => {
+          if (own.includes(route.split('/')[1]!)) return;
+          const [card] = contents?.match(/\/_og\/[^"\s]+/) ?? [];
+          if (card && !drawsCard(card, part))
+            nitro.options.prerender.ignore.push(card);
+        });
+      }
       nitro.hooks.hook('prerender:done', () => {
         writeFileSync(
           join(nitro.options.output.publicDir, '_redirects'),

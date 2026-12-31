@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readSource, takePart } from '../apps/www/sources/parts.ts';
+import { drawsCard, readSource, takePart } from '../apps/www/sources/parts.ts';
 
 // As duxt lists the versions: the newest first and the branch last.
 const line = (tag, label) => ({ tag, label });
@@ -88,6 +88,39 @@ test('the parts are equally long', () => {
   for (let parts = 1; parts <= 6; parts++) {
     const lengths = split(lines, {}, parts).map(({ refs }) => refs.length);
     assert.ok(Math.max(...lengths) - Math.min(...lengths) <= 1, `${lengths}`);
+  }
+});
+
+test('the parts draw each card of the newest release once', () => {
+  for (let parts = 1; parts <= 6; parts++) {
+    for (let byte = 0; byte < 256; byte++) {
+      const id = `c0ffeec0ffeec0${byte.toString(16).padStart(2, '0')}`;
+      const drawn = Array.from({ length: parts }, (_, index) =>
+        drawsCard(`/_og/s/o_${id}.png`, { part: index + 1, parts })
+      );
+      assert.equal(drawn.filter(Boolean).length, 1, `${id} in ${parts} parts`);
+    }
+  }
+});
+
+test('every part draws a card whose address has another form', () => {
+  const hash = '0123456789abcdef';
+  for (const card of [
+    '/_og/s/renamed.png',
+    '/_og/s/foo-a1.png',
+    '/_og/s/w_1200,title_Hello-a1.png',
+    `/_og/s/o_${hash.slice(1)}.png`,
+    `/_og/s/o_${hash}0.png`,
+    `/_og/s/o_${hash.toUpperCase()}.png`,
+    `/_og/s/o_${hash}.jpeg`,
+    `/_og/s/o_${hash}.png?v=2`,
+    `/_og/d/o_${hash}.png`,
+    `/docs/_og/s/o_${hash}.png`,
+    ''
+  ]) {
+    for (let part = 1; part <= 4; part++) {
+      assert.ok(drawsCard(card, { part, parts: 4 }), `${card} in part ${part}`);
+    }
   }
 });
 
