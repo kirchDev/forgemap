@@ -589,6 +589,60 @@ class RegistryTests(Fixture):
             self.assertEqual(len(uploads), 7)
             self.assertEqual(verify.call_count, 3)
 
+    def test_an_interrupted_npm_run_continues_with_the_missing_packages(self):
+        """Lose the runner at each upload, before or after npm accepted it, and rerun the job."""
+        native = {f"@kirchdev/forgemap-{key}" for key in TARGETS}
+
+        class RunnerLost(BaseException):
+            pass
+
+        def release(live, scanning, lost_at=None, accepted=True):
+            seen, lock = [], threading.Lock()
+
+            def pack(_directory, platform, package):
+                return registry.manifest_for(package, platform), Path(platform + ".tgz"), "sha512-" + platform
+
+            def read(_host, path):
+                name = unquote(path.lstrip("/"))
+                return packument(name, live.get(name))
+
+            def upload(args, **kwargs):
+                platform = args[3].stem
+                manifest = registry.manifest_for(PACKAGE, platform)
+                name = manifest["name"]
+                with lock:
+                    seen.append(name)
+                    self.assertFalse(name in live or name in scanning, f"Second upload of {name}")
+                    if name == "forgemap":
+                        self.assertLessEqual(native, live.keys())
+                    entry = dict(manifest, dist={"integrity": "sha512-" + platform})
+                    if len(seen) == lost_at:
+                        if accepted:
+                            scanning[name] = entry
+                        raise RunnerLost
+                    live[name] = entry
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(registry, "verify_signed"), patch.object(registry, "pack", pack), \
+                    patch.object(registry, "read", read), patch("subprocess.run", upload), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                registry.npm()
+            return seen
+
+        for lost_at in range(1, 7):
+            for accepted in (True, False):
+                with self.subTest(lost_at=lost_at, accepted=accepted):
+                    live, scanning = {}, {}
+                    with self.assertRaises(RunnerLost):
+                        release(live, scanning, lost_at, accepted)
+                    self.assertNotIn("forgemap", live)
+                    # The operator reruns the job once npm serves the accepted package.
+                    live.update(scanning)
+                    missing = (native | {"forgemap"}) - live.keys()
+                    self.assertCountEqual(release(live, {}), missing)
+                    self.assertEqual(live.keys(), native | {"forgemap"})
+                    self.assertEqual(release(live, {}), [])
+
     def test_accepted_upload_outlasts_the_npm_scan(self):
         manifest = registry.manifest_for(PACKAGE, "linux-arm64")
         staged = (manifest, Path("/test/archive.tgz"), "sha512-test")
