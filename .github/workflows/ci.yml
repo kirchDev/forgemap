@@ -149,6 +149,7 @@ jobs:
         with:
           cache-bin: false
           shared-key: cargo-${{ matrix.task }}
+          cmd-format: bash scripts/ci/pinned-rust.sh {0}
       - name: Check all Cargo targets
         if: matrix.task == 'typecheck'
         run: cargo check --locked --all-targets
@@ -339,6 +340,7 @@ jobs:
           cache-bin: false
           shared-key: coverage-0.9.3
           workspaces: . -> target/llvm-cov-target
+          cmd-format: bash scripts/ci/pinned-rust.sh {0}
       # The script needs no packages, so the Node of the runner image is enough.
       - run: node --run test:coverage
         id: measure
