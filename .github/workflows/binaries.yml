@@ -84,10 +84,7 @@ jobs:
           cache-bin: false
           shared-key: native-ci-${{ env.TARGET }}
           save-if: ${{ inputs.tag == '' }}
-          # Like in ci.yml, the key only names the pinned Rust.
-          cmd-format: >-
-            ${{ runner.os == 'Windows' && 'python scripts/ci/windows-rust.py {0}' ||
-            'bash -c "[ $1 = rustup ] || exec $@" - {0}' }}
+          cmd-format: ${{ runner.os == 'Windows' && 'python scripts/ci/windows-rust.py {0}' || 'bash scripts/ci/pinned-rust.sh {0}' }}
       - wait: rust
       # build.rs takes a release version from the tag of the same commit. These
       # builds start before that tag exists, so set it in this checkout only.
