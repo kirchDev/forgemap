@@ -1,56 +1,29 @@
-# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
-name: CI
+name: Lab for the shared exclude input
 
 on:
-  # A promotion cannot count on dev's caches. Warm each base branch only
-  # when a toolchain, dependency or cache recipe changes.
   push:
-    branches: [dev, main]
-    paths:
-      - .cargo/**
-      - .github/workflows/binaries.yml
-      - .github/workflows/ci.yml
-      - .nvmrc
-      - Cargo.lock
-      - Cargo.toml
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - rust-toolchain.toml
+    branches: [lab/10wh2-plan-base, lab/10wh2-plan-exclude]
   pull_request:
-    branches: [main, dev]
-    types: [opened, synchronize, reopened, ready_for_review]
-
-# Every ready PR gets a check, including a README edit. Production has its own queue.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    branches: [lab/10wh2-plan-base]
 
 permissions:
   contents: read
 
-# Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
-env:
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  CARGO_INCREMENTAL: '0'
-
 jobs:
   plan:
     name: Plan checks
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      jobs: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
-      windows: ${{ steps.shards.outputs.matrix }}
+      jobs: ${{ steps.with.outputs.jobs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
-        id: plan
+      - name: Pin of forgemap
+        uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc
+        id: today
         with:
           mode: select
           jobs: >-
@@ -63,293 +36,95 @@ jobs:
           events: >-
             {"coverage-report":["pull_request"],"site":["pull_request"],
             "windows":["pull_request"],"delivery":["pull_request"]}
-      - name: Inventory the long Windows suites
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: inventory
-        run: python3 scripts/ci/windows-plan.py
-      - uses: kirchDev/workflows/.github/actions/plan-shards@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: shards
+      - name: PR head without exclude
+        uses: kirchDev/workflows/.github/actions/ci-plan@e21b2fd36d0c717e7e66445a39b6b52383f348ac
+        id: without
         with:
-          tests: ${{ steps.inventory.outputs.tests }}
-          timings: ${{ steps.inventory.outputs.timings }}
-          shards: 36
-      # Only on main, a version bump starts the real release builds. The
-      # independent Node check still runs. Keep normal planning for all PRs
-      # and fall back to the full warmup when either version is unreadable.
-      - name: Leave the compiler runners to a new release
-        id: warmup
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+          mode: select
+          jobs: >-
+            {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
+            "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
+            "site":"node","delivery":"rust"}
+          include: '{"site":["docs/","apps/www/"]}'
+          # Keep the Windows compiler cache on push. The workers, release
+          # contract tests and report do not populate a shared cache.
+          events: >-
+            {"coverage-report":["pull_request"],"site":["pull_request"],
+            "windows":["pull_request"],"delivery":["pull_request"]}
+      - name: PR head with exclude
+        uses: kirchDev/workflows/.github/actions/ci-plan@e21b2fd36d0c717e7e66445a39b6b52383f348ac
+        id: with
+        with:
+          mode: select
+          jobs: >-
+            {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
+            "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
+            "site":"node","delivery":"rust"}
+          include: '{"site":["docs/","apps/www/"]}'
+          # Paths that cannot change the result of a job. Only reported for now.
+          # The commands of each job pass without its listed files and never open
+          # them. Paths that change together share their lists, because a diff
+          # across different lists keeps every job.
+          exclude: >-
+            {"rust":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/","forgemap.schema.json",
+            ".github/workflows/site.yml","scripts/release/",".github/workflows/release.yml","package.json",
+            "pnpm-lock.yaml",".github/workflows/binaries.yml"],
+            "cargo":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/","forgemap.schema.json",
+            ".github/workflows/site.yml","scripts/release/",".github/workflows/release.yml","package.json",
+            "pnpm-lock.yaml",".github/workflows/binaries.yml"],
+            "windows":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/","forgemap.schema.json",
+            ".github/workflows/site.yml","scripts/release/",".github/workflows/release.yml","package.json",
+            "pnpm-lock.yaml",".github/workflows/binaries.yml"],
+            "windows-build":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+            "forgemap.schema.json",".github/workflows/site.yml","scripts/release/",
+            ".github/workflows/release.yml","package.json","pnpm-lock.yaml",
+            ".github/workflows/binaries.yml"],
+            "windows-extra":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+            "forgemap.schema.json",".github/workflows/site.yml","scripts/release/",
+            ".github/workflows/release.yml","package.json","pnpm-lock.yaml",
+            ".github/workflows/binaries.yml"],
+            "binaries":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+            "forgemap.schema.json",".github/workflows/site.yml","scripts/release/",
+            ".github/workflows/release.yml","package.json","pnpm-lock.yaml"],
+            "coverage":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+            "forgemap.schema.json",".github/workflows/site.yml","scripts/release/",
+            ".github/workflows/release.yml",".github/workflows/binaries.yml"],
+            "coverage-report":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+            "forgemap.schema.json",".github/workflows/site.yml","scripts/release/",
+            ".github/workflows/release.yml",".github/workflows/binaries.yml"],
+            "site":["scripts/release/",".github/workflows/release.yml",".github/workflows/binaries.yml",
+            "Cargo.lock","Cargo.toml","skills/","src/","tests/"],
+            "delivery":["AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+            "forgemap.schema.json",".github/workflows/site.yml","package.json","pnpm-lock.yaml",
+            ".github/workflows/binaries.yml","Cargo.lock","Cargo.toml","skills/","src/","tests/"]}
+          # Keep the Windows compiler cache on push. The workers, release
+          # contract tests and report do not populate a shared cache.
+          events: >-
+            {"coverage-report":["pull_request"],"site":["pull_request"],
+            "windows":["pull_request"],"delivery":["pull_request"]}
+      - name: Compare the three plans
         env:
-          JOBS: ${{ steps.plan.outputs.jobs }}
+          TODAY: ${{ steps.today.outputs.jobs }}
+          TODAY_PROPOSED: ${{ steps.today.outputs.proposed }}
+          WITHOUT: ${{ steps.without.outputs.jobs }}
+          WITHOUT_PROPOSED: ${{ steps.without.outputs.proposed }}
+          WITH: ${{ steps.with.outputs.jobs }}
+          WITH_PROPOSED: ${{ steps.with.outputs.proposed }}
         run: |
           set -euo pipefail
-          version='.version | strings | select(length > 0)'
-          if before=$(git show HEAD^1:package.json | jq -er "$version") &&
-             after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
-            jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Show the required jobs
-        env:
-          JOBS: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
-        run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
-
-  # Node / Gate is independently required by branch protection. The Rust
-  # commands behind the local pnpm scripts run in the corresponding jobs below.
-  node:
-    name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
-    with:
-      gate-script: check:meta
-
+          echo "ref $GITHUB_WORKFLOW_REF event $GITHUB_EVENT_NAME sha $GITHUB_SHA"
+          git diff --name-status HEAD^1 HEAD || true
+          test "$TODAY" = "$WITHOUT"
+          test "$TODAY" = "$WITH"
+          test "$TODAY_PROPOSED" = "$WITHOUT_PROPOSED"
+          jq -cn --argjson today "$TODAY" --argjson proposed "$WITH_PROPOSED" '
+            def on($o): $o | to_entries | map(select(.value) | .key);
+            {planned: on($today), excluded: (on($today) - on($proposed)), added: (on($proposed) - on($today))}'
   rust:
-    name: Rust
+    name: Still runs
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
-    with:
-      locked: true
-      cargo-deny: false
-      profile-debug: '0'
-      gate: false
-
-  cargo:
-    name: Cargo (${{ matrix.task }})
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).cargo
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [typecheck, build, benchmarks]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: cargo-${{ matrix.task }}
-      - name: Check all Cargo targets
-        if: matrix.task == 'typecheck'
-        run: cargo check --locked --all-targets
-      - name: Build the native optimized executable
-        if: matrix.task == 'build'
-        run: cargo build --locked --release
-      - name: Run each benchmark once
-        if: matrix.task == 'benchmarks'
-        run: cargo bench --locked --bench scan -- --test
-
-  windows-build:
-    name: Build Windows fixtures
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).windows-build
-    runs-on: windows-2025
-    timeout-minutes: 20
-    outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
-      # only the -sys crate can change that alias. Use the runner's work volume.
-      - &windows-registry
-        name: Keep the Windows registry on the work volume
-        shell: pwsh
-        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: windows-tests
-      - name: Compile the CLI, integration tests and fixture launcher once
-        id: build
-        env:
-          CARGO_TERM_VERBOSE: 'true'
-        run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: upload
-        if: fromJSON(needs.plan.outputs.jobs).windows
-        with:
-          name: windows-fixtures-${{ github.run_attempt }}
-          path: dist/windows-fixtures/
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 1
-
-  windows:
-    name: Windows fixtures (${{ matrix.shard }})
-    needs: [plan, windows-build]
-    if: fromJSON(needs.plan.outputs.jobs).windows
-    runs-on: windows-2025
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.windows-build.outputs.artifact != ''
-        with:
-          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
-          merge-multiple: true
-          path: dist/windows-fixtures
-      - name: Verify the build and run the assigned cases
-        env:
-          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
-          CI_TESTS: ${{ toJSON(matrix.tests) }}
-        run: python scripts/ci/windows-run.py
-
-  windows-extra:
-    name: Windows (${{ matrix.task }})
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).windows-extra
-    runs-on: windows-2025
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [clippy, launcher, tests]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - *windows-registry
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: windows-${{ matrix.task }}
-          save-if: ${{ matrix.task != 'tests' }}
-      - name: Clippy on Windows
-        if: matrix.task == 'clippy'
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Start the program through the npm launcher
-        if: matrix.task == 'launcher'
-        shell: bash
-        run: |
-          cargo build --locked
-          bash scripts/ci/check-launcher.sh
-      - name: Run unit tests, remaining integration targets and doctests
-        if: matrix.task == 'tests'
-        run: python scripts/ci/windows-rest.py
-
-  binaries:
-    name: Native binaries
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).binaries
-    uses: ./.github/workflows/binaries.yml
-
-  coverage:
-    name: Rust coverage
-    outputs:
-      attempt: ${{ github.run_attempt }}
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - name: Install cargo-llvm-cov 0.9.3
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL -o cov.tar.gz https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.3/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
-          echo '101c2f4e78b964ee777cec857550d8d55d317547d9b7cc9aaff2245bd2046e17  cov.tar.gz' | sha256sum -c -
-          mkdir -p llvm-cov
-          tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
-          echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
-      - run: rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: coverage-0.9.3
-          workspaces: . -> target/llvm-cov-target
-      - run: pnpm test:coverage
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(needs.plan.outputs.jobs).coverage-report
-        with:
-          name: coverage-${{ github.run_attempt }}
-          path: coverage/lcov.info
-          if-no-files-found: error
-          retention-days: 7
-
-  coverage-report:
-    name: Coverage report
-    needs: [plan, coverage]
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).coverage-report
-    permissions:
-      contents: read
-      pull-requests: write
-      checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
-    with:
-      artifact: coverage-${{ needs.coverage.outputs.attempt }}
-      reports: lcov.info
-
-  site:
-    name: Site
-    needs: plan
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
-    uses: ./.github/workflows/site.yml
-
-  delivery:
-    name: Release contracts
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).delivery
-    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-      - name: Test release retries, signatures and package contents offline
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends minisign || {
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends minisign
-          }
-          command -v minisign
-          command -v npm
-          python3 -B -m unittest discover -s scripts/release -v
-
-  gate:
-    # A dev push shares a commit with the promotion PR. Reserve both required
-    # check names for the ready PR, even if its warmup finishes first.
-    name: ${{ github.event_name == 'push' && 'Warmup' || github.event.pull_request.draft && 'Draft' || 'CI' }} / Gate
-    needs:
-      [
-        plan,
-        node,
-        rust,
-        cargo,
-        windows-build,
-        windows,
-        windows-extra,
-        binaries,
-        coverage,
-        coverage-report,
-        site,
-        delivery
-      ]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
-        with:
-          needs: ${{ toJSON(needs) }}
+      - run: echo "jobs still selects rust"
