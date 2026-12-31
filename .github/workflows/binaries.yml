@@ -1,18 +1,11 @@
 name: Native binaries
 on:
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - '**/*.rs'
-      - 'Cargo.*'
-      - rust-toolchain.toml
-      - src/shell/**
-      - .github/workflows/binaries.yml
   workflow_call:
     inputs:
       tag:
         type: string
-        required: true
+        # Only the release caller sets a tag. CI runs all five smoke tests too.
+        default: ''
 jobs:
   binaries:
     permissions:
@@ -26,6 +19,7 @@ jobs:
           - { target: aarch64-apple-darwin, runner: macos-15 }
           - { target: x86_64-apple-darwin, runner: macos-15-intel }
           - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+    timeout-minutes: 30
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
@@ -40,12 +34,23 @@ jobs:
           fetch-depth: 0
       - name: Install system C compiler for musl
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      - name: Install the pinned toolchain and native target
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform and trust boundary
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: native-${{ inputs.tag != '' && 'release' || 'ci' }}-${{ matrix.target }}
       - name: Build and execute the release archive's binary
         shell: bash
         run: |
           set -eu
-          rustup target add "$TARGET"
           cargo build --release --locked --target "$TARGET"
           name=forgemap
           if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
@@ -65,3 +70,4 @@ jobs:
           name: binary-${{ matrix.target }}
           path: ${{ runner.temp }}/forgemap-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+          retention-days: ${{ inputs.tag == '' && 1 || github.retention_days }}
