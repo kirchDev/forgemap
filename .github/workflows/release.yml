@@ -115,7 +115,7 @@ jobs:
 
   preflight:
     name: Preflight
-    needs: release
+    needs: [version, release]
     if: needs.release.outputs.tag-name != ''
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
@@ -134,11 +134,12 @@ jobs:
       - name: Require the signing key and matching versions
         shell: bash
         env:
+          BUILD_TAG: ${{ needs.version.outputs.tag }}
           HAS_SIGNING_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          python3 -B scripts/release/common.py check
+          python3 -B scripts/release/common.py preflight
           test "$HAS_SIGNING_KEY" = true || fail "MINISIGN_SECRET_KEY is not set in the release environment."
           key=$(sed -n 2p minisign.pub)
           case "$key" in *PLACEHOLDER*) fail "minisign.pub still holds the placeholder key." ;; esac

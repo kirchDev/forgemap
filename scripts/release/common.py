@@ -106,5 +106,12 @@ def new_version():
         output("tag", "v" + after)
 
 
+def preflight():
+    """The builds start before the tag exists. Stop unless they compile what it names."""
+    tag, building = os.environ["TAG"], os.environ["BUILD_TAG"]
+    require(building == tag, f"The draft is {tag}, but this run builds {building or 'nothing'}")
+    check_source()
+
+
 if __name__ == "__main__":
-    {"check": check_source, "new-version": new_version}[sys.argv[1]]()
+    {"new-version": new_version, "preflight": preflight}[sys.argv[1]]()

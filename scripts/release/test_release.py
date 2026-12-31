@@ -6,10 +6,12 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import threading
 import unittest
 import zipfile
@@ -23,6 +25,7 @@ import homebrew
 import registry
 from common import ARCHIVES, FILES, RELEASE, SIGNED, TARGETS, sha256
 
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
 VERSION = "0.29.0"
 SHA = "a" * 40
 PACKAGE = {
@@ -112,6 +115,16 @@ class NativeTests(Fixture):
             with self.assertRaises((ValueError, AttributeError)):
                 merge(version)
 
+    def test_preflight_requires_builds_of_the_drafted_version(self):
+        with patch.object(common, "check_source") as check:
+            for building in ("", "v0.28.0"):
+                with patch.dict(os.environ, BUILD_TAG=building), self.assertRaises(ValueError):
+                    common.preflight()
+            check.assert_not_called()
+            with patch.dict(os.environ, BUILD_TAG=os.environ["TAG"]):
+                common.preflight()
+            check.assert_called_once()
+
     def test_version_order_and_invalid_inputs(self):
         self.assertLess(common.version_key("0.9.9"), common.version_key("0.10.0"))
         self.assertLess(common.version_key("1.0.0-rc.2"), common.version_key("1.0.0-rc.11"))
@@ -152,6 +165,17 @@ class NativeTests(Fixture):
                     assets, "api", side_effect=map(json.dumps, data)):
                 self.assertEqual([x["id"] for x in assets.select_binaries().values()],
                                  [1, 2, 3, 4, 5])
+        # One job was rerun alone. Whichever attempt the version job reports,
+        # four archives of the first and one of the second are no build set.
+        for i, late in enumerate(rebuilt):
+            mixed = items[:i] + [late] + items[i + 1:]
+            with self.assertRaisesRegex(ValueError, "Mixed builds"):
+                select(mixed)
+            data = [attempt(2), {"total_count": len(mixed), "artifacts": mixed}]
+            with patch.dict(os.environ, BUILD_ATTEMPT="2"), patch.object(
+                    assets, "api", side_effect=map(json.dumps, data)), \
+                    self.assertRaisesRegex(ValueError, "exactly five"):
+                assets.select_binaries()
         for entries in [items[:-1], items + items[:1], items + [dict(items[0], name="binary-other")],
                         items[:-1] + [dict(items[-1], expired=True)],
                         items[:-1] + [dict(items[-1], workflow_run=dict(source, head_sha="b" * 40))],
@@ -343,6 +367,36 @@ def packument(name, entry=None, latest=None):
         versions[entry["version"]] = entry
     return json.dumps({"name": name, "versions": versions,
                        "dist-tags": {"latest": latest or (entry or old)["version"]}}).encode()
+
+
+class DeliveryTests(unittest.TestCase):
+    def delivered(self, failed="", building="v1.0.0"):
+        """Follow the jobs of the workflow. Without a status function in its `if`,
+        GitHub skips a job unless everything it needs has succeeded."""
+        conditions = {"": True, "github.ref_name == 'main'": True, "needs.release.outputs.tag-name != ''": True,
+                      "needs.version.outputs.tag != ''": building != ""}
+        jobs = re.findall(r"(?m)^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", WORKFLOW.read_text().partition("\njobs:\n")[2])
+        results = {}
+        for name, body in jobs:
+            fields = dict(re.findall(r"(?m)^    ([a-z]+): (.+)", body))
+            if name == "delivered":
+                break
+            runs = conditions[fields.get("if", "")] and all(
+                results[job] == "success" for job in re.findall(r"[a-z-]+", fields.get("needs", "")))
+            results[name] = "skipped" if not runs else "failure" if name == failed else "success"
+        self.assertEqual(fields["if"], "${{ !cancelled() && needs.release.outputs.tag-name != '' }}")
+        env = {key: results[job] for key, job in re.findall(r"([A-Z]+): \$\{\{ needs\.([a-z-]+)\.result", body)}
+        script = textwrap.dedent(body.partition("run: |\n")[2])
+        return subprocess.run(["bash", "-e"], input=script, text=True, env=dict(
+            env, PATH=os.environ["PATH"], GITHUB_STEP_SUMMARY="/dev/null")).returncode == 0
+
+    def test_only_a_complete_release_ends_green(self):
+        self.assertTrue(self.delivered())
+        for job in ("version", "preflight", "binaries", "prepare-crate", "assets", "crate", "npm", "homebrew"):
+            with self.subTest(job):
+                self.assertFalse(self.delivered(failed=job))
+        # The version job found no new version, although bumpthis drafted one.
+        self.assertFalse(self.delivered(building=""))
 
 
 class RegistryTests(Fixture):

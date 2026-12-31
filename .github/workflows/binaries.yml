@@ -47,9 +47,10 @@ jobs:
       - name: Install the pinned toolchain and target
         shell: bash
         run: rustup target add "$TARGET"
-      # A release only reads what earlier pushes to main compiled from the same
-      # lockfile. Cargo compiles forgemap itself in every run. The rerun of a
-      # release compiles everything, so a damaged entry cannot block it.
+      # A release only reads what earlier runs on main saved. A raised version
+      # alone still finds the exact entry. After a dependency change the action
+      # falls back to an older one, and Cargo compiles what differs. The rerun
+      # of a release compiles everything, so a damaged entry cannot block it.
       - name: Cache dependencies separately for each platform
         if: inputs.tag == '' || github.run_attempt == 1
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -68,6 +69,8 @@ jobs:
         shell: bash
         run: |
           set -eu
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
           cargo build --release --locked --target "$TARGET"
           name=forgemap
           if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
