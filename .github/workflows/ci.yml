@@ -180,11 +180,18 @@ jobs:
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
       - *plan
       - *warmup
+      - name: Install Rust while the cache arrives
+        id: rust
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        background: true
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
+          cmd-format: python scripts/ci/rust_key.py {0}
+      - wait: rust
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
@@ -244,11 +251,17 @@ jobs:
         task: [clippy, launcher, tests]
     steps:
       - *windows-checkout
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           shared-key: windows-${{ matrix.task }}
           save-if: ${{ matrix.task != 'tests' }}
+          cmd-format: python scripts/ci/rust_key.py {0}
+      - wait: rust
       - name: Clippy on Windows
         if: matrix.task == 'clippy'
         run: cargo clippy --locked --all-targets -- -D warnings
