@@ -56,7 +56,7 @@ jobs:
           jobs: >-
             {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
-            "site":"node"}
+            "site":"node","delivery":"rust"}
           include: '{"site":["docs/","apps/www/"]}'
           # The dev warmup needs the Windows compiler cache. The test
           # workers only consume an artifact from the current run.
@@ -285,6 +285,31 @@ jobs:
     if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
     uses: ./.github/workflows/site.yml
 
+  delivery:
+    name: Release contracts
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).delivery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test release retries, signatures and package contents offline
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends minisign || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          }
+          command -v minisign
+          command -v npm
+          python3 -B -m unittest discover -s scripts/release -v
+
   gate:
     name: CI / Gate
     needs:
@@ -299,7 +324,8 @@ jobs:
         binaries,
         coverage,
         coverage-report,
-        site
+        site,
+        delivery
       ]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
