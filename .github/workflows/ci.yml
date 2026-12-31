@@ -43,7 +43,12 @@ jobs:
   plan:
     name: Plan checks
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    # Since version 20261214.36 the 26.04 image behind ubuntu-latest starts 4 s
+    # later than this one, on AWS 15 s, and each link of the chain waits for it.
+    # Go back when a newer image starts within 3 s on Azure and AWS, at the latest
+    # before GitHub retires 24.04. Dependabot reports neither. Upstream report:
+    # actions/runner-images#15571
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       jobs: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
@@ -109,6 +114,7 @@ jobs:
     uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       gate-script: check:meta
+      runner: ubuntu-24.04
 
   rust:
     name: Rust
@@ -322,6 +328,7 @@ jobs:
     with:
       artifact: coverage-${{ needs.coverage.outputs.attempt }}
       reports: lcov.info
+      runner: ubuntu-24.04
 
   site:
     name: Site
@@ -375,7 +382,7 @@ jobs:
         delivery
       ]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions: {}
     steps:
       - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
