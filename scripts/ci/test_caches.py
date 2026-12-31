@@ -1,6 +1,10 @@
 """Every branch and the release builds read what main saves, so few jobs may write it."""
 
+import os
 import re
+import shlex
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -54,6 +58,33 @@ class CacheWriters(unittest.TestCase):
                 if called and mode in ALLOWED:
                     self.assertLessEqual({asked for _, _, asked, _ in jobs(WORKFLOWS / called)}, ALLOWED[mode],
                                          f"{path.name} {name}")
+
+
+class RunnerImages(unittest.TestCase):
+    def test_a_newer_rust_in_the_runner_image_changes_no_key(self):
+        """rust-cache would put every installed toolchain into its key. On Windows, windows-rust.py answers for it."""
+        checked = []
+        for name in ("ci.yml", "binaries.yml"):
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            anchors = dict(re.findall(r" &([\w-]+) (.+)", text))
+            for step in text.split("\n      - "):
+                if "Swatinem/rust-cache@" in step:
+                    step = re.sub(r"(?<=: )\*([\w-]+)", lambda alias: anchors[alias[1]], step)
+                    formats = re.findall(r"(?:bash|python) [^'\n]*\{0\}", step)
+                    self.assertTrue(formats, f"{name} needs a cmd-format in:\n{step}")
+                    checked += [found for found in formats if "windows-rust.py" not in found]
+        self.assertEqual(len(checked), 3)
+        with tempfile.TemporaryDirectory() as directory:
+            for tool in ("rustc", "cargo", "rustup"):
+                program = Path(directory, tool)
+                program.write_text(f'#!/bin/sh\necho "{tool} $*"\nexit 3\n', encoding="utf-8")
+                program.chmod(0o755)
+            for found in checked:
+                for command, answer in (("rustup toolchain list --quiet", ("", 0)), ("rustc -vV", ("rustc -vV\n", 3)),
+                                        ("cargo metadata --format-version 1", ("cargo metadata --format-version 1\n", 3))):
+                    step = subprocess.run(shlex.split(found.replace("{0}", command)), capture_output=True, text=True,
+                                          env={**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"})
+                    self.assertEqual((step.stdout, step.returncode), answer, found)
 
 
 if __name__ == "__main__":
