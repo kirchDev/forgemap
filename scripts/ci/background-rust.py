@@ -1,4 +1,4 @@
-"""Install the pinned Rust on Windows and meanwhile answer what rust-cache asks for its key.
+"""Install the pinned Rust on Windows or macOS and meanwhile answer what rust-cache asks for its key.
 
 --install runs in the background. Everything else is a command of rust-cache. Its key
 follows from the pin alone, whatever other toolchains the runner image contains.
@@ -14,6 +14,7 @@ import tomllib
 from pathlib import Path
 
 READY = Path(os.environ["RUNNER_TEMP"], "rust-ready")
+HOST = {"Windows": "x86_64-pc-windows-msvc", "macOS": "aarch64-apple-darwin"}[os.environ["RUNNER_OS"]]
 
 
 def compiler():
@@ -21,13 +22,16 @@ def compiler():
     version = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit(f"rust-toolchain.toml must pin an exact version such as 1.100.1, not {version}")
-    return [f"release: {version}", "host: x86_64-pc-windows-msvc"]
+    return [f"release: {version}", f"host: {HOST}"]
 
 
 def install():
     try:
         expected = compiler()
         subprocess.run(["rustup", "toolchain", "install", "--no-self-update"], check=True)
+        target = os.environ.get("TARGET", HOST)
+        if target != HOST:
+            subprocess.run(["rustup", "target", "add", target], check=True)
     finally:
         READY.touch()
     actual = subprocess.run(["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True).stdout
