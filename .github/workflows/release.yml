@@ -13,6 +13,11 @@ concurrency:
   queue: max
   cancel-in-progress: false
 
+# A release reads the caches of main and only saves the social cards of the site.
+# GitHub refuses every other write, whatever runs while a crate compiles or a
+# registry client installs.
+cache-mode: read
+
 # Only the merge of the release PR creates a draft. Build the native set
 # and prepare the source crate concurrently. Sign and verify all assets before
 # publishing the draft. The three delivery channels then run independently.
@@ -153,8 +158,6 @@ jobs:
     if: needs.version.outputs.tag != ''
     permissions:
       contents: read
-    # GitHub refuses every cache write from these builds.
-    cache-mode: read
     uses: ./.github/workflows/binaries.yml
     with:
       tag: ${{ needs.version.outputs.tag }}
@@ -436,6 +439,8 @@ jobs:
     needs: [release, assets]
     permissions:
       contents: read
+    # Saves the social cards for the next builds of the site.
+    cache-mode: write
     uses: ./.github/workflows/site.yml
     with:
       after-release: true

@@ -1,6 +1,7 @@
 """Offline Windows shard contracts. Run from the repository root with Python 3.13."""
 
 import ast
+import base64
 import contextlib
 import json
 import math
@@ -23,12 +24,16 @@ RUNNER = runpy.run_path(str(HERE / "windows-run.py"))
 WORKFLOW = HERE.parents[1] / ".github/workflows/ci.yml"
 
 
-def unpack_archive(digest):
-    """Run the shell code that a group starts with in the current directory."""
-    _, step = WORKFLOW.read_text(encoding="utf-8").split("- name: Verify the archive before unpacking it\n")
+def workflow_step(name, commands="", **env):
+    """Run the shell code of a CI step in the current directory, after stand-ins for its commands."""
+    _, step = WORKFLOW.read_text(encoding="utf-8").split(f"name: {name}\n")
     script = textwrap.dedent(re.search(r"\n +run: \|\n((?: {10}.*\n)+)", step)[1])
-    return subprocess.run(["bash", "-eo", "pipefail", "-c", script], env={**os.environ, "CI_DIGEST": digest},
-                          capture_output=True, text=True)
+    return subprocess.run(["bash", "-eo", "pipefail", "-c", f"{commands}\n{script}"],
+                          env={**os.environ, **env}, capture_output=True, text=True)
+
+
+def unpack_archive(digest):
+    return workflow_step("Verify the archive before unpacking it", CI_DIGEST=digest)
 
 
 class WindowsTests(unittest.TestCase):
@@ -231,6 +236,64 @@ class WindowsTests(unittest.TestCase):
             self.assertFalse(Path("target/debug/forgemap.exe").exists())
             git.return_value = "Git/mingw64/libexec/git-core"
             self.assertCountEqual(RUNNER["unpack"](), ["collection", "deletion", "windows"])
+
+    def test_the_checkout_holds_the_tested_revision_and_its_parent_but_no_token(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.chdir(td), patch.dict(
+                os.environ, {"PATH": os.environ["PATH"], "HOME": td, "GIT_CONFIG_NOSYSTEM": "1"}, clear=True):
+            def git(*args, cwd="server/a/b"):
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+            # The only hook in this home keeps what a checkout passes on to filters and hooks.
+            Path(".gitconfig").write_text(f"[user]\nname = ci\nemail = ci@localhost\n[core]\nhooksPath = {td}/hooks\n")
+            Path("hooks").mkdir()
+            Path("hooks/post-checkout").write_text("#!/bin/sh\nenv > .git/environment\n")
+            Path("hooks/post-checkout").chmod(0o755)
+            Path("server/a/b").mkdir(parents=True)
+            git("init", "-q")
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            revisions = []
+            for number in range(4):
+                Path("server/a/b/file").write_text(str(number))
+                git("add", "file")
+                git("commit", "-qm", "ci")
+                revisions.append(git("rev-parse", "HEAD"))
+
+            def checkout(name, sha, failures=0):
+                Path(name).mkdir()
+                # Count the attempts and let the first ones fail like a network error.
+                stub = f"""cd {name}
+                    sleep() {{ echo "pause $1"; }}
+                    git() {{
+                      if [[ $1 == fetch ]]; then
+                        echo x >> ../{name}.attempts
+                        (( $(wc -l < ../{name}.attempts) > {failures} )) || return 128
+                        [[ $(command git config --get-urlmatch http.extraheader "$GITHUB_SERVER_URL/a/b") ]] || return 1
+                      fi
+                      command git "$@"
+                    }}"""
+                return workflow_step("Check out the revision", stub, TOKEN="secret-token", RUNNER_TEMP="D:\\a\\_temp",
+                                     GITHUB_SERVER_URL=f"file://{td}/server", GITHUB_REPOSITORY="a/b",
+                                     GITHUB_SHA=sha, GITHUB_ENV=f"{td}/{name}.env")
+
+            # Not the newest commit: a push during the run must not change what is tested.
+            for name, failures in (("first", 0), ("retried", 2)):
+                step = checkout(name, revisions[2], failures)
+                self.assertEqual(step.returncode, 0, step.stderr)
+                self.assertEqual(step.stdout.count("pause"), failures)
+                self.assertEqual(git("rev-parse", "HEAD", "HEAD^1", cwd=name).split(), revisions[2:0:-1])
+                self.assertEqual(Path(name, "file").read_text(), "2")
+                self.assertEqual(git("status", "--porcelain", cwd=name), "")
+                self.assertEqual(Path(name + ".env").read_text(), "CARGO_HOME=D:\\a\\_temp\\cargo\n")
+                self.assertIn(f"GITHUB_SHA={revisions[2]}\n", Path(name, ".git/environment").read_text())
+                secrets = ("secret-token", base64.b64encode(b"x-access-token:secret-token").decode())
+                for file in Path(name).rglob("*"):
+                    if file.is_file():
+                        self.assertFalse(any(secret.encode() in file.read_bytes() for secret in secrets), file)
+            for name, sha, failures in (("offline", revisions[2], 3), ("unknown", "0" * 40, 0)):
+                step = checkout(name, sha, failures)
+                self.assertNotEqual(step.returncode, 0)
+                self.assertEqual(Path(name + ".attempts").read_text().count("x"), 3)
+                self.assertFalse(Path(name, "file").exists() or Path(name + ".env").exists())
 
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}

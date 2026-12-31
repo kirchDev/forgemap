@@ -149,6 +149,15 @@ class Fixture(unittest.TestCase):
         self.assertEqual(out.returncode, code, (args, out.stdout, out.stderr))
         return out
 
+    def screen(self, master):
+        """All that programs wrote to a terminal, once its other end is closed."""
+        text = b""
+        # One read can return only a part. Linux reports the end as an error, macOS as no data.
+        with contextlib.suppress(OSError):
+            while part := os.read(master, 65536):
+                text += part
+        return text
+
     def tool(self, name, body):
         path = self.tools / name
         if WINDOWS:
@@ -1970,15 +1979,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
             texts = {"stdout": run.stdout, "stderr": run.stderr}
             if terminal:
                 os.close(slave)
-                texts[terminal] = b""
-                while True:
-                    try:
-                        part = os.read(master, 65536)
-                    except OSError:
-                        break
-                    if not part:
-                        break
-                    texts[terminal] += part
+                texts[terminal] = self.screen(master)
                 os.close(master)
             self.assertIn(b"Validation failed.", texts["stdout"])
             self.assertIn(b"error:", texts["stderr"])
@@ -7251,7 +7252,7 @@ exec {git} "$@" """)
             )
             os.close(slave)
             self.assertEqual((out.returncode, out.stdout), (0, b""))
-            self.assertIn(b"Clone 2 repositories?", os.read(master, 65536))
+            self.assertIn(b"Clone 2 repositories?", self.screen(master))
             self.assertEqual(self.cloned(), expected)
 
     def hooks(self, *hooks, **extra):

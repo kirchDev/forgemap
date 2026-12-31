@@ -29,6 +29,20 @@ export function readSource(value = '') {
 }
 
 /**
+ * Whether a part draws this social card of the newest release. Every part builds
+ * the pages of that release, so the parts share its cards by the last byte of
+ * their address, and together they draw each one once. Only an address that ends
+ * in a hash of nuxt-og-image has such a byte. Every part draws any other card.
+ */
+export function drawsCard(
+  card: string,
+  { part, parts }: { part: number; parts: number }
+) {
+  const hash = /^\/_og\/s\/o_[0-9a-f]{14}([0-9a-f]{2})\.png$/.exec(card);
+  return !hash || !((parseInt(hash[1]!, 16) - part) % parts);
+}
+
+/**
  * One part of the lines, given newest first, with the tags that redirect to
  * them. A part takes every `parts`-th minor version. It also keeps the newest
  * release, because the pages of the other lines link to it, and a branch takes

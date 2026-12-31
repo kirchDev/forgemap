@@ -29,6 +29,10 @@ concurrency:
 permissions:
   contents: read
 
+# Every branch and the release builds read what main saves, so only the jobs
+# that fill those caches may write them. See scripts/ci/test_caches.py.
+cache-mode: read
+
 # Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
 env:
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -39,7 +43,12 @@ jobs:
   plan:
     name: Plan checks
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    # Since version 20261214.36 the 26.04 image behind ubuntu-latest starts 4 s
+    # later than this one, on AWS 15 s, and each link of the chain waits for it.
+    # Go back when a newer image starts within 3 s on Azure and AWS, at the latest
+    # before GitHub retires 24.04. Dependabot reports neither. Upstream report:
+    # actions/runner-images#15571
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       jobs: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
@@ -99,16 +108,19 @@ jobs:
 
   # Node / Gate is independently required by branch protection. The Rust
   # commands behind the local pnpm scripts run in the corresponding jobs below.
+  # It saves no pnpm store, because a download is as fast as restoring one.
   node:
     name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
     uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       gate-script: check:meta
+      runner: ubuntu-24.04
 
   rust:
     name: Rust
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
+    cache-mode: write
     uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       locked: true
@@ -120,6 +132,7 @@ jobs:
     name: Cargo (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).cargo
+    cache-mode: write
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -150,24 +163,39 @@ jobs:
   windows-build:
     name: Build Windows fixtures
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    cache-mode: write
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - &windows-checkout
+        name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
       - *plan
       - *warmup
-      # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
-      # only the -sys crate can change that alias. Use the runner's work volume.
-      - &windows-registry
-        name: Keep the Windows registry on the work volume
-        shell: pwsh
-        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
         with:
@@ -224,6 +252,7 @@ jobs:
     name: Windows (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).windows-extra
+    cache-mode: write
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -231,10 +260,7 @@ jobs:
       matrix:
         task: [clippy, launcher, tests]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - *windows-registry
+      - *windows-checkout
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -257,6 +283,7 @@ jobs:
     name: Native binaries
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).binaries
+    cache-mode: write
     uses: ./.github/workflows/binaries.yml
 
   coverage:
@@ -265,6 +292,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).coverage
+    cache-mode: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -311,11 +339,13 @@ jobs:
     with:
       artifact: coverage-${{ needs.coverage.outputs.attempt }}
       reports: lcov.info
+      runner: ubuntu-24.04
 
   site:
     name: Site
     needs: plan
     if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
+    cache-mode: write
     uses: ./.github/workflows/site.yml
 
   delivery:
@@ -363,7 +393,7 @@ jobs:
         delivery
       ]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions: {}
     steps:
       - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
