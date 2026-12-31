@@ -53,7 +53,7 @@ Configuration, forges, every command and the integrations for shells, coding age
 
 ## 🤝 Contributing
 
-After [setting up the project](CONTRIBUTING.md#development-setup), run `pnpm check:meta` to check formatting, documentation tables and the CI test harness. The [contributing guide](CONTRIBUTING.md) lists the full checks for the CLI, and [Development](https://forgemap.dev/contributing/development) explains what CI runs.
+After [setting up the project](CONTRIBUTING.md#development-setup), run `pnpm check:meta` to check formatting, documentation tables and the CI test harness. The [contributing guide](CONTRIBUTING.md) lists the full checks for the CLI, and [Development](docs/6.contributing/1.development.md) explains what CI runs.
 
 ## 🎨 Assets & Branding
 
