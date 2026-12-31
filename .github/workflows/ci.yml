@@ -196,11 +196,18 @@ jobs:
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
       - *plan
       - *warmup
+      - name: Install Rust while the cache arrives
+        id: rust
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        background: true
+        run: python scripts/ci/windows-rust.py --install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
+          cmd-format: python scripts/ci/windows-rust.py {0}
+      - wait: rust
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
@@ -261,11 +268,17 @@ jobs:
         task: [clippy, launcher, tests]
     steps:
       - *windows-checkout
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/windows-rust.py --install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           shared-key: windows-${{ matrix.task }}
           save-if: ${{ matrix.task != 'tests' }}
+          cmd-format: python scripts/ci/windows-rust.py {0}
+      - wait: rust
       - name: Clippy on Windows
         if: matrix.task == 'clippy'
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -286,24 +299,26 @@ jobs:
     cache-mode: write
     uses: ./.github/workflows/binaries.yml
 
+  # The report waits for this job, so it does not wait for the plan but takes
+  # the same decision itself.
   coverage:
     name: Rust coverage
     outputs:
       attempt: ${{ github.run_attempt }}
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).coverage
+      measured: ${{ steps.measure.outcome }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     cache-mode: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
+      - *plan
+      - *warmup
       - name: Install cargo-llvm-cov 0.9.3
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -313,14 +328,19 @@ jobs:
           tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
           echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
       - run: rustup component add llvm-tools-preview
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
         with:
           cache-bin: false
           shared-key: coverage-0.9.3
           workspaces: . -> target/llvm-cov-target
-      - run: pnpm test:coverage
+      # The script needs no packages, so the Node of the runner image is enough.
+      - run: node --run test:coverage
+        id: measure
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(needs.plan.outputs.jobs).coverage-report
+        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage-report
         with:
           name: coverage-${{ github.run_attempt }}
           path: coverage/lcov.info
@@ -405,4 +425,11 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).windows-build && needs.windows-build.outputs.digest == ''
         run: |
           echo "::error::The plan asked for the Windows build, but its job did not build."
+          exit 1
+      # The coverage job starts before the plan, too. It must have measured
+      # exactly when the plan asked for it.
+      - name: Hold the coverage job to the plan
+        if: fromJSON(needs.plan.outputs.jobs).coverage != (needs.coverage.outputs.measured == 'success')
+        run: |
+          echo "::error::The plan and the coverage job disagree about the measurement."
           exit 1
