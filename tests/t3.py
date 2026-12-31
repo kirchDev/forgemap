@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import shutil
+import subprocess
 import threading
 import time
 import unittest
@@ -48,6 +49,7 @@ class T3(Fixture):
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
+        self.env["T3_FIXTURE_PORT"] = str(server.server_port)
         self.env["T3_URL"] = f"http://127.0.0.1:{server.server_port}/mcp"
         self.tool("t3", r"""
 parent_of() {
@@ -95,13 +97,21 @@ case "$*" in
         echo "No T3 Code project matches '$5'. Pass a project id or a path inside a project." >&2
         exit 1;;
     "project add "*)
-        id=project-$$
+        # forgemap serializes registrations. Keep the sequence across removals
+        # and distinguish servers that share a receipt file.
+        counter="$HOME/.t3-sequence"
+        number=0
+        if [ -f "$counter" ]; then read -r number < "$counter" || exit 1; fi
+        number=$((number + 1))
+        echo "$number" > "$counter" || exit 1
+        id=project-$T3_FIXTURE_PORT-$number
         file=$id
         if [ -n "$UUIDS" ]; then
-            id=$(printf '3100abaa-9280-4320-849b-%012d' "$$")
+            id=$(printf '3100abaa-9280-4320-849b-%05d%07d' "$T3_FIXTURE_PORT" "$number")
             file=project-$id
         fi
-        printf '%s' "$3" > "$HOME/$file"
+        set -C
+        printf '%s' "$3" > "$HOME/$file" || exit 1
         case "$3" in
             *timeout) sleep 60;;
             *ambiguous) echo "Unexpected reply"; exit 0;;
@@ -138,6 +148,25 @@ esac
     def adds(self):
         return [line.removeprefix("project add ") for line in self.log.read_text().splitlines()
                 if line.startswith("project add ")]
+
+    def test_project_ids_survive_reuse_of_a_shell_pid(self):
+        self.server()
+        # POSIX subshells keep the same $$. Exercise reuse without waiting
+        # for the operating system to recycle an actual process ID.
+        script = """
+for path in one two; do
+    (set -- project add "$path"; . ./tools/t3) || exit 1
+done
+"""
+        for uuids in ("", "1"):
+            with self.subTest(uuids=uuids):
+                subprocess.run([collection.BASH, "-c", script], check=True, cwd=self.root,
+                               env={**self.env, "UUIDS": uuids}, stdout=subprocess.PIPE)
+                projects = list(self.home.glob("project-*"))
+                values = [p.read_text() for p in projects]
+                for project in projects:
+                    project.unlink()
+                self.assertCountEqual(values, ["one", "two"])
 
     def test_command_help_explains_automatic_registration(self):
         for command in ("clone", "create", "fork", "restore", "import", "sync", "mcp"):
@@ -382,9 +411,9 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
         for year, name in enumerate(names, 2016):
             self.env["GIT_COMMITTER_DATE"] = f"{year}-01-02T03:04:05Z"
             repos.append(self.repo(f"comGithub/team/{name}", f"https://github.com/team/{name}"))
-        self.cli("clone", *("team/" + name for name in names))
+        out = self.cli("clone", *("team/" + name for name in names))
         self.projects = {p.name.removeprefix("project-"): p.read_text() for p in self.home.glob("project-*")}
-        self.assertCountEqual(self.projects.values(), map(str, repos))
+        self.assertCountEqual(self.projects.values(), map(str, repos), out.stderr)
         self.receipts = self.home / ".local/state/forgemap/t3.json"
         rows = json.loads(self.receipts.read_bytes())
         self.assertCountEqual([(r["environment"], r["project"], r["path"]) for r in rows],
