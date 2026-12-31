@@ -88,12 +88,11 @@ jobs:
       # every file counts, except for the two that only choose the release lines.
       # A new line adds cards, so the name of a set holds the newest one. A pull
       # request reads the set of dev or main and only saves some if there is none.
-      # Of Node only the major version counts. Each runner image brings another patch.
       - name: Identify the card renderer
         id: cards
         run: |
           set -euo pipefail
-          node=$(echo "v24.99.0-${GITHUB_RUN_ID:-0}" | cut -d. -f1)
+          node=$(node --version)
           files=$(git ls-files -s apps/www ':!apps/www/sources/parts.ts' ':!apps/www/sources/releases/nuxt.config.ts')
           newest=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname:lstrip=2)' 'refs/tags/v*')
           echo "prefix=cards-v2-$RUNNER_OS-$RUNNER_ARCH-$node-$(sha256sum <<< "$files" | cut -c1-40)-" >> "$GITHUB_OUTPUT"
