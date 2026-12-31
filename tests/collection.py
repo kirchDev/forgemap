@@ -4461,16 +4461,22 @@ esac
 if [ "$*" = --version ]; then echo asked >> "$HOME/versions"; cat "$HOME/version"; exit; fi
 echo "$*" >> "$HOME/calls"
 fail() { echo "{\\"error\\":{\\"code\\":1,\\"message\\":\\"$1\\"$2}}" >&2; exit 1; }
-answer() { echo "$HOME/repos/$(echo "$1" | tr / +)"; }
+# Sets $answer to the file for a repository, without starting a process.
+answer() {
+    answer=$HOME/repos/ rest=$1
+    while [ "$rest" != "${rest#*/}" ]; do answer=$answer${rest%%/*}+ rest=${rest#*/}; done
+    answer=$answer$rest
+}
 [ "$1 $2" = "--host git.example:3000" ] && [ -z "$GITEA_CLI_REPO" ] && [ -n "$GITEA_CLI_NO_UPDATE_NOTIFIER" ] || exit 98
 shift 2
 [ "$1" != --no-input ] || shift
 [ ! -e "$HOME/broken" ] || { cat "$HOME/broken" >&2; exit 1; }
 case "$1 $2" in
     "repo view")
-        cat "$(answer "$3")" 2>/dev/null || fail "repository $3 not found" ',"status":404'
+        answer "$3"
+        cat "$answer" 2>/dev/null || fail "repository $3 not found" ',"status":404'
         # The server can answer the next request differently.
-        [ ! -e "$(answer "$3").next" ] || mv "$(answer "$3").next" "$(answer "$3")";;
+        [ ! -e "$answer.next" ] || mv "$answer.next" "$answer";;
     "config get") cat "$HOME/protocol";;
     "repo list") cat "$HOME/page$8" 2>/dev/null || echo '[]';;
     "repo create") echo "https://git.example:3000/$3";;
@@ -4489,9 +4495,9 @@ case "$1 $2" in
             *:*) field=ssh_url slug=${3#*:};;
             *) field=clone_url slug=$3; ! grep -q '"ssh"' "$HOME/protocol" || field=ssh_url;;
         esac
-        repo=$(answer "${slug%.git}")
-        [ -e "$repo" ] || fail "repository ${slug%.git} not found" ',"status":404'
-        url=$(tr , '\\n' < "$repo" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
+        answer "${slug%.git}"
+        [ -e "$answer" ] || fail "repository ${slug%.git} not found" ',"status":404'
+        url=$(tr , '\\n' < "$answer" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
         git ls-remote --get-url "$url" > "$HOME/transport"
         git init -q "$4" && git -C "$4" remote add origin "$url";;
     *) exit 99;;
