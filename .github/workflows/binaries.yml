@@ -26,7 +26,27 @@ jobs:
       # A new Windows does not have the C runtime of Visual Studio.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps: &build
+      # PRs and pushes check out Windows like ci.yml, but with the history that
+      # build.rs counts. A release and the other platforms keep the action.
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: runner.os != 'Windows' || inputs.tag != ''
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -44,7 +64,13 @@ jobs:
         name: Keep the Windows registry on the work volume
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install Rust while the cache arrives
+        if: runner.os == 'Windows'
+        id: rust
+        background: true
+        run: python scripts/ci/windows-rust.py --install
       - name: Install the pinned toolchain and target
+        if: runner.os != 'Windows'
         shell: bash
         run: rustup target add "$TARGET"
       # A release only reads what earlier runs on main saved. A raised version
@@ -58,6 +84,8 @@ jobs:
           cache-bin: false
           shared-key: native-ci-${{ env.TARGET }}
           save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Windows' && 'python scripts/ci/windows-rust.py {0}' || '{0}' }}
+      - wait: rust
       # build.rs takes a release version from the tag of the same commit. These
       # builds start before that tag exists, so set it in this checkout only.
       - name: Give the build its release version
