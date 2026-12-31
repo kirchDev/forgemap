@@ -58,7 +58,9 @@ jobs:
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
             "site":"node"}
           include: '{"site":["docs/","apps/www/"]}'
-          events: '{"coverage-report":["pull_request"],"site":["pull_request"]}'
+          # The dev warmup needs the Windows compiler cache. The test
+          # workers only consume an artifact from the current run.
+          events: '{"coverage-report":["pull_request"],"site":["pull_request"],"windows":["pull_request"]}'
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
@@ -152,6 +154,7 @@ jobs:
         run: python scripts/ci/windows-run.py --prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
+        if: fromJSON(needs.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
           path: target/windows-fixtures/
@@ -254,6 +257,7 @@ jobs:
           workspaces: . -> target/llvm-cov-target
       - run: pnpm test:coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: fromJSON(needs.plan.outputs.jobs).coverage-report
         with:
           name: coverage
           path: coverage/lcov.info

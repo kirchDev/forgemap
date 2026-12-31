@@ -79,6 +79,7 @@ jobs:
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
       - id: upload
+        if: github.event_name == 'pull_request' || inputs.tag != '' || env.TARGET == 'x86_64-apple-darwin'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: binary-${{ env.TARGET }}
