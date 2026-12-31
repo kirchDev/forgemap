@@ -150,7 +150,9 @@ class WindowsTests(unittest.TestCase):
                 self.assertEqual(args[0], "rustc")
                 self.assertEqual(Path(kwargs["env"]["FIXTURE_SH"]), shell)
                 self.assertTrue(kwargs["check"])
-                Path(args[args.index("-o") + 1]).write_text("shim")
+                exe = Path(args[args.index("-o") + 1])
+                exe.write_text("shim")
+                exe.with_suffix(".pdb").write_text("debug symbols")
 
             with patch("subprocess.run", side_effect=compile_target):
                 RUNNER["prepare"]()

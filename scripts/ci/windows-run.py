@@ -59,8 +59,9 @@ def bundle_digest():
     identity = [os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"],
                 os.environ["GITHUB_SHA"], str(Path.cwd()), git]
     files = {f"{name}.exe" for name in (*SHARDED, "forgemap", "launcher")}
-    if {p.name for p in BUNDLE.iterdir()} != files:
-        raise ValueError("Incomplete or unexpected Windows test bundle")
+    actual = {p.name for p in BUNDLE.iterdir()}
+    if actual != files:
+        raise ValueError(f"Windows test bundle differs by {sorted(actual ^ files)}")
     for name in sorted(files):
         with (BUNDLE / name).open("rb") as binary:
             identity.append([name, hashlib.file_digest(binary, "sha256").hexdigest()])
@@ -78,11 +79,15 @@ def prepare():
     shell = Path(git).parents[2] / "usr/bin/sh.exe"
     if not shell.is_file():
         raise ValueError("Cannot locate the shell of Git for Windows")
+    # MSVC can create auxiliary files next to the executable. Transfer only
+    # the launcher, keeping the strict file inventory on both ends.
+    launcher = Path("target/debug/launcher.exe")
     subprocess.run(
         ["rustc", "--edition=2024", "-Ctarget-feature=+crt-static", "-o",
-         BUNDLE / "launcher.exe", "tests/shim/program.rs"],
+         launcher, "tests/shim/program.rs"],
         env={**os.environ, "FIXTURE_SH": str(shell)}, check=True,
     )
+    shutil.copyfile(launcher, BUNDLE / "launcher.exe")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print(f"digest={bundle_digest()}", file=output)
 
