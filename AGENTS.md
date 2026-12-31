@@ -38,6 +38,8 @@ YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_
 
 Windows runs every test. `scripts/ci/windows-plan.py` inventories the Python fixtures, deletion cases and Windows-specific cases. One Windows runner builds test binaries and the fixture launcher for the current run and packs them with `tests/` and the group runner into one archive. The matrix jobs have no checkout. Each checks the digest of that archive before unpacking it, then cross-checks its Rust selectors against the binaries. A fixture that reads a repository file outside `tests/` at run time needs it in `SOURCES` of `scripts/ci/windows-run.py`. `windows-rest.py` discovers other Cargo test targets and runs unit tests and doctests. Keep the sharded suites in sync with that exclusion. Linux uses independent fixture processes for collection and T3 on GitHub Actions. Explicit selectors still go to unittest. Run `pnpm test:ci` after changing the partitioning. `tests/shim` turns a fixture script into a program there. Run the synthetic fixtures with disposable Git, shell and agent state.
 
+A Windows shard runs its Python cases in three processes at once, next to its Rust targets (`tests/collection.rs`). A case that waits for something needs a limit that also holds on a busy runner.
+
 ## House style
 
 Tooling mirrors the kirchDev scaffold (`../scaffold/`) — diff against it before bumping configs.
