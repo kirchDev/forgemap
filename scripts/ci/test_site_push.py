@@ -71,7 +71,8 @@ def step(name, workflow="site.yml", check=True, **environment):
     script = textwrap.dedent(re.search(r"\n +run: \|\n((?: {10}.*\n)+)", text.partition(f"- name: {name}\n")[2])[1])
     with tempfile.NamedTemporaryFile("r", encoding="utf-8") as output:
         environment = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": "kirchDev/forgemap",
-                       "GITHUB_OUTPUT": output.name, "REFRESH": "false", "PULLS": "offline", **environment}
+                       "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": output.name, "REFRESH": "false", "ARTIFACT": "", "TAG": "",
+                       "PULLS": "offline", **environment}
         subprocess.run(["bash", "-e"], input=GITHUB + script, text=True, env={**os.environ, **environment}, check=check,
                        capture_output=True)
         return dict(line.split("=", 1) for line in output.read().splitlines())

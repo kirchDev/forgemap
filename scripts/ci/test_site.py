@@ -13,13 +13,17 @@ from pathlib import Path
 WORKFLOW = Path(".github/workflows/site.yml")
 
 
+def evaluate(expression, context):
+    """Evaluate an expression as GitHub does, down to the operand that decides. A missing value is empty."""
+    expression = re.sub(r"\bcancelled\(\)|\b(?:github|inputs|needs|steps)\.[\w.-]+",
+                        lambda name: repr(context.get(name[0], "")), " ".join(expression.split()))
+    expression = re.sub(r"!(?!=)", "not ", expression.replace("&&", "and").replace("||", "or"))
+    return eval(expression, {"endsWith": str.endswith})
+
+
 def applies(part, context):
-    """Evaluate the first condition in a part of the workflow as GitHub does. A missing value is empty."""
-    condition = " ".join(re.search(r"\bif: (?:>-\n)?(.+?)\n +[\w-]+:", part, re.DOTALL)[1].split())
-    condition = re.sub(r"\b(?:github|steps|needs)\.[\w.-]+", lambda name: repr(context.get(name[0], "")), condition)
-    for sign, word in ("&&", "and"), ("||", "or"), ("!endsWith", "not endsWith"):
-        condition = condition.replace(sign, word)
-    return bool(eval(condition, {"endsWith": str.endswith}))
+    """Evaluate the first condition in a part of the workflow."""
+    return bool(evaluate(re.search(r"\bif: (?:>-\n)?(.+?)\n +[\w-]+:", part, re.DOTALL)[1], context))
 
 
 def sources(event_name, base_ref=""):

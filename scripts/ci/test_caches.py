@@ -15,7 +15,7 @@ WRITERS = {
     "ci.yml binaries": "compiled dependencies of the release builds",
     "ci.yml coverage": "instrumented dependencies",
     "promotion-pr.yml promotion-pr": "never runs on main",
-    "release.yml site": "social cards",
+    "release.yml site-build": "social cards",
     "site.yml build": "social cards, also on dev for its pull requests",
 }
 
