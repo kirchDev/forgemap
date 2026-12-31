@@ -82,7 +82,7 @@ jobs:
   # Node / Gate is independently required by branch protection. The Rust
   # commands behind the local pnpm scripts run in the corresponding jobs below.
   node:
-    name: Node
+    name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
     uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       gate-script: check:meta
@@ -313,7 +313,9 @@ jobs:
           python3 -B -m unittest discover -s scripts/release -v
 
   gate:
-    name: CI / Gate
+    # dev pushes share a commit with the promotion PR. Reserve both required
+    # check names for the ready PR, even if its warmup finishes first.
+    name: ${{ github.event_name == 'push' && 'Warmup' || github.event.pull_request.draft && 'Draft' || 'CI' }} / Gate
     needs:
       [
         plan,
