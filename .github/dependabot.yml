@@ -76,7 +76,7 @@ updates:
   - package-ecosystem: 'github-actions'
     commit-message:
       prefix: 'chore(deps)'
-    directory: '/'
+    directories: ['/', '/.github/actions/*']
     target-branch: 'dev'
     schedule:
       interval: 'monthly'
@@ -143,7 +143,7 @@ updates:
       - 'stack: rust'
 
   - package-ecosystem: 'github-actions'
-    directory: '/'
+    directories: ['/', '/.github/actions/*']
     schedule:
       interval: 'monthly'
     open-pull-requests-limit: 0

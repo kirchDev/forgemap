@@ -8,6 +8,7 @@ on:
     branches: [dev, main]
     paths:
       - .cargo/**
+      - .github/actions/**
       - .github/workflows/binaries.yml
       - .github/workflows/ci.yml
       - .nvmrc
@@ -51,28 +52,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      jobs: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
+      jobs: ${{ steps.plan.outputs.jobs }}
       windows: ${{ steps.shards.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - &plan
-        uses: kirchDev/workflows/.github/actions/ci-plan@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+      - uses: ./.github/actions/plan
         id: plan
-        with:
-          mode: select
-          jobs: >-
-            {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
-            "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
-            "site":"node","delivery":"rust"}
-          include: '{"site":["docs/","apps/www/"]}'
-          # Keep the Windows compiler cache on push. The workers, release
-          # contract tests and report do not populate a shared cache.
-          events: >-
-            {"coverage-report":["pull_request"],"site":["pull_request"],
-            "windows":["pull_request"],"delivery":["pull_request"]}
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
@@ -84,26 +72,9 @@ jobs:
           tests: ${{ steps.inventory.outputs.tests }}
           timings: ${{ steps.inventory.outputs.timings }}
           shards: 36
-      # Only on main, a version bump starts the real release builds. The
-      # independent Node check still runs. Keep normal planning for all PRs
-      # and fall back to the full warmup when either version is unreadable.
-      - &warmup
-        name: Leave the compiler runners to a new release
-        id: warmup
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          JOBS: ${{ steps.plan.outputs.jobs }}
-        run: |
-          set -euo pipefail
-          version='.version | strings | select(length > 0)'
-          if before=$(git show HEAD^1:package.json | jq -er "$version") &&
-             after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
-            jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
-          fi
       - name: Show the required jobs
         env:
-          JOBS: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
+          JOBS: ${{ steps.plan.outputs.jobs }}
         run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
 
   # Node / Gate is independently required by branch protection. The Rust
@@ -197,15 +168,15 @@ jobs:
           # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
           # only the -sys crate can change that alias. Use the runner's work volume.
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
-      - *plan
-      - *warmup
+      - uses: ./.github/actions/plan
+        id: plan
       - name: Install Rust while the cache arrives
         id: rust
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         background: true
         run: python scripts/ci/windows-rust.py --install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
@@ -213,13 +184,13 @@ jobs:
       - wait: rust
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         env:
           CARGO_TERM_VERBOSE: 'true'
         run: python scripts/ci/windows-run.py --prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows
+        if: fromJSON(steps.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
           path: dist/windows-fixtures.tar
@@ -320,10 +291,10 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - *plan
-      - *warmup
+      - uses: ./.github/actions/plan
+        id: plan
       - name: Install cargo-llvm-cov 0.9.3
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -333,9 +304,9 @@ jobs:
           tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
           echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
       - run: rustup component add llvm-tools-preview
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
         with:
           cache-bin: false
           shared-key: coverage-0.9.3
@@ -344,9 +315,9 @@ jobs:
       # The script needs no packages, so the Node of the runner image is enough.
       - run: node --run test:coverage
         id: measure
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage-report
+        if: fromJSON(steps.plan.outputs.jobs).coverage-report
         with:
           name: coverage-${{ github.run_attempt }}
           path: coverage/lcov.info
@@ -368,10 +339,11 @@ jobs:
       runner: ubuntu-24.04
       gate: false
 
+  # A change to the docs waits longest for these builds, so they do not wait for
+  # the plan. Each part takes the same decision itself.
   site:
     name: Site
-    needs: plan
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     cache-mode: write
     uses: ./.github/workflows/site.yml
 
@@ -439,4 +411,10 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).coverage != (needs.coverage.outputs.measured == 'success')
         run: |
           echo "::error::The plan and the coverage job disagree about the measurement."
+          exit 1
+      # The same holds for the website. Each of its parts must have its pages.
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs.site.outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
           exit 1
