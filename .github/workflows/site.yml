@@ -33,6 +33,9 @@ on:
       artifact:
         description: The prepared site, if it shows that release.
         value: ${{ jobs.build.outputs.artifact }}
+      # Empty if any part has not generated its pages.
+      generated:
+        value: ${{ jobs.build.outputs.generated && !jobs.build.outputs.missing && 'yes' || '' }}
   # After a rotated token, or to bring a docs change on `main` online again.
   workflow_dispatch:
 
@@ -64,10 +67,14 @@ jobs:
     runs-on: ubuntu-24.04
     # A release waits for its early build, even if that hangs. Then it builds the site again.
     timeout-minutes: ${{ inputs.build-for && 10 || 30 }}
+    # An empty value never replaces another one. So a single part that generated
+    # nothing shows, whichever ends last.
     outputs:
       commit: ${{ steps.publish.outputs.commit || steps.source.outputs.prepared }}
       artifact: ${{ steps.publish.outputs.artifact || inputs.artifact }}
       attempt: ${{ github.run_attempt }}
+      generated: ${{ steps.generate.outcome == 'success' && 'yes' || '' }}
+      missing: ${{ steps.generate.outcome != 'success' && matrix.source || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -77,6 +84,11 @@ jobs:
           # The pages show when they were last changed, read from the history.
           fetch-depth: 0
           persist-credentials: false
+
+      # CI does not let a pull request wait for its plan, so each part decides itself.
+      - uses: ./.github/actions/plan
+        if: github.event_name == 'pull_request'
+        id: plan
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -114,7 +126,9 @@ jobs:
       # Release and manual refreshes still rebuild the index against the newest main,
       # unless main and all tags are still what this release has prepared its site from.
       - name: Select this build
-        if: steps.stored.outputs.cache-matched-key == ''
+        if: >-
+          steps.stored.outputs.cache-matched-key == '' &&
+          (github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site)
         id: source
         env:
           ARTIFACT: ${{ inputs.artifact }}
