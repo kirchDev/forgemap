@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,6 +15,10 @@ from windows_inventory import SHARDED, inventory
 # Cargo's target/ can be restored from a different run. Only put fresh
 # output in this run's transfer directory.
 BUNDLE = Path("dist/windows-fixtures")
+# The groups have no checkout. Everything they run comes from this archive,
+# and ci.yml checks its digest before unpacking it.
+ARCHIVE = Path("dist/windows-fixtures.tar")
+SOURCES = ("scripts/ci/windows-run.py", "scripts/ci/windows_inventory.py", "tests")
 
 
 def selection(raw, tests):
@@ -54,20 +59,12 @@ def build(targets):
     return binaries
 
 
-def bundle_digest():
+def identity():
     # Cargo embeds the absolute executable path. The shim embeds Git's shell.
-    # Require the same checkout location and Git installation on every worker.
+    # Require the same workspace location and Git installation on every worker.
     git = subprocess.check_output(["git", "--exec-path"], text=True).strip()
-    identity = [os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"],
-                os.environ["GITHUB_SHA"], str(Path.cwd()), git]
-    files = {f"{name}.exe" for name in (*SHARDED, "forgemap", "launcher")}
-    actual = {p.name for p in BUNDLE.iterdir()}
-    if actual != files:
-        raise ValueError(f"Windows test bundle differs by {sorted(actual ^ files)}")
-    for name in sorted(files):
-        with (BUNDLE / name).open("rb") as binary:
-            identity.append([name, hashlib.file_digest(binary, "sha256").hexdigest()])
-    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return [os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"],
+            os.environ["GITHUB_SHA"], str(Path.cwd()), git]
 
 
 def prepare():
@@ -82,7 +79,7 @@ def prepare():
     if not shell.is_file():
         raise ValueError("Cannot locate the shell of Git for Windows")
     # MSVC can create auxiliary files next to the executable. Transfer only
-    # the launcher, keeping the strict file inventory on both ends.
+    # the launcher.
     launcher = BUNDLE.parent / "launcher.exe"
     subprocess.run(
         ["rustc", "--edition=2024", "-Ctarget-feature=+crt-static", "-o",
@@ -90,12 +87,18 @@ def prepare():
         env={**os.environ, "FIXTURE_SH": str(shell)}, check=True,
     )
     shutil.copyfile(launcher, BUNDLE / "launcher.exe")
+    (BUNDLE / "identity.json").write_text(json.dumps(identity()), encoding="utf-8")
+    with tarfile.open(ARCHIVE, "w") as archive:
+        for path in (BUNDLE, *SOURCES):
+            archive.add(path)
+    with ARCHIVE.open("rb") as archive:
+        digest = hashlib.file_digest(archive, "sha256").hexdigest()
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        print(f"digest={bundle_digest()}", file=output)
+        print(f"digest={digest}", file=output)
 
 
-def unpack(expected):
-    if not expected or bundle_digest() != expected:
+def unpack():
+    if json.loads((BUNDLE / "identity.json").read_text(encoding="utf-8")) != identity():
         raise ValueError("Windows test bundle does not match this build")
     Path("target/debug").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(BUNDLE / "forgemap.exe", "target/debug/forgemap.exe")
@@ -142,7 +145,7 @@ if __name__ == "__main__":
         elif not sys.argv[1:]:
             tests = inventory()
             cases = selection(os.environ.get("CI_TESTS"), tests)
-            sys.exit(run(tests, cases, unpack(os.environ.get("CI_DIGEST"))))
+            sys.exit(run(tests, cases, unpack()))
         else:
             raise ValueError("Expected --prepare or no arguments")
     except ValueError as error:
