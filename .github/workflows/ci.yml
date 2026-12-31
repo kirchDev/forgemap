@@ -304,12 +304,6 @@ jobs:
           persist-credentials: false
       - *plan
       - *warmup
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
-        with:
-          node-version: 24
       - name: Install cargo-llvm-cov 0.9.3
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
         run: |
@@ -328,7 +322,8 @@ jobs:
           cache-bin: false
           shared-key: coverage-0.9.3
           workspaces: . -> target/llvm-cov-target
-      - run: pnpm test:coverage
+      # The script needs no packages, so the Node of the runner image is enough.
+      - run: node --run test:coverage
         id: measure
         if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
