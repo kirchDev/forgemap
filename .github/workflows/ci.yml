@@ -174,7 +174,7 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
-          path: dist/windows-fixtures/
+          path: dist/windows-fixtures.tar
           if-no-files-found: error
           retention-days: 7
           compression-level: 1
@@ -188,19 +188,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
+    # Leave out the checkout. It would take longer than fetching the archive,
+    # which also holds the fixtures and scripts of the revision under test.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.windows-build.outputs.artifact != ''
         with:
           artifact-ids: ${{ needs.windows-build.outputs.artifact }}
           merge-multiple: true
-          path: dist/windows-fixtures
-      - name: Verify the build and run the assigned cases
+          path: dist
+      - name: Verify the archive before unpacking it
+        shell: bash
         env:
           CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+        run: |
+          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
+          tar -xf dist/windows-fixtures.tar
+      # Not from Bash: it would put other tools first in the PATH of the fixtures.
+      - name: Run the assigned cases
+        env:
           CI_TESTS: ${{ toJSON(matrix.tests) }}
         run: python scripts/ci/windows-run.py
 
