@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -97,5 +98,13 @@ def check_source():
     return version
 
 
+def new_version():
+    """Only the release PR raises the version on main. Read it before a tag exists."""
+    before, after = (json.loads(subprocess.check_output(["git", "show", f"{revision}:package.json"]))["version"]
+                     for revision in ("HEAD^1", "HEAD"))
+    if version_key(after) > version_key(before):
+        output("tag", "v" + after)
+
+
 if __name__ == "__main__":
-    check_source()
+    {"check": check_source, "new-version": new_version}[sys.argv[1]]()

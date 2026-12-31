@@ -24,6 +24,28 @@ env:
   RELEASE_APP_CLIENT_ID: Iv23li3hNqtsZ8fDlwqH
 
 jobs:
+  # The merge of the release PR already carries the new version. Compile it while
+  # bumpthis creates the tag and the draft. The signing job requires that tag on
+  # this commit. Rerun this job with its dependents to get five new builds.
+  version:
+    name: Detect a new version
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - id: version
+        run: python3 -B scripts/release/common.py new-version
+
   # Any other merge into main opens or refreshes the release PR. The merge of
   # that PR creates the tag and the draft. The reusable workflow of bumpthis
   # reports no tag for a draft, so this job calls the Action itself.
@@ -102,8 +124,6 @@ jobs:
       deployment: false
     permissions:
       contents: read
-    outputs:
-      attempt: ${{ github.run_attempt }}
     env:
       TAG: ${{ needs.release.outputs.tag-name }}
     steps:
@@ -118,7 +138,7 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          python3 -B scripts/release/common.py
+          python3 -B scripts/release/common.py check
           test "$HAS_SIGNING_KEY" = true || fail "MINISIGN_SECRET_KEY is not set in the release environment."
           key=$(sed -n 2p minisign.pub)
           case "$key" in *PLACEHOLDER*) fail "minisign.pub still holds the placeholder key." ;; esac
@@ -128,12 +148,15 @@ jobs:
 
   binaries:
     name: Build binaries
-    needs: [release, preflight]
+    needs: version
+    if: needs.version.outputs.tag != ''
     permissions:
       contents: read
+    # GitHub refuses every cache write from these builds.
+    cache-mode: read
     uses: ./.github/workflows/binaries.yml
     with:
-      tag: ${{ needs.release.outputs.tag-name }}
+      tag: ${{ needs.version.outputs.tag }}
 
   # Cargo verifies the source package while the five native builds run.
   # Only its checksum crosses jobs. No registry credential is available here.
@@ -160,7 +183,7 @@ jobs:
 
   assets:
     name: Sign, attach and publish the release
-    needs: [release, preflight, binaries]
+    needs: [version, release, preflight, binaries]
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
     environment:
@@ -189,7 +212,7 @@ jobs:
         id: stage
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ATTEMPT: ${{ needs.preflight.outputs.attempt }}
+          BUILD_ATTEMPT: ${{ needs.version.outputs.attempt }}
         run: python3 -B scripts/release/assets.py stage
       # Each file gets a `.sig` beside it (cargo-binstall looks for
       # `<url>.sig`). The trusted comment binds the bytes to this tag, file

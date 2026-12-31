@@ -47,11 +47,22 @@ jobs:
       - name: Install the pinned toolchain and target
         shell: bash
         run: rustup target add "$TARGET"
-      - name: Cache dependencies separately for each platform and trust boundary
+      # A release only reads what earlier pushes to main compiled from the same
+      # lockfile. Cargo compiles forgemap itself in every run. The rerun of a
+      # release compiles everything, so a damaged entry cannot block it.
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          shared-key: native-${{ inputs.tag != '' && 'release' || 'ci' }}-${{ env.TARGET }}
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+      # build.rs takes a release version from the tag of the same commit. These
+      # builds start before that tag exists, so set it in this checkout only.
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
       - name: Build the archive and run the local smoke test
         id: pack
         shell: bash

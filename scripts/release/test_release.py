@@ -90,6 +90,28 @@ class NativeTests(Fixture):
                 common.check_source()
             file.write_text(source)
 
+    def test_only_a_raised_version_starts_the_builds(self):
+        subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+
+        def merge(version):
+            Path("package.json").write_text(json.dumps(dict(PACKAGE, version=version)))
+            subprocess.run(["git", "add", "package.json"], check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false",
+                            "commit", "-q", "--allow-empty", "-m", str(version)], check=True)
+            Path("output").unlink(missing_ok=True)
+            common.new_version()
+            return Path("output").read_text() if Path("output").exists() else ""
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            merge("0.9.0")
+        for version, tag in [("0.9.0", ""), ("0.10.0", "tag=v0.10.0\n"), ("0.10.0", ""), ("0.9.9", ""),
+                             ("1.0.0-rc.1", "tag=v1.0.0-rc.1\n"), ("1.0.0", "tag=v1.0.0\n")]:
+            self.assertEqual(merge(version), tag)
+        # An unreadable version fails the job instead of silently skipping the builds.
+        for version in ("latest", None):
+            with self.assertRaises((ValueError, AttributeError)):
+                merge(version)
+
     def test_version_order_and_invalid_inputs(self):
         self.assertLess(common.version_key("0.9.9"), common.version_key("0.10.0"))
         self.assertLess(common.version_key("1.0.0-rc.2"), common.version_key("1.0.0-rc.11"))
