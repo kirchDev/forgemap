@@ -30,8 +30,13 @@ export default defineNuxtConfig({
   css: ['~/assets/css/site.css'],
   appConfig: released ? {} : { duxt: { version: 'main' } },
   i18n: { baseUrl: 'https://forgemap.dev' },
-  // Only enable the persistent card cache where CI isolates build inputs.
-  ogImage: { buildCache: process.env.FORGEMAP_OG_CACHE === 'true' },
+  ogImage: {
+    // Only enable the persistent card cache where CI isolates build inputs.
+    buildCache: process.env.FORGEMAP_OG_CACHE === 'true',
+    // The keys cover every input, so a card stays valid for longer than the
+    // default of three days. A quiet week on main would rerender them all.
+    cacheMaxAgeSeconds: 30 * 24 * 60 * 60
+  },
   icon: { provider: 'none', clientBundle: { icons: [...icons] } },
   app: {
     head: {
