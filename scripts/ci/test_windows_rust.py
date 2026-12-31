@@ -17,6 +17,19 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "windows-rust.py"
 WORKFLOW = SCRIPT.parents[2] / ".github/workflows/ci.yml"
 COMPILER = "release: 1.100.1\nhost: x86_64-pc-windows-msvc\n"
+# Every TCP connection of Node starts here. Any other address than the test server ends the action.
+GUARD = """
+const { Socket } = require("node:net");
+const connect = Socket.prototype.connect;
+Socket.prototype.connect = function (...args) {
+  const [to] = Array.isArray(args[0]) ? args[0] : args;
+  if (to.host !== "127.0.0.1" || Number(to.port) !== PORT) {
+    console.error("rust-cache connects to", to.host ?? to.path, to.port);
+    process.exit(1);
+  }
+  return connect.apply(this, args);
+};
+"""
 
 
 class EmptyCache(BaseHTTPRequestHandler):
@@ -113,13 +126,21 @@ class WindowsRustTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.env |= {
+        guard = self.directory / "guard.cjs"
+        guard.write_text(GUARD.replace("PORT", str(server.server_port)), encoding="utf-8")
+        # The action sees no token, no real service and no program of the job, only what is here.
+        clean = {
             **{f"INPUT_{name.upper()}": value
                for name, value in re.findall(r'^  ([\w-]+):\n(?:    .*\n)*?    default: "(.*)"$', description, re.M)},
             "INPUT_SHARED-KEY": "test", "INPUT_CMD-FORMAT": "ask {0}",
-            "ACTIONS_CACHE_URL": f"http://127.0.0.1:{server.server_port}/",
+            "ACTIONS_CACHE_URL": f"http://127.0.0.1:{server.server_port}/", "NODE_OPTIONS": f"--require={guard}",
+            **{name: str(self.directory) for name in ("PATH", "HOME", "RUNNER_TEMP")},
             **{name: os.devnull for name in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_STATE")},
         }
+        command = [shutil.which("node"), action / re.search(r'main: "(.*)"', description)[1]]
+
+        def restore(**env):
+            return subprocess.run(command, cwd=self.directory, env={**clean, **env}, capture_output=True, text=True, timeout=60)
 
         def key(pin="1.100.1", manifest=lambda text: text, lock=lambda text: text, **env):
             self.pin(pin)
@@ -127,14 +148,14 @@ class WindowsRustTests(unittest.TestCase):
                 Path(self.directory, name).write_text(change(Path(name).read_text(encoding="utf-8")), encoding="utf-8")
             asked.write_text("")
             server.requests = []
-            restore = subprocess.run(["node", action / re.search(r'main: "(.*)"', description)[1]], cwd=self.directory,
-                                     env={**self.env, **env}, capture_output=True, text=True)
+            step = restore(**env)
+            self.assertEqual(step.returncode, 0, step.stderr)
             self.assertEqual(asked.read_text().splitlines(), [
                 "rustc -vV",
                 "rustup toolchain list --quiet",
                 "cargo metadata --all-features --format-version 1 --no-deps",
-            ], restore.stdout)
-            self.assertEqual(len(server.requests), 1, restore.stdout)
+            ], step.stdout)
+            self.assertEqual(len(server.requests), 1, step.stdout)
             return server.requests[0]
 
         before = key()
@@ -142,6 +163,7 @@ class WindowsRustTests(unittest.TestCase):
         changed = [key(pin="1.101.0"), key(manifest=lambda text: text + '[target.new.dependencies]\nnew = "1"\n'),
                    key(lock=lambda text: text.replace('checksum = "', 'checksum = "0', 1)), key(RUSTFLAGS="-Copt-level=1")]
         self.assertEqual(len({before, *changed}), 5)
+        self.assertIn("rust-cache connects to elsewhere.invalid", restore(ACTIONS_CACHE_URL="http://elsewhere.invalid/").stderr)
 
     def test_the_only_manifest_is_part_of_the_key(self):
         manifest = Path("Cargo.toml")
