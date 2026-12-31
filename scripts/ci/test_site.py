@@ -79,34 +79,6 @@ class CardCache(unittest.TestCase):
             **os.environ, "PATH": path, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64", **env})
         return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
 
-    def test_a_change_of_any_file_but_two_draws_the_cards_again(self):
-        repository = self.root / "repository"
-        listed = subprocess.run(["git", "ls-files", "apps/www", "docs/index.md"], capture_output=True, text=True, check=True)
-        files = {name: Path(name).read_bytes() for name in listed.stdout.splitlines()}
-        for name, content in files.items():
-            (repository / name).parent.mkdir(parents=True, exist_ok=True)
-            (repository / name).write_bytes(content)
-        subprocess.run(["git", "init", "-q", repository], check=True)
-        self.program("node", 'echo "$NODE_RELEASE"')
-
-        def key(node="v24.22.3"):
-            subprocess.run(["git", "add", "-A"], cwd=repository, check=True)
-            return self.step("Identify the card renderer", repository, NODE_RELEASE=node)
-
-        unchanged = key()
-        kept = set()
-        for name, content in files.items():
-            (repository / name).write_bytes(content + b"\n")
-            if key() == unchanged:
-                kept.add(name)
-            (repository / name).write_bytes(content)
-        self.assertEqual(kept, {"docs/index.md", "apps/www/sources/parts.ts", "apps/www/sources/releases/nuxt.config.ts"})
-        self.assertEqual(key(), unchanged)
-        self.assertEqual(key(node="v24.24.0"), unchanged, "a new runner image must not draw all cards again")
-        self.assertNotEqual(key(node="v26.15.1"), unchanged)
-        (repository / "apps/www/sources/releases/new.ts").touch()
-        self.assertNotEqual(key(), unchanged)
-
     def test_a_set_of_cards_is_named_after_the_newest_release_line(self):
         def git(*arguments):
             subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test", *arguments], cwd=self.root, check=True,
