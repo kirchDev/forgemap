@@ -1242,7 +1242,11 @@ fn check_checkout_names(shell: &str) {
             [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n",
             cd.len() + " team/Gr".len()
         );
-        fs::write(&script, wrapper + &check).unwrap();
+        // Without its cache, Windows PowerShell analyzes every installed module to find
+        // the commands of these two. That takes 20 seconds and more.
+        let modules =
+            "Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility\n";
+        fs::write(&script, [modules, &wrapper, &check].concat()).unwrap();
         let mut command = f.command(shell);
         command.env("PATH", env::join_paths(&path).unwrap()).args([
             "-NoProfile",
