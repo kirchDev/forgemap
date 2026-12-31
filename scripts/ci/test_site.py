@@ -102,7 +102,8 @@ class CardCache(unittest.TestCase):
             (repository / name).write_bytes(content)
         self.assertEqual(kept, {"docs/index.md", "apps/www/sources/parts.ts", "apps/www/sources/releases/nuxt.config.ts"})
         self.assertEqual(key(), unchanged)
-        self.assertNotEqual(key(node="v24.24.0"), unchanged)
+        self.assertEqual(key(node="v24.24.0"), unchanged, "a new runner image must not draw all cards again")
+        self.assertNotEqual(key(node="v26.15.1"), unchanged)
         (repository / "apps/www/sources/releases/new.ts").touch()
         self.assertNotEqual(key(), unchanged)
 
