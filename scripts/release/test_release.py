@@ -15,6 +15,7 @@ import textwrap
 import threading
 import unittest
 import zipfile
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
@@ -25,6 +26,7 @@ import homebrew
 import registry
 from common import ARCHIVES, FILES, RELEASE, SIGNED, TARGETS, sha256
 
+MINISIGN = Path(__file__).resolve().with_name("minisign.sh")
 VERSION = "0.29.0"
 SHA = "a" * 40
 PACKAGE = {
@@ -34,11 +36,12 @@ PACKAGE = {
 }
 
 
-def make_tar(path, files):
+def make_tar(path, files, mode=0o644):
     with tarfile.open(path, "w:gz") as tar:
         for name, content in files:
             item = tarfile.TarInfo(name)
             item.size = len(content)
+            item.mode = mode
             tar.addfile(item, io.BytesIO(content))
 
 
@@ -273,6 +276,30 @@ class NativeTests(Fixture):
         (RELEASE / ARCHIVES["win32-x64"]).unlink()
         with self.assertRaises(ValueError):
             assets.verify_signed(expected)
+
+    def test_only_the_pinned_minisign_reaches_the_path(self):
+        for name, command in [("good", "echo minisign fixture"), ("bad", "touch executed")]:
+            make_tar(Path(name), [("minisign-linux/x86_64/minisign", f"#!/bin/sh\n{command}\n".encode())], 0o755)
+        digest = re.search(r"(?m)^digest=([0-9a-f]{64})$", MINISIGN.read_text())[1]
+        Path("minisign.sh").write_text(MINISIGN.read_text().replace(digest, sha256(Path("good"))))
+        Path("tools").mkdir()
+        # The last curl argument is the output file.
+        Path("tools/curl").write_text('#!/bin/sh\nfor file; do :; done\n[ -z "$ARCHIVE" ] && exit 22\ncp "$ARCHIVE" "$file"\n')
+        Path("tools/sudo").write_text('#!/bin/sh\necho "$@" >> sudo.log\n')
+        for tool in ("curl", "sudo"):
+            Path("tools", tool).chmod(0o755)
+        for archive, status, installed, packages in [
+            ("good", 0, True, False), ("bad", 1, False, False), ("", 0, False, True),
+        ]:
+            Path("path").unlink(missing_ok=True)
+            result = subprocess.run(["bash", "minisign.sh"], capture_output=True, text=True, env=dict(
+                os.environ, PATH=f"{Path('tools').resolve()}:{os.environ['PATH']}", RUNNER_TEMP=os.getcwd(),
+                GITHUB_PATH="path", ARCHIVE=archive))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(Path("path").exists(), installed)
+            self.assertEqual(Path("sudo.log").exists(), packages)
+            self.assertFalse(Path("executed").exists())
+        self.assertEqual(Path("sudo.log").read_text(), "apt-get update\napt-get install -y minisign\n")
 
     def test_draft_retry_uploads_only_missing_and_checks_before_and_after(self):
         for name in SIGNED:
@@ -588,6 +615,73 @@ class RegistryTests(Fixture):
             registry.npm()
             self.assertEqual(len(uploads), 7)
             self.assertEqual(verify.call_count, 3)
+
+    def test_an_interrupted_npm_run_continues_with_the_missing_packages(self):
+        """Lose the runner at each upload, before or after npm accepted it, and rerun the job."""
+        native = {f"@kirchdev/forgemap-{key}" for key in TARGETS}
+
+        class RunnerLost(BaseException):
+            pass
+
+        def release(live, scanning, lost_at=None, accepted=True):
+            seen, lock = [], threading.Lock()
+
+            def pack(_directory, platform, package):
+                return registry.manifest_for(package, platform), Path(platform + ".tgz"), "sha512-" + platform
+
+            def read(_host, path):
+                name = unquote(path.lstrip("/"))
+                return packument(name, live.get(name))
+
+            def upload(args, **kwargs):
+                platform = args[3].stem
+                manifest = registry.manifest_for(PACKAGE, platform)
+                name = manifest["name"]
+                with lock:
+                    seen.append(name)
+                    self.assertFalse(name in live or name in scanning, f"Second upload of {name}")
+                    if name == "forgemap":
+                        self.assertLessEqual(native, live.keys())
+                    entry = dict(manifest, dist={"integrity": "sha512-" + platform})
+                    if len(seen) == lost_at:
+                        if accepted:
+                            scanning[name] = entry
+                        raise RunnerLost
+                    live[name] = entry
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(registry, "verify_signed"), patch.object(registry, "pack", pack), \
+                    patch.object(registry, "read", read), patch("subprocess.run", upload), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                registry.npm()
+            return seen
+
+        for lost_at in range(1, 7):
+            for accepted in (True, False):
+                with self.subTest(lost_at=lost_at, accepted=accepted):
+                    live, scanning = {}, {}
+                    with self.assertRaises(RunnerLost):
+                        release(live, scanning, lost_at, accepted)
+                    self.assertNotIn("forgemap", live)
+                    # The operator reruns the job once npm serves the accepted package.
+                    live.update(scanning)
+                    missing = (native | {"forgemap"}) - live.keys()
+                    self.assertCountEqual(release(live, {}), missing)
+                    self.assertEqual(live.keys(), native | {"forgemap"})
+                    self.assertEqual(release(live, {}), [])
+
+        # Above, the other uploads still finish. A lost machine can leave any of the platforms open.
+        published = {}
+        release(published, {})
+        for size in range(len(native) + 1):
+            for visible in combinations(sorted(native), size):
+                with self.subTest(visible=visible):
+                    live = {name: published[name] for name in visible}
+                    *platforms, last = release(live, {})
+                    self.assertCountEqual(platforms, native - set(visible))
+                    self.assertEqual(last, "forgemap")
+                    self.assertEqual(live, published)
+                    self.assertEqual(release(live, {}), [])
 
     def test_accepted_upload_outlasts_the_npm_scan(self):
         manifest = registry.manifest_for(PACKAGE, "linux-arm64")

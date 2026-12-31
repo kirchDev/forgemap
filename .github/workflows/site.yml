@@ -78,22 +78,19 @@ jobs:
             echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        if: steps.source.outputs.commit != ''
-        with:
-          package_json_file: apps/www/package.json
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.source.outputs.commit != ''
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-          cache-dependency-path: apps/www/pnpm-lock.yaml
+          package-manager-cache: false
 
+      # No store cache: 283 MB take longer to restore than the packages to download.
       - name: Install dependencies
         if: steps.source.outputs.commit != ''
         working-directory: apps/www
-        run: pnpm install --frozen-lockfile
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
 
       # The site's Git tree covers the lockfile, templates, fonts, app settings
       # and public logos. nuxt-og-image keys each card by its own content and
@@ -185,19 +182,17 @@ jobs:
           ref: ${{ needs.build.outputs.commit }}
           persist-credentials: false
 
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: apps/www/package.json
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
-          cache: pnpm
-          cache-dependency-path: apps/www/pnpm-lock.yaml
+          package-manager-cache: false
 
-      - name: Install dependencies
+      # The build is done, so only the development dependencies are needed here.
+      - name: Install Wrangler
         working-directory: apps/www
-        run: pnpm install --frozen-lockfile
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile --dev
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
