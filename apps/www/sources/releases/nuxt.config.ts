@@ -27,10 +27,21 @@ const [discovered] = resolveLatestRefs([
 // v0.10.0 was the first tag with a docs/ tree. Earlier tags have no pages
 // to publish, and an empty collection fails duxt's site checks.
 const { releases, refs = [], releaseAliases = {}, ...source } = discovered!;
-const publishableRefs = refs.filter(
+const lines = refs.filter(
   (ref) => !refIsTag(ref) || !/^v0\.[0-9]\./.test(refName(ref))
 );
-const [current] = publishableRefs;
+const [current] = lines;
+
+// A pull request checks the lines side by side: 'releases 2/4' builds every
+// fourth minor version. Each part keeps the newest release, because the pages of
+// the other lines link to it, and `main` takes the place it leaves free.
+const [, part = 1, parts = 1] = process.env
+  .DOCS_SOURCE!.split(/[ /]/)
+  .map(Number);
+const publishableRefs = lines.filter((ref) => {
+  const [, minor] = refName(refIsTag(ref) ? ref : current!).split('.');
+  return ref === current || !((Number(minor) - part) % parts);
+});
 const publishedAliases = Object.fromEntries(
   publishableRefs.filter(refIsTag).map((ref) => {
     const tag = refName(ref);

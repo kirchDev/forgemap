@@ -4,7 +4,7 @@ import { defineNuxtConfig } from 'nuxt/config';
 // What the site publishes: the release lines when DOCS_SOURCE=releases, the
 // pages of this checkout otherwise. A layer each, because Content reads the
 // sources at build time and the browser reads the same file without `process`.
-const released = process.env.DOCS_SOURCE === 'releases';
+const released = /^releases( |$)/.test(process.env.DOCS_SOURCE ?? '');
 const sources = released ? './sources/releases' : './sources/checkout';
 
 // Every icon is put into the site, and `provider: 'none'` below forbids asking for
