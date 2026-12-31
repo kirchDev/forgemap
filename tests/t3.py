@@ -66,7 +66,8 @@ case "$*" in
             [ -f "$file" ] || continue
             id=${file##*/}
             [ -z "$UUIDS" ] || id=${id#project-}
-            path=$(cat "$file")
+            # This runs for every project. Unlike `cat`, `read` starts no process.
+            IFS= read -r path < "$file"
             if [ "$5" = "$id" ] || [ "$5" = "$path" ]; then
                 if [ -n "$PRECHECK" ] && [ -d "$path" ]; then
                     case "$path:$5" in
@@ -121,7 +122,7 @@ case "$*" in
         echo "Added project $id (example) at $3.";;
     "project remove "*)
         [ "$#" = 3 ] && [ -f "$HOME/project-$3" ] || exit 2
-        path=$(cat "$HOME/project-$3")
+        IFS= read -r path < "$HOME/project-$3"
         [ ! -e "$path" ] && [ -d "$(parent_of "$path")" ] || exit 3
         [ -z "$(ls -A)" ] && [ "$PWD" != "$HOME" ] || exit 4
         case "$REPLY" in
@@ -563,7 +564,7 @@ exec /usr/bin/git "$@"
                 self.intercept_checkout('[ -f "$HOME/pair" ]', 'while [ ! -f "$HOME/resume" ]; do sleep 0.05; done')
                 pending = pool.submit(self.cli, *args, "--yes", "--format=json")
                 try:
-                    for _ in range(200):
+                    for _ in range(1200):
                         if (self.home / "triggered").is_file() or pending.done():
                             break
                         time.sleep(0.05)
@@ -635,9 +636,13 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.removals(), [], out.stderr)
         self.assertEqual(self.receipts.read_bytes(), before)
 
-    def test_post_delete_changes_and_failed_probes_keep_projects(self):
-        cases = ("archive", "thread", "warning", "malformed", "moved", "reused", "stopped",
-                 "changed", "parent", "receipt")
+    def test_failed_probes_keep_projects(self):
+        self.check_kept_projects("archive", "thread", "warning", "malformed", "moved")
+
+    def test_post_delete_changes_keep_projects(self):
+        self.check_kept_projects("reused", "stopped", "changed", "parent", "receipt")
+
+    def check_kept_projects(self, *cases):
         repos = self.removal_checkouts(*cases)
         for case, path in zip(cases, repos):
             with self.subTest(case=case):
@@ -686,7 +691,12 @@ exec /usr/bin/git "$@"
         self.check_launch_failure(lambda program: program.chmod(0o600), "cannot start t3")
 
     def test_refused_or_unclear_removal_never_retries_or_forgets(self):
-        cases = ("subagent", "wrong", "odd", "transport", "live", "slow")
+        self.check_failed_removals("subagent", "wrong", "odd", "transport")
+
+    def test_unfinished_removal_never_retries_or_forgets(self):
+        self.check_failed_removals("live", "slow")
+
+    def check_failed_removals(self, *cases):
         repos = self.removal_checkouts(*cases)
         before = self.receipts.read_bytes()
         for case, path in zip(cases, repos):
@@ -711,8 +721,13 @@ exec /usr/bin/git "$@"
         self.assertIn(project, out.stderr)
         self.assertEqual(self.removals(), [], out.stderr)
 
-    def test_ambiguous_coverage_identity_and_environment_retain_projects(self):
-        cases = ("ancestor", "replacement", "unavailable", "different", "relative", "duplicate", "badid")
+    def test_ambiguous_coverage_and_environment_retain_projects(self):
+        self.check_retained_projects("ancestor", "unavailable", "different", "relative")
+
+    def test_ambiguous_identity_retains_projects(self):
+        self.check_retained_projects("replacement", "duplicate", "badid")
+
+    def check_retained_projects(self, *cases):
         repos = self.removal_checkouts(*cases)
         for case, path in zip(cases, repos):
             with self.subTest(case=case):

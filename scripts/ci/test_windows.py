@@ -1,14 +1,18 @@
 """Offline Windows shard contracts. Run from the repository root with Python 3.13."""
 
 import ast
+import base64
 import contextlib
 import json
 import math
 import os
+import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +21,19 @@ from windows_inventory import inventory, rust_tests
 
 HERE = Path(__file__).resolve().parent
 RUNNER = runpy.run_path(str(HERE / "windows-run.py"))
+WORKFLOWS = HERE.parents[1] / ".github/workflows"
+
+
+def workflow_step(name, commands="", workflow="ci.yml", **env):
+    """Run the shell code of a CI step in the current directory, after stand-ins for its commands."""
+    _, step = (WORKFLOWS / workflow).read_text(encoding="utf-8").split(f"name: {name}\n")
+    script = textwrap.dedent(re.search(r"\n +run: \|\n((?: {10}.*\n)+)", step)[1])
+    return subprocess.run(["bash", "-eo", "pipefail", "-c", f"{commands}\n{script}"],
+                          env={**os.environ, **env}, capture_output=True, text=True)
+
+
+def unpack_archive(digest):
+    return workflow_step("Verify the archive before unpacking it", CI_DIGEST=digest)
 
 
 class WindowsTests(unittest.TestCase):
@@ -32,6 +49,9 @@ class WindowsTests(unittest.TestCase):
         self.assertCountEqual(cases, inventory().keys())
         self.assertCountEqual(cases, timings.keys())
         self.assertTrue(all(math.isfinite(seconds) and seconds > 0 for seconds in timings.values()))
+        # A name without a test means that a case got lost or has another name now.
+        planner = runpy.run_path(str(HERE / "windows-plan.py"))
+        self.assertEqual(planner["SECONDS"].keys() - timings.keys(), set())
 
         # Check declarations independently of discovery on the planner's OS.
         declared = []
@@ -128,12 +148,14 @@ class WindowsTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 RUNNER["build"](["deletion"])
 
-    def test_prepare_produces_the_only_bundle_accepted_by_the_shards(self):
+    @contextlib.contextmanager
+    def prepared(self):
+        """Build the archive with stand-ins for the compilers in a temporary workspace."""
+        targets = ("collection", "deletion", "windows")
         with (tempfile.TemporaryDirectory() as td, contextlib.chdir(td),
               patch.dict(os.environ, GITHUB_REPOSITORY="a/b", GITHUB_RUN_ID="42", GITHUB_SHA="a" * 40,
                          GITHUB_OUTPUT="out"), patch("subprocess.check_output",
-                         return_value="Git/mingw64/libexec/git-core")):
-            targets = ("collection", "deletion", "windows")
+                         return_value="Git/mingw64/libexec/git-core") as git):
             shell = Path("Git/usr/bin/sh.exe")
             shell.parent.mkdir(parents=True)
             shell.touch()
@@ -146,6 +168,9 @@ class WindowsTests(unittest.TestCase):
             (debug / "forgemap.exe").write_text("cli")
             for name in targets:
                 (debug / name).write_text(name)
+            for source in ("scripts/ci/windows-run.py", "scripts/ci/windows_inventory.py", "tests/shim/mod.rs"):
+                Path(source).parent.mkdir(parents=True, exist_ok=True)
+                Path(source).write_text(source)
 
             def compile_target(args, **kwargs):
                 if args[0] == "cargo":
@@ -161,51 +186,117 @@ class WindowsTests(unittest.TestCase):
             with patch("subprocess.run", side_effect=compile_target):
                 RUNNER["prepare"]()
             self.assertEqual((cached / "forgemap.exe").read_text(), "stale")
-            (debug / "forgemap.exe").unlink()
             key, digest = Path("out").read_text().strip().split("=")
             self.assertEqual(key, "digest")
-            binaries = RUNNER["unpack"](digest)
-            self.assertEqual((debug / "forgemap.exe").read_text(), "cli")
-            self.assertEqual((RUNNER["BUNDLE"] / "launcher.exe").read_text(), "shim")
-            self.assertEqual([Path(binaries[t]).read_text() for t in targets], list(targets))
+            # A group starts with the archive in an empty workspace.
+            archive = RUNNER["ARCHIVE"].read_bytes()
+            for path in ("dist", "target", "scripts", "tests"):
+                shutil.rmtree(path)
+            RUNNER["ARCHIVE"].parent.mkdir()
+            RUNNER["ARCHIVE"].write_bytes(archive)
+            yield digest, git
 
-    def test_bundle_requires_the_same_run_revision_workspace_git_and_every_file(self):
-        with (tempfile.TemporaryDirectory() as td, contextlib.chdir(td),
-              patch.dict(os.environ, GITHUB_REPOSITORY="a/b", GITHUB_RUN_ID="42", GITHUB_SHA="a" * 40),
-              patch("subprocess.check_output", return_value="C:/Git/bin") as git):
-            bundle = RUNNER["BUNDLE"]
-            bundle.mkdir(parents=True)
-            for name in ("collection", "deletion", "windows", "launcher", "forgemap"):
-                (bundle / f"{name}.exe").write_text(name)
-            digest = RUNNER["bundle_digest"]()
+    def test_a_group_unpacks_everything_it_runs_from_the_archive_of_its_build(self):
+        with self.prepared() as (digest, _):
+            step = unpack_archive(digest)
+            self.assertEqual(step.returncode, 0, step.stderr)
+            for source in ("scripts/ci/windows-run.py", "scripts/ci/windows_inventory.py", "tests/shim/mod.rs"):
+                self.assertEqual(Path(source).read_text(), source)
+            binaries = RUNNER["unpack"]()
+            self.assertEqual(Path("target/debug/forgemap.exe").read_text(), "cli")
+            self.assertEqual((RUNNER["BUNDLE"] / "launcher.exe").read_text(), "shim")
+            self.assertEqual({t: Path(b).read_text() for t, b in binaries.items()},
+                             {t: t for t in ("collection", "deletion", "windows")})
+            self.assertFalse(list(RUNNER["BUNDLE"].glob("*.pdb")))
+
+    def test_a_wrong_digest_or_a_damaged_archive_stops_before_anything_is_unpacked(self):
+        with self.prepared() as (digest, _):
+            archive = RUNNER["ARCHIVE"].read_bytes()
+            damaged = bytearray(archive)
+            damaged[len(archive) // 2] ^= 1
+            for expected, content in (("", archive), ("0" * 64, archive), (digest[:-1], archive),
+                                      (digest, bytes(damaged)), (digest, archive[:-512]), (digest, None)):
+                RUNNER["ARCHIVE"].unlink(missing_ok=True)
+                if content is not None:
+                    RUNNER["ARCHIVE"].write_bytes(content)
+                self.assertNotEqual(unpack_archive(expected).returncode, 0)
+                self.assertFalse(any(Path(p).exists() for p in ("scripts", "tests", "dist/windows-fixtures")))
+
+    def test_a_group_requires_the_run_revision_workspace_and_git_of_the_build(self):
+        with self.prepared() as (digest, git):
+            self.assertEqual(unpack_archive(digest).returncode, 0)
             for key in ("GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_REPOSITORY"):
                 with patch.dict(os.environ, {key: "changed"}), self.assertRaises(ValueError):
-                    RUNNER["unpack"](digest)
+                    RUNNER["unpack"]()
             with patch.object(Path, "cwd", return_value=Path("elsewhere")), self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
+                RUNNER["unpack"]()
             git.return_value = "C:/Other/bin"
             with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
-            git.return_value = "C:/Git/bin"
-            for invalid in ("", None, "unknown"):
-                with self.assertRaises(ValueError):
-                    RUNNER["unpack"](invalid)
+                RUNNER["unpack"]()
             self.assertFalse(Path("target/debug/forgemap.exe").exists())
-            binaries = RUNNER["unpack"](digest)
-            self.assertCountEqual(binaries, ["collection", "deletion", "windows"])
-            self.assertEqual(Path("target/debug/forgemap.exe").read_text(), "forgemap")
-            extra = bundle / "extra"
-            extra.touch()
-            with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
-            extra.unlink()
-            file = bundle / "windows.exe"
-            file.write_text("changed")
-            with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
-            file.unlink()
-            with self.assertRaises(ValueError):
-                RUNNER["unpack"](digest)
+            git.return_value = "Git/mingw64/libexec/git-core"
+            self.assertCountEqual(RUNNER["unpack"](), ["collection", "deletion", "windows"])
+
+    def test_the_checkout_holds_the_tested_revision_and_its_parent_but_no_token(self):
+        with tempfile.TemporaryDirectory() as td, contextlib.chdir(td), patch.dict(
+                os.environ, {"PATH": os.environ["PATH"], "HOME": td, "GIT_CONFIG_NOSYSTEM": "1"}, clear=True):
+            def git(*args, cwd="server/a/b"):
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+            # The only hook in this home keeps what a checkout passes on to filters and hooks.
+            Path(".gitconfig").write_text(f"[user]\nname = ci\nemail = ci@localhost\n[core]\nhooksPath = {td}/hooks\n")
+            Path("hooks").mkdir()
+            Path("hooks/post-checkout").write_text("#!/bin/sh\nenv > .git/environment\n")
+            Path("hooks/post-checkout").chmod(0o755)
+            Path("server/a/b").mkdir(parents=True)
+            git("init", "-q")
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            revisions = []
+            for number in range(4):
+                Path("server/a/b/file").write_text(str(number))
+                git("add", "file")
+                git("commit", "-qm", "ci")
+                revisions.append(git("rev-parse", "HEAD"))
+
+            def checkout(name, sha, failures=0, step="Check out the revision", workflow="ci.yml"):
+                Path(name).mkdir()
+                # Count the attempts and let the first ones fail like a network error.
+                stub = f"""cd {name}
+                    sleep() {{ echo "pause $1"; }}
+                    git() {{
+                      if [[ $1 == fetch ]]; then
+                        echo x >> ../{name}.attempts
+                        (( $(wc -l < ../{name}.attempts) > {failures} )) || return 128
+                        [[ $(command git config --get-urlmatch http.extraheader "$GITHUB_SERVER_URL/a/b") ]] || return 1
+                      fi
+                      command git "$@"
+                    }}"""
+                return workflow_step(step, stub, workflow, TOKEN="secret-token", RUNNER_TEMP="D:\\a\\_temp",
+                                     GITHUB_SERVER_URL=f"file://{td}/server", GITHUB_REPOSITORY="a/b",
+                                     GITHUB_SHA=sha, GITHUB_ENV=f"{td}/{name}.env")
+
+            # Not the newest commit: a push during the run must not change what is tested.
+            # The native build counts all commits for its version. The others need the parent.
+            for name, failures, commits, *step in (("first", 0, 2), ("retried", 2, 2), (
+                    "native", 1, 3, "Check out the revision on Windows", "binaries.yml")):
+                step = checkout(name, revisions[2], failures, *step)
+                self.assertEqual(step.returncode, 0, step.stderr)
+                self.assertEqual(step.stdout.count("pause"), failures)
+                self.assertEqual(git("rev-list", "HEAD", cwd=name).split(), revisions[2::-1][:commits])
+                self.assertEqual(Path(name, "file").read_text(), "2")
+                self.assertEqual(git("status", "--porcelain", cwd=name), "")
+                if commits == 2:
+                    self.assertEqual(Path(name + ".env").read_text(), "CARGO_HOME=D:\\a\\_temp\\cargo\n")
+                self.assertIn(f"GITHUB_SHA={revisions[2]}\n", Path(name, ".git/environment").read_text())
+                secrets = ("secret-token", base64.b64encode(b"x-access-token:secret-token").decode())
+                for file in Path(name).rglob("*"):
+                    if file.is_file():
+                        self.assertFalse(any(secret.encode() in file.read_bytes() for secret in secrets), file)
+            for name, sha, failures in (("offline", revisions[2], 3), ("unknown", "0" * 40, 0)):
+                step = checkout(name, sha, failures)
+                self.assertNotEqual(step.returncode, 0)
+                self.assertEqual(Path(name + ".attempts").read_text().count("x"), 3)
+                self.assertFalse(Path(name, "file").exists() or Path(name + ".env").exists())
 
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}

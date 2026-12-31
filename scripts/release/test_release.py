@@ -6,13 +6,16 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import threading
 import unittest
 import zipfile
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
@@ -23,6 +26,7 @@ import homebrew
 import registry
 from common import ARCHIVES, FILES, RELEASE, SIGNED, TARGETS, sha256
 
+MINISIGN = Path(__file__).resolve().with_name("minisign.sh")
 VERSION = "0.29.0"
 SHA = "a" * 40
 PACKAGE = {
@@ -32,11 +36,12 @@ PACKAGE = {
 }
 
 
-def make_tar(path, files):
+def make_tar(path, files, mode=0o644):
     with tarfile.open(path, "w:gz") as tar:
         for name, content in files:
             item = tarfile.TarInfo(name)
             item.size = len(content)
+            item.mode = mode
             tar.addfile(item, io.BytesIO(content))
 
 
@@ -90,6 +95,38 @@ class NativeTests(Fixture):
                 common.check_source()
             file.write_text(source)
 
+    def test_only_a_raised_version_starts_the_builds(self):
+        subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+
+        def merge(version):
+            Path("package.json").write_text(json.dumps(dict(PACKAGE, version=version)))
+            subprocess.run(["git", "add", "package.json"], check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false",
+                            "commit", "-q", "--allow-empty", "-m", str(version)], check=True)
+            Path("output").unlink(missing_ok=True)
+            common.new_version()
+            return Path("output").read_text() if Path("output").exists() else ""
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            merge("0.9.0")
+        for version, tag in [("0.9.0", ""), ("0.10.0", "tag=v0.10.0\n"), ("0.10.0", ""), ("0.9.9", ""),
+                             ("1.0.0-rc.1", "tag=v1.0.0-rc.1\n"), ("1.0.0", "tag=v1.0.0\n")]:
+            self.assertEqual(merge(version), tag)
+        # An unreadable version fails the job instead of silently skipping the builds.
+        for version in ("latest", None):
+            with self.assertRaises((ValueError, AttributeError)):
+                merge(version)
+
+    def test_preflight_requires_builds_of_the_drafted_version(self):
+        with patch.object(common, "check_source") as check:
+            for building in ("", "v0.28.0"):
+                with patch.dict(os.environ, BUILD_TAG=building), self.assertRaises(ValueError):
+                    common.preflight()
+            check.assert_not_called()
+            with patch.dict(os.environ, BUILD_TAG=os.environ["TAG"]):
+                common.preflight()
+            check.assert_called_once()
+
     def test_version_order_and_invalid_inputs(self):
         self.assertLess(common.version_key("0.9.9"), common.version_key("0.10.0"))
         self.assertLess(common.version_key("1.0.0-rc.2"), common.version_key("1.0.0-rc.11"))
@@ -130,6 +167,17 @@ class NativeTests(Fixture):
                     assets, "api", side_effect=map(json.dumps, data)):
                 self.assertEqual([x["id"] for x in assets.select_binaries().values()],
                                  [1, 2, 3, 4, 5])
+        # One job was rerun alone. Whichever attempt the version job reports,
+        # four archives of the first and one of the second are no build set.
+        for i, late in enumerate(rebuilt):
+            mixed = items[:i] + [late] + items[i + 1:]
+            with self.assertRaisesRegex(ValueError, "Mixed builds"):
+                select(mixed)
+            data = [attempt(2), {"total_count": len(mixed), "artifacts": mixed}]
+            with patch.dict(os.environ, BUILD_ATTEMPT="2"), patch.object(
+                    assets, "api", side_effect=map(json.dumps, data)), \
+                    self.assertRaisesRegex(ValueError, "exactly five"):
+                assets.select_binaries()
         for entries in [items[:-1], items + items[:1], items + [dict(items[0], name="binary-other")],
                         items[:-1] + [dict(items[-1], expired=True)],
                         items[:-1] + [dict(items[-1], workflow_run=dict(source, head_sha="b" * 40))],
@@ -229,6 +277,30 @@ class NativeTests(Fixture):
         with self.assertRaises(ValueError):
             assets.verify_signed(expected)
 
+    def test_only_the_pinned_minisign_reaches_the_path(self):
+        for name, command in [("good", "echo minisign fixture"), ("bad", "touch executed")]:
+            make_tar(Path(name), [("minisign-linux/x86_64/minisign", f"#!/bin/sh\n{command}\n".encode())], 0o755)
+        digest = re.search(r"(?m)^digest=([0-9a-f]{64})$", MINISIGN.read_text())[1]
+        Path("minisign.sh").write_text(MINISIGN.read_text().replace(digest, sha256(Path("good"))))
+        Path("tools").mkdir()
+        # The last curl argument is the output file.
+        Path("tools/curl").write_text('#!/bin/sh\nfor file; do :; done\n[ -z "$ARCHIVE" ] && exit 22\ncp "$ARCHIVE" "$file"\n')
+        Path("tools/sudo").write_text('#!/bin/sh\necho "$@" >> sudo.log\n')
+        for tool in ("curl", "sudo"):
+            Path("tools", tool).chmod(0o755)
+        for archive, status, installed, packages in [
+            ("good", 0, True, False), ("bad", 1, False, False), ("", 0, False, True),
+        ]:
+            Path("path").unlink(missing_ok=True)
+            result = subprocess.run(["bash", "minisign.sh"], capture_output=True, text=True, env=dict(
+                os.environ, PATH=f"{Path('tools').resolve()}:{os.environ['PATH']}", RUNNER_TEMP=os.getcwd(),
+                GITHUB_PATH="path", ARCHIVE=archive))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(Path("path").exists(), installed)
+            self.assertEqual(Path("sudo.log").exists(), packages)
+            self.assertFalse(Path("executed").exists())
+        self.assertEqual(Path("sudo.log").read_text(), "apt-get update\napt-get install -y minisign\n")
+
     def test_draft_retry_uploads_only_missing_and_checks_before_and_after(self):
         for name in SIGNED:
             (RELEASE / (name + ".sig")).write_text("fixture")
@@ -321,6 +393,38 @@ def packument(name, entry=None, latest=None):
         versions[entry["version"]] = entry
     return json.dumps({"name": name, "versions": versions,
                        "dist-tags": {"latest": latest or (entry or old)["version"]}}).encode()
+
+
+class DeliveryTests(unittest.TestCase):
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+
+    def delivered(self, failed="", building="v1.0.0"):
+        """Follow the jobs of the workflow. Without a status function in its `if`,
+        GitHub skips a job unless everything it needs has succeeded."""
+        conditions = {"": True, "github.ref_name == 'main'": True, "needs.release.outputs.tag-name != ''": True,
+                      "needs.version.outputs.tag != ''": building != ""}
+        jobs = self.workflow.read_text().partition("\njobs:\n")[2]
+        results = {}
+        for name, body in re.findall(r"(?m)^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", jobs):
+            fields = dict(re.findall(r"(?m)^    ([a-z]+): (.+)", body))
+            if name == "delivered":
+                break
+            runs = conditions[fields.get("if", "")] and all(
+                results[job] == "success" for job in re.findall(r"[a-z-]+", fields.get("needs", "")))
+            results[name] = "skipped" if not runs else "failure" if name == failed else "success"
+        self.assertEqual(fields["if"], "${{ !cancelled() && needs.release.outputs.tag-name != '' }}")
+        env = {key: results[job] for key, job in re.findall(r"([A-Z]+): \$\{\{ needs\.([a-z-]+)\.result", body)}
+        script = textwrap.dedent(body.partition("run: |\n")[2])
+        return subprocess.run(["bash", "-e"], input=script, text=True, env=dict(
+            env, PATH=os.environ["PATH"], GITHUB_STEP_SUMMARY="/dev/null")).returncode == 0
+
+    def test_only_a_complete_release_ends_green(self):
+        self.assertTrue(self.delivered())
+        for job in ("version", "preflight", "binaries", "prepare-crate", "assets", "crate", "npm", "homebrew"):
+            with self.subTest(job):
+                self.assertFalse(self.delivered(failed=job))
+        # The version job found no new version, although bumpthis drafted one.
+        self.assertFalse(self.delivered(building=""))
 
 
 class RegistryTests(Fixture):
@@ -511,6 +615,120 @@ class RegistryTests(Fixture):
             registry.npm()
             self.assertEqual(len(uploads), 7)
             self.assertEqual(verify.call_count, 3)
+
+    def test_an_interrupted_npm_run_continues_with_the_missing_packages(self):
+        """Lose the runner at each upload, before or after npm accepted it, and rerun the job."""
+        native = {f"@kirchdev/forgemap-{key}" for key in TARGETS}
+
+        class RunnerLost(BaseException):
+            pass
+
+        def release(live, scanning, lost_at=None, accepted=True):
+            seen, lock = [], threading.Lock()
+
+            def pack(_directory, platform, package):
+                return registry.manifest_for(package, platform), Path(platform + ".tgz"), "sha512-" + platform
+
+            def read(_host, path):
+                name = unquote(path.lstrip("/"))
+                return packument(name, live.get(name))
+
+            def upload(args, **kwargs):
+                platform = args[3].stem
+                manifest = registry.manifest_for(PACKAGE, platform)
+                name = manifest["name"]
+                with lock:
+                    seen.append(name)
+                    self.assertFalse(name in live or name in scanning, f"Second upload of {name}")
+                    if name == "forgemap":
+                        self.assertLessEqual(native, live.keys())
+                    entry = dict(manifest, dist={"integrity": "sha512-" + platform})
+                    if len(seen) == lost_at:
+                        if accepted:
+                            scanning[name] = entry
+                        raise RunnerLost
+                    live[name] = entry
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(registry, "verify_signed"), patch.object(registry, "pack", pack), \
+                    patch.object(registry, "read", read), patch("subprocess.run", upload), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                registry.npm()
+            return seen
+
+        for lost_at in range(1, 7):
+            for accepted in (True, False):
+                with self.subTest(lost_at=lost_at, accepted=accepted):
+                    live, scanning = {}, {}
+                    with self.assertRaises(RunnerLost):
+                        release(live, scanning, lost_at, accepted)
+                    self.assertNotIn("forgemap", live)
+                    # The operator reruns the job once npm serves the accepted package.
+                    live.update(scanning)
+                    missing = (native | {"forgemap"}) - live.keys()
+                    self.assertCountEqual(release(live, {}), missing)
+                    self.assertEqual(live.keys(), native | {"forgemap"})
+                    self.assertEqual(release(live, {}), [])
+
+        # Above, the other uploads still finish. A lost machine can leave any of the platforms open.
+        published = {}
+        release(published, {})
+        for size in range(len(native) + 1):
+            for visible in combinations(sorted(native), size):
+                with self.subTest(visible=visible):
+                    live = {name: published[name] for name in visible}
+                    *platforms, last = release(live, {})
+                    self.assertCountEqual(platforms, native - set(visible))
+                    self.assertEqual(last, "forgemap")
+                    self.assertEqual(live, published)
+                    self.assertEqual(release(live, {}), [])
+
+    def test_accepted_upload_outlasts_the_npm_scan(self):
+        manifest = registry.manifest_for(PACKAGE, "linux-arm64")
+        staged = (manifest, Path("/test/archive.tgz"), "sha512-test")
+        never, failed = float("inf"), subprocess.CalledProcessError
+        # The fastest, a usual and the slowest scan of past releases, also with a
+        # slow registry. A failed upload keeps the short read-back, or a real
+        # error would stay hidden. A conflicting version stops at once.
+        for scan, read, status, state, error, longest in [
+            (75, 0, 0, "verified", None, 80), (128, 1, 0, "verified", None, 135),
+            (853, 0, 0, "verified", None, 858), (853, 10, 0, "verified", None, 878),
+            (never, 0, 0, "", ValueError, 1800), (never, 1, 0, "", ValueError, 1801),
+            (never, 10, 0, "", ValueError, 1810), (never, 700, 0, "", ValueError, 2500),
+            (75, 1, 0, "conflict", ValueError, 82), (never, 0, 1, "", ValueError, 30),
+            (75, 0, 1, "verified", ValueError, 30), (10, 0, 1, "verified", failed, 15),
+        ]:
+            clock, reads, uploads = [0], [], []
+
+            def sleep(seconds):
+                clock[0] += seconds
+
+            def upload(*args, **kwargs):
+                uploads.append(clock[0])
+                return subprocess.CompletedProcess(["fixture"], status)
+
+            def inspect(*args):
+                reads.append(clock[0])
+                clock[0] += read
+                if not uploads or clock[0] - uploads[0] < scan:
+                    return "missing"
+                if state == "conflict":
+                    raise ValueError("Conflicting archive")
+                return state
+
+            with self.subTest(scan=scan, read=read, status=status), patch("time.sleep", sleep), \
+                    patch("time.monotonic", lambda: clock[0]), \
+                    patch.object(registry, "pack", return_value=staged), \
+                    patch.object(registry, "inspect_npm", inspect), \
+                    patch("subprocess.run", upload), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(error) if error else contextlib.nullcontext():
+                    registry.publish_npm(None, "linux-arm64", PACKAGE)
+                self.assertEqual(len(uploads), 1)
+                waited = clock[0] - uploads[0]
+                self.assertLessEqual(waited, longest)
+                self.assertLess(reads[-1] - uploads[0], registry.SCAN)
+                if status == 0:
+                    self.assertGreaterEqual(waited, min(scan, registry.SCAN - read - 5))
 
     def test_failed_upload_is_checked_but_never_repeated_or_hidden(self):
         manifest = registry.manifest_for(PACKAGE, "win32-x64")

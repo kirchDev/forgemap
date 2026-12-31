@@ -34,12 +34,18 @@ if WINDOWS:
     # Shell scripts must not get Windows line endings.
     Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
 
-# The shell of Git for Windows has paths of its own. Show those that forgemap sees.
-TOOL_PATHS = """[ -z "$HOME" ] || HOME=$(cygpath -m "$HOME")
+# The shell of Git for Windows has paths of its own. Show those that forgemap sees. The
+# launcher passes them, and the script only asks for them if a shell starts it.
+TOOL_PATHS = """[ -z "$HOME" ] || HOME=${FIXTURE_HOME:-$(cygpath -m "$HOME")}
 pwd() { builtin pwd -W; }
-PWD=$(pwd)
+PWD=${FIXTURE_PWD:-$(pwd)}
+unset FIXTURE_HOME FIXTURE_PWD
 """ if WINDOWS else ""
 PWD = 'pwd() { cygpath -w "$PWD"; }\n' if WINDOWS else ""
+# To find a command, PowerShell reads every manifest in its module path. CI images
+# install dozens of modules there. Its own modules are enough for these scripts.
+MODULES = '$env:PSModulePath = "$PSHOME/Modules"\n'
+SETUP = {"bash": PWD, "powershell": MODULES}
 
 
 def allocated(path):
@@ -142,6 +148,15 @@ class Fixture(unittest.TestCase):
         )
         self.assertEqual(out.returncode, code, (args, out.stdout, out.stderr))
         return out
+
+    def screen(self, master):
+        """All that programs wrote to a terminal, once its other end is closed."""
+        text = b""
+        # One read can return only a part. Linux reports the end as an error, macOS as no data.
+        with contextlib.suppress(OSError):
+            while part := os.read(master, 65536):
+                text += part
+        return text
 
     def tool(self, name, body):
         path = self.tools / name
@@ -1039,7 +1054,7 @@ fi""")
                 wrapper = self.cli("shell-init", shell, "--name", "fm").stdout
                 invocation = "fm cd team/project --format=json"
                 if shell == "powershell":
-                    args = [exe, "-NoProfile", "-Command", wrapper + "\n" + invocation + "\n(Get-Location).Path"]
+                    args = [exe, "-NoProfile", "-Command", MODULES + wrapper + "\n" + invocation + "\n(Get-Location).Path"]
                 else:
                     args = [exe, "-c", PWD + wrapper + "\n" + invocation + "\npwd"]
                 out = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
@@ -1388,82 +1403,87 @@ fi""")
         remove_tree(admin)
         self.assertEqual(self.cli("list").stdout.splitlines(), [str(main), str(relative)])
 
-    def test_an_unusable_project_does_not_hide_its_worktrees(self):
-        def bare(main):
-            self.git(main, "config", "core.bare", "true")
+    def check_unusable_project(self, damage, detected=True):
+        main, trees, other, stray = self.worktree_layout()
+        damage(main, trees)
+        # With a broken config, Git cannot list the worktrees from anywhere.
+        if not detected:
+            del trees["inner"]
+        linked = {str(path) for path in trees.values()}
+        docs = str(trees["docs"])
+        # The scan stops at a repository, so it never had the inner worktree.
+        scanned = {str(main), docs, str(trees["fix"]), str(other), str(stray)}
 
-        def worktree_config(main):
+        expected = scanned if detected else {str(main), str(other), str(stray)}
+        self.assertEqual(set(self.cli("list").stdout.splitlines()), expected)
+        rows = json.loads(self.cli("list", "--format=json").stdout)
+        self.assertEqual({r["localPath"] for r in rows}, expected)
+        tree = self.cli("list", "--format=pretty").stdout
+        self.assertIn(f"app  {main}  +{1 if detected else 3} worktree", tree)
+        self.assertEqual(f"app-docs  {docs}  worktree of github:team/app\n" in tree, detected)
+
+        (trees["docs"] / "change").write_text("dirty")
+        rows = json.loads(self.cli("status", "--no-cache", "--format=json", code=1).stdout)
+        self.assertEqual(len(rows), len(scanned))
+        self.assertEqual({r["localPath"] for r in rows}, scanned)
+        self.assertEqual([r["localPath"] for r in rows if r["error"]], [str(main)])
+        tree = self.cli("status", "--no-cache", code=1).stdout
+        self.assertRegex(tree, r"─app  git .* failed in .*  \+1 worktree\n")
+        self.assertRegex(tree, r"─app-docs  .*●.*  worktree of github:team/app\n")
+
+        rows = json.loads(self.cli("status", "--worktrees", "--format=json", code=1).stdout)
+        self.assertEqual(sorted(r["localPath"] for r in rows),
+                         sorted([str(main), *linked, str(other), str(stray)]))
+        self.assertEqual([r["localPath"] for r in rows if r["error"]], [str(main)])
+        rows = self.lines_of(self.cli("status", "--worktrees", code=1).stdout)
+        level = {text.split("  ")[0]: indent for indent, text in rows}
+        self.assertGreater(level["app-docs"], level["app"])
+
+        out = self.cli("list", "--worktrees", code=1)
+        usable = sorted([*linked, str(other), str(stray)])
+        self.assertEqual(sorted(out.stdout.splitlines()), usable)
+        self.assertIn(f"failed in {main}\n", out.stderr)
+        self.assert_formats_agree(usable)
+        self.assertIn("  worktree of github:team/app\n",
+                      self.cli("list", "--worktrees", "--format=pretty", code=1).stdout)
+
+        # Its project has other usable worktrees as long as they exist.
+        if detected:
+            self.assertIn("Multiple matching worktrees",
+                          self.cli("pick", "--worktrees", "app-docs", code=1).stderr)
+        for name in linked - {docs}:
+            remove_tree(Path(name))
+        self.assertEqual(self.cli("pick", "--worktrees", "app-docs").stdout, docs + "\n")
+
+    def test_a_bare_project_does_not_hide_its_worktrees(self):
+        self.check_unusable_project(lambda main, _: self.git(main, "config", "core.bare", "true"))
+
+    def test_a_bare_setting_for_one_worktree_does_not_hide_the_others(self):
+        def damage(main, _):
             self.git(main, "config", "extensions.worktreeConfig", "true")
             self.git(main, "config", "--worktree", "core.bare", "true")
 
-        def hub(main):
+        self.check_unusable_project(damage)
+
+    def test_a_bare_hub_does_not_hide_its_worktrees(self):
+        def damage(main, trees):
             (main / ".git").rename(main / ".bare")
             (main / ".git").write_text("gitdir: ./.bare\n")
             self.git(main / ".bare", "config", "core.bare", "true")
             self.git(main / ".bare", "worktree", "repair", *trees.values())
 
-        def empty_head(main):
-            (main / ".git/HEAD").write_text("")
+        self.check_unusable_project(damage)
 
-        # Only Git itself notices this one.
-        def broken_config(main):
+    def test_an_empty_head_does_not_hide_the_worktrees(self):
+        self.check_unusable_project(lambda main, _: (main / ".git/HEAD").write_text(""))
+
+    def test_a_broken_worktree_config_does_not_hide_the_worktrees(self):
+        def damage(main, _):
             self.git(main, "config", "extensions.worktreeConfig", "true")
             (main / ".git/config.worktree").write_text("[broken\n")
 
-        for damage in (bare, worktree_config, hub, empty_head, broken_config):
-            with self.subTest(damage=damage.__name__):
-                remove_tree(self.root / "comGithub", ignore_errors=True)
-                main, trees, other, stray = self.worktree_layout()
-                damage(main)
-                # With a broken config, Git cannot list the worktrees from anywhere.
-                if damage == broken_config:
-                    del trees["inner"]
-                linked = {str(path) for path in trees.values()}
-                docs = str(trees["docs"])
-                detected = damage != broken_config
-                # The scan stops at a repository, so it never had the inner worktree.
-                scanned = {str(main), docs, str(trees["fix"]), str(other), str(stray)}
-
-                expected = scanned if detected else {str(main), str(other), str(stray)}
-                self.assertEqual(set(self.cli("list").stdout.splitlines()), expected)
-                rows = json.loads(self.cli("list", "--format=json").stdout)
-                self.assertEqual({r["localPath"] for r in rows}, expected)
-                tree = self.cli("list", "--format=pretty").stdout
-                self.assertIn(f"app  {main}  +{1 if detected else 3} worktree", tree)
-                self.assertEqual(f"app-docs  {docs}  worktree of github:team/app\n" in tree, detected)
-
-                (trees["docs"] / "change").write_text("dirty")
-                rows = json.loads(self.cli("status", "--no-cache", "--format=json", code=1).stdout)
-                self.assertEqual(len(rows), len(scanned))
-                self.assertEqual({r["localPath"] for r in rows}, scanned)
-                self.assertEqual([r["localPath"] for r in rows if r["error"]], [str(main)])
-                tree = self.cli("status", "--no-cache", code=1).stdout
-                self.assertRegex(tree, r"─app  git .* failed in .*  \+1 worktree\n")
-                self.assertRegex(tree, r"─app-docs  .*●.*  worktree of github:team/app\n")
-
-                rows = json.loads(self.cli("status", "--worktrees", "--format=json", code=1).stdout)
-                self.assertEqual(sorted(r["localPath"] for r in rows),
-                                 sorted([str(main), *linked, str(other), str(stray)]))
-                self.assertEqual([r["localPath"] for r in rows if r["error"]], [str(main)])
-                rows = self.lines_of(self.cli("status", "--worktrees", code=1).stdout)
-                level = {text.split("  ")[0]: indent for indent, text in rows}
-                self.assertGreater(level["app-docs"], level["app"])
-
-                out = self.cli("list", "--worktrees", code=1)
-                usable = sorted([*linked, str(other), str(stray)])
-                self.assertEqual(sorted(out.stdout.splitlines()), usable)
-                self.assertIn(f"failed in {main}\n", out.stderr)
-                self.assert_formats_agree(usable)
-                self.assertIn("  worktree of github:team/app\n",
-                              self.cli("list", "--worktrees", "--format=pretty", code=1).stdout)
-
-                # Its project has other usable worktrees as long as they exist.
-                if damage != broken_config:
-                    self.assertIn("Multiple matching worktrees",
-                                  self.cli("pick", "--worktrees", "app-docs", code=1).stderr)
-                for name in linked - {docs}:
-                    remove_tree(Path(name))
-                self.assertEqual(self.cli("pick", "--worktrees", "app-docs").stdout, docs + "\n")
+        # Only Git itself notices this one.
+        self.check_unusable_project(damage, detected=False)
 
     def test_git_ignores_the_worktree_config_without_its_extension(self):
         main, trees, other, stray = self.worktree_layout()
@@ -1618,7 +1638,7 @@ fi""")
             script = self.root / ("check.ps1" if shell == "powershell" else "check")
             option = ["-NoProfile", "-File"] if shell == "powershell" else []
             where = "(Get-Location).Path" if shell == "powershell" else "pwd"
-            setup = PWD if shell == "bash" else ""
+            setup = SETUP.get(shell, "")
             for start, line, expected in [
                 (self.root, "fm cd app-docs", docs),
                 (self.root, "fm cd app-docs --color never", docs),
@@ -1959,15 +1979,7 @@ printf 'HTTP/2.0 200 OK\\r\\n\\r\\n[{"full_name":"team/new","archived":false}]'"
             texts = {"stdout": run.stdout, "stderr": run.stderr}
             if terminal:
                 os.close(slave)
-                texts[terminal] = b""
-                while True:
-                    try:
-                        part = os.read(master, 65536)
-                    except OSError:
-                        break
-                    if not part:
-                        break
-                    texts[terminal] += part
+                texts[terminal] = self.screen(master)
                 os.close(master)
             self.assertIn(b"Validation failed.", texts["stdout"])
             self.assertIn(b"error:", texts["stderr"])
@@ -2686,7 +2698,7 @@ fm() { printf '%s\\n' "$@" >> completed; }
             load, option = f"{command} | source", ["--no-config"]
         else:
             load, option = f'eval "$({command})"', ["-f"] if shell == "zsh" else []
-        setup = PWD if shell == "bash" else ""
+        setup = SETUP.get(shell, "")
         script.write_text(f"{setup}{before}\n{load}\n{lines}\n")
         return subprocess.run([exe, *option, script], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=60)
@@ -2888,7 +2900,7 @@ fcd() { printf 'fcd:%s\\n' "$@" >> completed; }
         for slug in quoted:
             (self.root / "comGithub" / slug / ".git").mkdir(parents=True)
         script = self.root / "check.ps1"
-        script.write_text(wrapper + """
+        script.write_text(MODULES + wrapper + """
 $ErrorActionPreference = 'Stop'
 $line = 'fm cd team/q'
 $parsed = @(foreach ($match in (TabExpansion2 $line $line.Length).CompletionMatches) {
@@ -4459,16 +4471,22 @@ esac
 if [ "$*" = --version ]; then echo asked >> "$HOME/versions"; cat "$HOME/version"; exit; fi
 echo "$*" >> "$HOME/calls"
 fail() { echo "{\\"error\\":{\\"code\\":1,\\"message\\":\\"$1\\"$2}}" >&2; exit 1; }
-answer() { echo "$HOME/repos/$(echo "$1" | tr / +)"; }
+# Sets $answer to the file for a repository, without starting a process.
+answer() {
+    answer=$HOME/repos/ rest=$1
+    while [ "$rest" != "${rest#*/}" ]; do answer=$answer${rest%%/*}+ rest=${rest#*/}; done
+    answer=$answer$rest
+}
 [ "$1 $2" = "--host git.example:3000" ] && [ -z "$GITEA_CLI_REPO" ] && [ -n "$GITEA_CLI_NO_UPDATE_NOTIFIER" ] || exit 98
 shift 2
 [ "$1" != --no-input ] || shift
 [ ! -e "$HOME/broken" ] || { cat "$HOME/broken" >&2; exit 1; }
 case "$1 $2" in
     "repo view")
-        cat "$(answer "$3")" 2>/dev/null || fail "repository $3 not found" ',"status":404'
+        answer "$3"
+        cat "$answer" 2>/dev/null || fail "repository $3 not found" ',"status":404'
         # The server can answer the next request differently.
-        [ ! -e "$(answer "$3").next" ] || mv "$(answer "$3").next" "$(answer "$3")";;
+        [ ! -e "$answer.next" ] || mv "$answer.next" "$answer";;
     "config get") cat "$HOME/protocol";;
     "repo list") cat "$HOME/page$8" 2>/dev/null || echo '[]';;
     "repo create") echo "https://git.example:3000/$3";;
@@ -4487,9 +4505,9 @@ case "$1 $2" in
             *:*) field=ssh_url slug=${3#*:};;
             *) field=clone_url slug=$3; ! grep -q '"ssh"' "$HOME/protocol" || field=ssh_url;;
         esac
-        repo=$(answer "${slug%.git}")
-        [ -e "$repo" ] || fail "repository ${slug%.git} not found" ',"status":404'
-        url=$(tr , '\\n' < "$repo" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
+        answer "${slug%.git}"
+        [ -e "$answer" ] || fail "repository ${slug%.git} not found" ',"status":404'
+        url=$(tr , '\\n' < "$answer" | sed -n 's/"}*$//; s/.*"'$field'": "//p')
         git ls-remote --get-url "$url" > "$HOME/transport"
         git init -q "$4" && git -C "$4" remote add origin "$url";;
     *) exit 99;;
@@ -4738,24 +4756,29 @@ echo "$*" >> "$HOME/calls"
         self.assertIn("no account\\n\\u{1b}[2J", err)
         self.assertIn("gt auth login --host git.example:3000", err)
 
+    def kept_by_gitea(self, repo, reason):
+        for args in (["delete", "me/app", "--yes"], ["cleanup", "--days", "0", "--yes"]):
+            out = self.cli(*args, code=1 if args[0] == "delete" else 0)
+            self.assertIn(reason, out.stdout + out.stderr)
+            self.assertTrue(repo.exists())
+
+    def test_gitea_deletes_nothing_after_an_unclear_answer(self):
+        self.gitea()
+        repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
+        answer = self.home / "repos/me+app"
+        good = answer.read_text()
+        for text in ("", "[]", "{}", '{"full_name":null}', "me/app", '{"full_name":"../x"}',
+                     good.replace("me/app\"", "else.example/me/app\""), good.replace("false", "null")):
+            with self.subTest(stdout=text):
+                answer.write_text(text)
+                self.kept_by_gitea(repo, "remote unreachable")
+
     def test_gitea_deletes_only_after_a_clear_answer(self):
         self.gitea()
         repo = self.repo("tea/me/app", "https://git.example:3000/me/app.git")
         answer = self.home / "repos/me+app"
         good = answer.read_text()
         broken = self.home / "broken"
-
-        def kept(reason):
-            for args in (["delete", "me/app", "--yes"], ["cleanup", "--days", "0", "--yes"]):
-                out = self.cli(*args, code=1 if args[0] == "delete" else 0)
-                self.assertIn(reason, out.stdout + out.stderr)
-                self.assertTrue(repo.exists())
-
-        for text in ("", "[]", "{}", '{"full_name":null}', "me/app", '{"full_name":"../x"}',
-                     good.replace("me/app\"", "else.example/me/app\""), good.replace("false", "null")):
-            with self.subTest(stdout=text):
-                answer.write_text(text)
-                kept("remote unreachable")
         for text in (
             "", "repository me/app not found (404)", '{"error":{"status":404}}',
             '{"error":{"message":"repository me/app not found"}}',
@@ -4764,14 +4787,14 @@ echo "$*" >> "$HOME/calls"
         ):
             with self.subTest(stderr=text):
                 broken.write_text(text)
-                kept("remote unreachable")
+                self.kept_by_gitea(repo, "remote unreachable")
         broken.unlink()
         answer.unlink()
-        kept("remote no longer exists")
+        self.kept_by_gitea(repo, "remote no longer exists")
         self.git(repo, "remote", "set-url", "origin", "https://else.example/me/app.git")
         answer.write_text(good)
         self.gitea_calls()
-        kept("remote unreachable")
+        self.kept_by_gitea(repo, "remote unreachable")
         self.assertEqual(self.gitea_calls(), [])
         self.git(repo, "remote", "set-url", "origin", "https://git.example:3000/me/app.git")
         self.cli("delete", "me/app", "--yes")
@@ -4896,7 +4919,8 @@ echo "$*" >> "$HOME/calls"
         self.kept_by_origin(repo, "me/app", {"https://git.example:3000/else.example/me/app.git": False})
         self.assertEqual(self.gitea_calls(), [])
 
-    def test_gitlab_deletion_needs_an_announced_origin(self):
+    def gitlab_project(self):
+        """A checkout of a/b/app, what GitLab answers about it, and the file with that answer."""
         (self.root / "forgemap.config.json").write_text(json.dumps({"defaultForge": "lab", "forges": {
             "lab": {"type": "gitlab", "host": "lab.example:8443", "dir": "lab", "aliases": ["ssh.example"]},
         }}))
@@ -4907,8 +4931,11 @@ echo "$*" >> "$HOME/calls"
 printf 'HTTP/2.0 200 OK\\nContent-Type: application/json\\r\\n\\r\\n'
 cat "$HOME/project"
 """)
-        repo = self.repo("lab/a/b/app", "https://lab.example:8443/a/b/app.git")
         answer.write_text(json.dumps(project))
+        return self.repo("lab/a/b/app", "https://lab.example:8443/a/b/app.git"), project, answer
+
+    def test_gitlab_deletion_needs_an_announced_origin(self):
+        repo, _, _ = self.gitlab_project()
         self.kept_by_origin(repo, "a/b/app", {
             "https://lab.example:8443/a/b/app.git": True,
             "https://lab.example:8444/a/b/app.git": False,
@@ -4919,6 +4946,9 @@ cat "$HOME/project"
             "ssh://g%69t@lab.example:2222/a/b/app.git": False,
             "https://lab.example:8443/a/b/a%70p.git": False,
         })
+
+    def test_gitlab_deletion_depends_on_the_announcement_and_git_settings(self):
+        repo, project, answer = self.gitlab_project()
         self.accepts_a_port_from_git(repo, "a/b/app", "lab.example")
         for url in ("https://lab.example:8443/lab/a/b/app.git", "https://l%61b@lab.example:8443/a/b/app.git"):
             answer.write_text(json.dumps({**project, "http_url_to_repo": url}))
@@ -5666,22 +5696,29 @@ fi
         self.assertEqual(self.git(repo, "rev-list", "--count", "--all"), "1" if size == "shallow" else "3")
         self.assertEqual(len(self.missing_objects(repo)), 1 if size == "partial" else 0)
 
-    def test_clone_size_flags_apply_to_every_new_clone(self):
+    def check_new_clones(self, size, *flags):
         repos, _ = self.sized_forges()
         slugs = [f"{forge}:team/app" for forge in ("hub", "lab", "plain")]
-        for size in ("shallow", "partial", "full"):
-            flags = [] if size == "full" else [f"--{size}"]
-            runs = [[slug] for slug in slugs] + [[slug, "--branch", "feature/login"] for slug in slugs]
-            runs += [slugs, [*slugs, "--sequential"], ["--forge", "hub", "--all", "--yes"]]
-            for args in runs:
-                with self.subTest(size=size, args=args):
-                    self.cli("clone", *args, *flags)
-                    for slug in [a for a in args if a in slugs] or slugs[:1]:
-                        path = repos / slug.replace(":", "/")
-                        self.assert_clone_size(path, size)
-                        branch = "feature/login" if "--branch" in args else "main"
-                        self.assertEqual(self.git(path, "branch", "--show-current"), branch)
-                    remove_tree(repos)
+        runs = [[slug] for slug in slugs] + [[slug, "--branch", "feature/login"] for slug in slugs]
+        runs += [slugs, [*slugs, "--sequential"], ["--forge", "hub", "--all", "--yes"]]
+        for args in runs:
+            with self.subTest(size=size, args=args):
+                self.cli("clone", *args, *flags)
+                for slug in [a for a in args if a in slugs] or slugs[:1]:
+                    path = repos / slug.replace(":", "/")
+                    self.assert_clone_size(path, size)
+                    branch = "feature/login" if "--branch" in args else "main"
+                    self.assertEqual(self.git(path, "branch", "--show-current"), branch)
+                remove_tree(repos)
+
+    def test_the_shallow_flag_applies_to_every_new_clone(self):
+        self.check_new_clones("shallow", "--shallow")
+
+    def test_the_partial_flag_applies_to_every_new_clone(self):
+        self.check_new_clones("partial", "--partial")
+
+    def test_every_new_clone_is_full_without_a_size_flag(self):
+        self.check_new_clones("full")
 
     def test_clone_size_flags_exclude_each_other_and_keep_existing_clones(self):
         repos, _ = self.sized_forges()
@@ -5707,29 +5744,28 @@ fi
                     self.assert_clone_size(repos / slug.replace(":", "/"), "full")
                 remove_tree(repos)
 
+    def check_ahead_and_behind(self, ahead, behind):
+        connections = self.home / "connections"
+        connections.unlink(missing_ok=True)
+        for args in ([], ["--worktrees"]):
+            rows = json.loads(self.cli("status", "--strict", "--no-cache", "--format=json", *args).stdout)
+            self.assertEqual([(r["status"]["ahead"], r["status"]["behind"]) for r in rows],
+                             [(ahead, behind)])
+        pretty = self.cli("status", "--strict").stdout
+        self.assertEqual("↑? ↓?" in pretty, ahead is None, pretty)
+        self.cli("sync", "--dry-run", "--pull")
+        self.assertFalse(connections.exists())
+
     def test_status_never_guesses_ahead_and_behind_counts(self):
         repos, served = self.sized_forges()
         path = repos / "hub/team/app"
-        connections = self.home / "connections"
-
-        def check(ahead, behind):
-            connections.unlink(missing_ok=True)
-            for args in ([], ["--worktrees"]):
-                rows = json.loads(self.cli("status", "--strict", "--no-cache", "--format=json", *args).stdout)
-                self.assertEqual([(r["status"]["ahead"], r["status"]["behind"]) for r in rows],
-                                 [(ahead, behind)])
-            pretty = self.cli("status", "--strict").stdout
-            self.assertEqual("↑? ↓?" in pretty, ahead is None, pretty)
-            self.cli("sync", "--dry-run", "--pull")
-            self.assertFalse(connections.exists())
-
         self.cli("clone", "hub:team/app", "--shallow")
-        check(0, 0)
+        self.check_ahead_and_behind(0, 0)
         self.git(path, "commit", "-qm", "local", "--allow-empty")
-        check(1, 0)
+        self.check_ahead_and_behind(1, 0)
         self.commit_file(served, "notes", "newer")
         self.cli("sync")
-        check(1, 1)
+        self.check_ahead_and_behind(1, 1)
         self.git(path, "reset", "-q", "--hard", "origin/main")
         # The side branch starts below the fetched history, so Git would count old commits.
         self.git(served, "checkout", "-qb", "side", "HEAD~2")
@@ -5737,27 +5773,29 @@ fi
         self.git(served, "checkout", "-q", "main")
         self.git(served, "merge", "-q", "--no-ff", "-m", "merge", "side")
         self.cli("sync")
-        check(None, None)
+        self.check_ahead_and_behind(None, None)
         self.cli("sync", "--pull")
-        check(0, 0)
+        self.check_ahead_and_behind(0, 0)
         # A rewritten branch shares only history that the clone does not have.
         remove_tree(path)
         self.cli("clone", "hub:team/app", "--shallow")
         self.git(served, "reset", "-q", "--hard", "HEAD~1")
         self.git(served, "commit", "-qm", "rewritten", "--allow-empty")
         self.cli("sync")
-        check(None, None)
+        self.check_ahead_and_behind(None, None)
 
-        remove_tree(path)
+    def test_status_counts_ahead_and_behind_in_a_partial_clone(self):
+        repos, served = self.sized_forges()
+        path = repos / "hub/team/app"
         self.cli("clone", "hub:team/app", "--partial")
         self.git(path, "commit", "-qm", "local", "--allow-empty")
         self.commit_file(served, "notes", "newest")
         self.cli("sync")
-        check(1, 1)
+        self.check_ahead_and_behind(1, 1)
         self.git(path, "branch", "--unset-upstream")
-        check(None, None)
+        self.check_ahead_and_behind(None, None)
         self.git(path, "checkout", "-q", "--detach")
-        check(None, None)
+        self.check_ahead_and_behind(None, None)
 
     def test_partial_clone_is_inspected_without_fetching_file_contents(self):
         repos, served = self.sized_forges()
@@ -7214,7 +7252,7 @@ exec {git} "$@" """)
             )
             os.close(slave)
             self.assertEqual((out.returncode, out.stdout), (0, b""))
-            self.assertIn(b"Clone 2 repositories?", os.read(master, 65536))
+            self.assertIn(b"Clone 2 repositories?", self.screen(master))
             self.assertEqual(self.cloned(), expected)
 
     def hooks(self, *hooks, **extra):
@@ -7407,6 +7445,12 @@ exec git-upload-pack "{served}" """)
         self.assertEqual(self.noted(), ["new moved"])
 
     def test_alias_clone_keeps_the_origin_of_another_repository(self):
+        self.check_alias_origins()
+
+    def test_alias_clone_in_a_batch_keeps_the_origin_of_another_repository(self):
+        self.check_alias_origins("hub:team/present")
+
+    def check_alias_origins(self, *batch):
         self.hooks({"host": "github.com", "run": ["note", "ran"]},
                    {"host": "lab.example", "run": ["note", "ran"]},
                    forges={
@@ -7437,20 +7481,19 @@ exec git-upload-pack "{served}" """)
             )),
             ("lab-ssh:team/sub/api.git", "lab/team/sub/api", "ssh://lab-ssh/team/./sub/api.git", False),
         ):
-            for batch in ([], ["hub:team/present"]):
-                with self.subTest(stored=stored, batch=batch):
-                    value = stored.replace("\\", "\\\\")
-                    (self.home / "stored").write_text(f'[remote "origin"]\nurl = "{value}"\n')
-                    if batch:
-                        self.repo("hub/team/present", "https://github.com/team/present.git")
-                    out = self.cli("clone", address, *batch, code=0 if accepted else 1)
-                    origin = self.git(self.root / path, "config", "remote.origin.url")
-                    self.assertEqual(origin, address if accepted else stored.strip())
-                    self.assertEqual(self.noted(), ["api ran"] if accepted else [])
-                    if not accepted:
-                        self.assertIn(f"Origin at {self.root / path} does not match", out.stderr)
-                    for forge in ("hub", "lab"):
-                        remove_tree(self.root / forge, ignore_errors=True)
+            with self.subTest(stored=stored, batch=batch):
+                value = stored.replace("\\", "\\\\")
+                (self.home / "stored").write_text(f'[remote "origin"]\nurl = "{value}"\n')
+                if batch:
+                    self.repo("hub/team/present", "https://github.com/team/present.git")
+                out = self.cli("clone", address, *batch, code=0 if accepted else 1)
+                origin = self.git(self.root / path, "config", "remote.origin.url")
+                self.assertEqual(origin, address if accepted else stored.strip())
+                self.assertEqual(self.noted(), ["api ran"] if accepted else [])
+                if not accepted:
+                    self.assertIn(f"Origin at {self.root / path} does not match", out.stderr)
+                for forge in ("hub", "lab"):
+                    remove_tree(self.root / forge, ignore_errors=True)
 
     def test_hooks_need_the_ssh_alias_in_the_user_level_config(self):
         served = self.repo("served")
@@ -7832,18 +7875,32 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
 
     def test_hidden_links_in_the_home_directory_count_as_hidden_folders(self):
         self.fork_github()
+        self.check_hidden_links(["clone", "team/api"], ["create", "team/api"], ["fork", "team/tool"])
+        self.assertFalse((self.home / "fork.json").exists())
+
+    def test_hidden_links_in_the_home_directory_stop_restores_and_moves(self):
+        self.fork_github()
+        file = self.backup_file(("github.com", "team", "api"))
+        moved = self.repo("outside", "git@github.com:team/moved.git")
+        self.check_hidden_links(["restore", str(file), "--yes"], ["move", str(moved), "--no-remote-check"])
+        self.assertTrue((moved / ".git").exists())
+
+    def check_hidden_links(self, *commands):
         project = self.project("work")
         link_dir(project / "step", self.home)
-        file = self.backup_file(("github.com", "team", "api"))
-        mine = self.repo("home/work/hub/team/mine", "git@github.com:team/mine.git")
-        moved = self.repo("outside", "git@github.com:team/moved.git")
         for link, target in self.linked_homes():
             for root in (f"~/{link}", f"../{link}", f"step/{link}", f"new/../step/{link}", str(self.home / link)):
                 with self.subTest(link=link, root=root, home=self.env["HOME"]):
                     self.project("work", root)
-                    for args in (["clone", "team/api"], ["create", "team/api"], ["fork", "team/tool"],
-                                 ["restore", str(file), "--yes"], ["move", str(moved), "--no-remote-check"]):
+                    for args in commands:
                         self.assertIn(self.HIDDEN, self.cli(*args, cwd=project, code=1).stderr)
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_hidden_links_in_the_home_directory_stop_worktrees_and_repairs(self):
+        self.fork_github()
+        project = self.project("work")
+        mine = self.repo("home/work/hub/team/mine", "git@github.com:team/mine.git")
+        for link, target in self.linked_homes():
             with self.subTest(link=link, home=self.env["HOME"]):
                 self.project("work", worktrees={"dir": f"~/{link}"})
                 self.assertIn(self.HIDDEN, self.cli("worktree", "add", "topic", cwd=mine, code=1).stderr)
@@ -7856,8 +7913,6 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                     self.assertIn(self.HIDDEN, out.stdout + out.stderr)
                 self.assertTrue((old / ".git").exists())
                 remove_tree(target / "hub")
-        self.assertFalse((self.home / "fork.json").exists())
-        self.assertTrue((moved / ".git").exists())
 
     def test_import_does_not_follow_hidden_links_in_the_home_directory(self):
         path = self.repo("home/work/hub/team/api", "git@github.com:other/tool.git")
@@ -7983,11 +8038,20 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
             self.assertTrue((user / "comGithub/team" / name / ".git").exists())
 
     def test_commands_need_a_home_only_where_they_use_it(self):
+        self.check_commands_with_home(None)
+
+    def test_an_empty_home_only_stops_commands_that_use_it(self):
+        self.check_commands_with_home("")
+
+    def test_a_relative_home_only_stops_commands_that_use_it(self):
+        self.check_commands_with_home(".")
+
+    def check_commands_with_home(self, home):
         self.backup_config()
         self.clone_doubles()
         seed = self.repo("hub/team/seed", "git@github.com:team/seed.git")
         xdg = {name: str(self.root / name) for name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME")}
-        for i, (home, dirs) in enumerate(((h, d) for h in (None, "", ".") for d in ({}, xdg))):
+        for i, dirs in enumerate(({}, xdg)):
             with self.subTest(home=home, dirs=dirs):
                 for name, value in {"HOME": home, "XDG_CONFIG_HOME": None, "XDG_CACHE_HOME": None, **dirs}.items():
                     self.env.pop(name, None)
@@ -7999,11 +8063,11 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.cli("grep", "nothing", code=1)
                 self.cli("profile", "show", cwd=seed)
                 self.assertFalse((self.root / ".cache").exists())
-        # Without a config, the defaults apply to the current directory.
+
+    def test_defaults_need_neither_a_config_nor_a_home(self):
+        self.clone_doubles()
         self.env.pop("HOME")
-        for name in xdg:
-            self.env.pop(name)
-        (self.root / "forgemap.config.json").unlink()
+        # The defaults apply to the current directory.
         self.cli("clone", "team/api")
         self.assertIn("No matching repos", self.cli("path", "--cloned", "zzz", code=1).stderr)
 

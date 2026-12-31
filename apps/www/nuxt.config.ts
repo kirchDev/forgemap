@@ -1,10 +1,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { defineNuxtConfig } from 'nuxt/config';
+import { readSource } from './sources/parts';
 
 // What the site publishes: the release lines when DOCS_SOURCE=releases, the
 // pages of this checkout otherwise. A layer each, because Content reads the
 // sources at build time and the browser reads the same file without `process`.
-const released = process.env.DOCS_SOURCE === 'releases';
+const released = readSource(process.env.DOCS_SOURCE) !== undefined;
 const sources = released ? './sources/releases' : './sources/checkout';
 
 // Every icon is put into the site, and `provider: 'none'` below forbids asking for
@@ -29,8 +30,13 @@ export default defineNuxtConfig({
   css: ['~/assets/css/site.css'],
   appConfig: released ? {} : { duxt: { version: 'main' } },
   i18n: { baseUrl: 'https://forgemap.dev' },
-  // Only enable the persistent card cache where CI isolates build inputs.
-  ogImage: { buildCache: process.env.FORGEMAP_OG_CACHE === 'true' },
+  ogImage: {
+    // Only enable the persistent card cache where CI isolates build inputs.
+    buildCache: process.env.FORGEMAP_OG_CACHE === 'true',
+    // The keys cover every input, so a card stays valid for longer than the
+    // default of three days. A quiet week on main would rerender them all.
+    cacheMaxAgeSeconds: 30 * 24 * 60 * 60
+  },
   icon: { provider: 'none', clientBundle: { icons: [...icons] } },
   app: {
     head: {

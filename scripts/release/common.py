@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -70,6 +71,18 @@ def version_key(version):
     return (*map(int, parts), not sep, identifiers)
 
 
+def check_manifests(version):
+    """All three manifests must name this version of forgemap."""
+    package = json.loads(Path("package.json").read_text())
+    crate = tomllib.loads(Path("Cargo.toml").read_text())["package"]
+    locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+    for manifest in (crate, package):
+        require(manifest["name"] == "forgemap" and manifest["version"] == version,
+                f"Expected forgemap {version} in both package manifests")
+    require([p["version"] for p in locked if p["name"] == "forgemap" and "source" not in p]
+            == [version], "Cargo.lock does not match the release")
+
+
 def check_source():
     """Always execute the helpers from github.sha. Resolve the remote tag independently."""
     tag = os.environ["TAG"]
@@ -86,16 +99,30 @@ def check_source():
     refs = {name: sha for sha, name in (line.split() for line in remote.splitlines())}
     require(ref in refs and refs.get(ref + "^{}", refs[ref]) == revision,
             f"{tag} does not point to the triggering revision")
-    package = json.loads(Path("package.json").read_text())
-    crate = tomllib.loads(Path("Cargo.toml").read_text())["package"]
-    locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-    for manifest in (crate, package):
-        require(manifest["name"] == "forgemap" and manifest["version"] == version,
-                f"Expected forgemap {version} in both package manifests")
-    require([p["version"] for p in locked if p["name"] == "forgemap" and "source" not in p]
-            == [version], "Cargo.lock does not match the release")
+    check_manifests(version)
     return version
 
 
-if __name__ == "__main__":
+def raised_version():
+    """Only the release PR raises the version on main."""
+    before, after = (json.loads(subprocess.check_output(["git", "show", f"{revision}:package.json"]))["version"]
+                     for revision in ("HEAD^1", "HEAD"))
+    return after if version_key(after) > version_key(before) else ""
+
+
+def new_version():
+    """Name the version to build before its tag exists."""
+    if version := raised_version():
+        output("tag", "v" + version)
+
+
+def preflight():
+    """The builds start before the tag exists. Stop unless they compile what it names."""
+    tag, building = os.environ["TAG"], os.environ["BUILD_TAG"]
+    require(building == tag, f"The draft is {tag}, but this run builds {building or 'nothing'}")
     check_source()
+
+
+if __name__ == "__main__":
+    {"new-version": new_version, "preflight": preflight,
+     "check-raised-version": lambda: check_manifests(raised_version())}[sys.argv[1]]()

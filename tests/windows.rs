@@ -397,67 +397,74 @@ fn deletion_removes_read_only_files_and_keeps_link_targets() {
 /// versions leave the junction behind. Both report success.
 #[test]
 fn removing_a_worktree_deletes_junctions_and_not_their_targets() {
-    let external = ["--include-worktrees", "--yes"];
-    for (command, args) in [
-        ("worktree", &["remove", "topic", "--yes"][..]),
-        ("delete", &["team/tool", external[0], external[1]]),
-        ("cleanup", &["--days", "0", external[0], external[1]]),
-    ] {
-        let f = Fixture::new();
-        let repo = f.repo("team/tool");
-        let kept = f.dir.path().join("kept");
-        fs::create_dir_all(kept.join("deep")).unwrap();
-        fs::write(kept.join("file"), "keep").unwrap();
-        fs::write(kept.join("deep/file"), "keep").unwrap();
-        fs::write(repo.join(".git/info/exclude"), "node_modules\n").unwrap();
-        let tree = f.dir.path().join("external");
-        let path = tree.to_str().unwrap();
-        f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
-        let nested = tree.join(r"packages\app\node_modules\@scope");
-        fs::create_dir_all(&nested).unwrap();
-        shim::link_dir(&kept, &tree.join("node_modules"));
-        shim::link_dir(&kept, &nested.join("linked"));
-        if command != "worktree" {
-            // `worktree remove` refuses a worktree in another one.
-            let inner = nested.join("inner");
-            let inner = inner.to_str().unwrap();
-            f.git(&repo, &["worktree", "add", "-qb", "inner", inner]);
-        }
+    check_junctions("worktree", &["remove", "topic", "--yes"]);
+}
 
-        // What Git itself refuses still stops everything.
-        let run = || {
-            let mut run = f.forgemap();
-            run.current_dir(&repo).arg(command).args(args);
-            run.output().unwrap()
-        };
-        let refused = || {
-            let out = run();
-            assert!(tree.join("file").is_file() && repo.is_dir(), "{out:?}");
-            assert!(tree.join("node_modules/file").is_file(), "{out:?}");
-        };
-        f.git(&repo, &["worktree", "lock", path]);
-        refused();
-        f.git(&repo, &["worktree", "unlock", path]);
-        fs::write(tree.join("file"), "changed").unwrap();
-        refused();
-        f.git(&tree, &["checkout", "-q", "file"]);
+#[test]
+fn delete_removes_junctions_in_worktrees_and_not_their_targets() {
+    check_junctions("delete", &["team/tool", "--include-worktrees", "--yes"]);
+}
 
+#[test]
+fn cleanup_removes_junctions_in_worktrees_and_not_their_targets() {
+    check_junctions("cleanup", &["--days", "0", "--include-worktrees", "--yes"]);
+}
+
+fn check_junctions(command: &str, args: &[&str]) {
+    let f = Fixture::new();
+    let repo = f.repo("team/tool");
+    let kept = f.dir.path().join("kept");
+    fs::create_dir_all(kept.join("deep")).unwrap();
+    fs::write(kept.join("file"), "keep").unwrap();
+    fs::write(kept.join("deep/file"), "keep").unwrap();
+    fs::write(repo.join(".git/info/exclude"), "node_modules\n").unwrap();
+    let tree = f.dir.path().join("external");
+    let path = tree.to_str().unwrap();
+    f.git(&repo, &["worktree", "add", "-qb", "topic", path]);
+    let nested = tree.join(r"packages\app\node_modules\@scope");
+    fs::create_dir_all(&nested).unwrap();
+    shim::link_dir(&kept, &tree.join("node_modules"));
+    shim::link_dir(&kept, &nested.join("linked"));
+    if command != "worktree" {
+        // `worktree remove` refuses a worktree in another one.
+        let inner = nested.join("inner");
+        let inner = inner.to_str().unwrap();
+        f.git(&repo, &["worktree", "add", "-qb", "inner", inner]);
+    }
+
+    // What Git itself refuses still stops everything.
+    let run = || {
+        let mut run = f.forgemap();
+        run.current_dir(&repo).arg(command).args(args);
+        run.output().unwrap()
+    };
+    let refused = || {
         let out = run();
-        assert!(out.status.success(), "{out:?}");
-        assert!(tree.symlink_metadata().is_err(), "{command}");
-        for file in ["file", "deep/file"] {
-            let text = fs::read_to_string(kept.join(file));
-            assert_eq!(text.unwrap(), "keep", "{command}");
-        }
-        if command == "worktree" {
-            let mut list = f.command("git");
-            list.current_dir(&repo)
-                .args(["worktree", "list", "--porcelain"]);
-            let (list, _) = text(&mut list, 0);
-            assert_eq!(list.matches("worktree ").count(), 1, "{list}");
-        } else {
-            assert!(!repo.exists(), "{command}");
-        }
+        assert!(tree.join("file").is_file() && repo.is_dir(), "{out:?}");
+        assert!(tree.join("node_modules/file").is_file(), "{out:?}");
+    };
+    f.git(&repo, &["worktree", "lock", path]);
+    refused();
+    f.git(&repo, &["worktree", "unlock", path]);
+    fs::write(tree.join("file"), "changed").unwrap();
+    refused();
+    f.git(&tree, &["checkout", "-q", "file"]);
+
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert!(tree.symlink_metadata().is_err(), "{command}");
+    for file in ["file", "deep/file"] {
+        let text = fs::read_to_string(kept.join(file));
+        assert_eq!(text.unwrap(), "keep", "{command}");
+    }
+    if command == "worktree" {
+        let mut list = f.command("git");
+        list.current_dir(&repo)
+            .args(["worktree", "list", "--porcelain"]);
+        let (list, _) = text(&mut list, 0);
+        assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+    } else {
+        assert!(!repo.exists(), "{command}");
     }
 }
 
@@ -1242,7 +1249,11 @@ fn check_checkout_names(shell: &str) {
             [IO.File]::WriteAllText(\"$env:USERPROFILE\\entered\", (Get-Location).Path)\n",
             cd.len() + " team/Gr".len()
         );
-        fs::write(&script, wrapper + &check).unwrap();
+        // Without its cache, Windows PowerShell analyzes every installed module to find
+        // the commands of these two. That takes 20 seconds and more.
+        let modules =
+            "Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility\n";
+        fs::write(&script, [modules, &wrapper, &check].concat()).unwrap();
         let mut command = f.command(shell);
         command.env("PATH", env::join_paths(&path).unwrap()).args([
             "-NoProfile",

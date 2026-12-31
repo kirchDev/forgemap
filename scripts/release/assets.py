@@ -25,7 +25,7 @@ def api(path):
 
 def select_binaries():
     # Check the producing attempt in the artifact name and bound its creation
-    # by preflight and the next attempt. Artifact IDs do not imply chronology.
+    # by the version job and the next attempt. Artifact IDs do not imply chronology.
     run = int(os.environ["GITHUB_RUN_ID"])
     build = int(os.environ["BUILD_ATTEMPT"])
     current = int(os.environ["GITHUB_RUN_ATTEMPT"])
@@ -52,7 +52,7 @@ def select_binaries():
         created = datetime.fromisoformat(item["created_at"])
         if created < start:
             continue
-        require(not end or created < end, "Mixed builds. Re-run preflight and all native jobs together")
+        require(not end or created < end, "Mixed builds. Re-run the version job and all native jobs together")
         source = item["workflow_run"]
         require(source["id"] == run and source["head_sha"] == os.environ["GITHUB_SHA"]
                 and source["head_branch"] == "main" and source["head_repository_id"]

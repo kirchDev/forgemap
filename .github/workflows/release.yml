@@ -13,6 +13,11 @@ concurrency:
   queue: max
   cancel-in-progress: false
 
+# A release reads the caches of main and only saves the social cards of the site.
+# GitHub refuses every other write, whatever runs while a crate compiles or a
+# registry client installs.
+cache-mode: read
+
 # Only the merge of the release PR creates a draft. Build the native set
 # and prepare the source crate concurrently. Sign and verify all assets before
 # publishing the draft. The three delivery channels then run independently.
@@ -24,6 +29,28 @@ env:
   RELEASE_APP_CLIENT_ID: Iv23li3hNqtsZ8fDlwqH
 
 jobs:
+  # The merge of the release PR already carries the new version. Compile it while
+  # bumpthis creates the tag and the draft. The signing job requires that tag on
+  # this commit. Rerun this job with its dependents to get five new builds.
+  version:
+    name: Detect a new version
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - id: version
+        run: python3 -B scripts/release/common.py new-version
+
   # Any other merge into main opens or refreshes the release PR. The merge of
   # that PR creates the tag and the draft. The reusable workflow of bumpthis
   # reports no tag for a draft, so this job calls the Action itself.
@@ -93,7 +120,7 @@ jobs:
 
   preflight:
     name: Preflight
-    needs: release
+    needs: [version, release]
     if: needs.release.outputs.tag-name != ''
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
@@ -102,8 +129,6 @@ jobs:
       deployment: false
     permissions:
       contents: read
-    outputs:
-      attempt: ${{ github.run_attempt }}
     env:
       TAG: ${{ needs.release.outputs.tag-name }}
     steps:
@@ -114,11 +139,12 @@ jobs:
       - name: Require the signing key and matching versions
         shell: bash
         env:
+          BUILD_TAG: ${{ needs.version.outputs.tag }}
           HAS_SIGNING_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          python3 -B scripts/release/common.py
+          python3 -B scripts/release/common.py preflight
           test "$HAS_SIGNING_KEY" = true || fail "MINISIGN_SECRET_KEY is not set in the release environment."
           key=$(sed -n 2p minisign.pub)
           case "$key" in *PLACEHOLDER*) fail "minisign.pub still holds the placeholder key." ;; esac
@@ -128,12 +154,13 @@ jobs:
 
   binaries:
     name: Build binaries
-    needs: [release, preflight]
+    needs: version
+    if: needs.version.outputs.tag != ''
     permissions:
       contents: read
     uses: ./.github/workflows/binaries.yml
     with:
-      tag: ${{ needs.release.outputs.tag-name }}
+      tag: ${{ needs.version.outputs.tag }}
 
   # Cargo verifies the source package while the five native builds run.
   # Only its checksum crosses jobs. No registry credential is available here.
@@ -160,7 +187,7 @@ jobs:
 
   assets:
     name: Sign, attach and publish the release
-    needs: [release, preflight, binaries]
+    needs: [version, release, preflight, binaries]
     runs-on: ubuntu-24.04
     # Holds the signing key and admits only `main`.
     environment:
@@ -184,12 +211,12 @@ jobs:
           persist-credentials: false
       # A step of its own, so no package manager runs where the key is.
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: scripts/release/minisign.sh
       - name: Require all five archives from this run, revision and build attempt
         id: stage
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_ATTEMPT: ${{ needs.preflight.outputs.attempt }}
+          BUILD_ATTEMPT: ${{ needs.version.outputs.attempt }}
         run: python3 -B scripts/release/assets.py stage
       # Each file gets a `.sig` beside it (cargo-binstall looks for
       # `<url>.sig`). The trusted comment binds the bytes to this tag, file
@@ -310,7 +337,7 @@ jobs:
           name: signed-release-${{ github.run_id }}-${{ needs.assets.outputs.attempt }}
           path: dist/release
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: scripts/release/minisign.sh
       - uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
         with:
           version: bumpthis-v0.13.1
@@ -341,7 +368,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
+        run: scripts/release/minisign.sh
       - name: Verify the public archives and prepare the formula
         id: formula
         env:
@@ -406,15 +433,32 @@ jobs:
             "$ASSETS" "$CRATE" "$NPM" "$HOMEBREW" >> "$GITHUB_STEP_SUMMARY"
           test "$ASSETS $CRATE $NPM $HOMEBREW" = 'success success success success'
 
+  # The site knows a release only by its tag. That exists already, so the pages
+  # can be built while the archives are compiled and signed.
+  site-build:
+    name: Prepare the site
+    needs: release
+    if: needs.release.outputs.tag-name != ''
+    permissions:
+      contents: read
+    # Saves the social cards for the next builds of the site.
+    cache-mode: write
+    uses: ./.github/workflows/site.yml
+    with:
+      build-for: ${{ needs.release.outputs.tag-name }}
+
   # After the release is public, because the site shows the docs of the latest one.
+  # It builds the pages again if that failed, or if main or a tag has changed.
   site:
     name: Site
-    needs: [release, assets]
+    needs: [release, assets, site-build]
+    if: ${{ !cancelled() && needs.assets.result == 'success' }}
     permissions:
       contents: read
     uses: ./.github/workflows/site.yml
     with:
       after-release: true
+      artifact: ${{ needs.site-build.result == 'success' && needs.site-build.outputs.artifact || '' }}
     # Both come from the `docs` environment of the called job, which GitHub
     # fills in only for names the caller passes.
     secrets:
