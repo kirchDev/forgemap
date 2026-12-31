@@ -59,7 +59,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - &plan
-        uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+        uses: kirchDev/workflows/.github/actions/ci-plan@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
         id: plan
         with:
           mode: select
@@ -77,7 +77,7 @@ jobs:
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
         run: python3 scripts/ci/windows-plan.py
-      - uses: kirchDev/workflows/.github/actions/plan-shards@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+      - uses: kirchDev/workflows/.github/actions/plan-shards@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: shards
         with:
@@ -111,7 +111,7 @@ jobs:
   # It saves no pnpm store, because a download is as fast as restoring one.
   node:
     name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
     with:
       gate-script: check:meta
       runner: ubuntu-24.04
@@ -121,12 +121,14 @@ jobs:
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
     cache-mode: write
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
     with:
       locked: true
       cargo-deny: false
       profile-debug: '0'
       gate: false
+      # One suite takes about as long as Clippy and all other tests together.
+      test-split: collection_workflows
 
   cargo:
     name: Cargo (${{ matrix.task }})
@@ -357,11 +359,12 @@ jobs:
       contents: read
       pull-requests: write
       checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
     with:
       artifact: coverage-${{ needs.coverage.outputs.attempt }}
       reports: lcov.info
       runner: ubuntu-24.04
+      gate: false
 
   site:
     name: Site
@@ -418,7 +421,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
         with:
           needs: ${{ toJSON(needs) }}
       # The Windows build starts before the plan and takes its own decision. The
