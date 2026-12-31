@@ -86,11 +86,13 @@ jobs:
           persist-credentials: false
 
       # CI does not let a pull request wait for its plan, so each part decides itself.
+      # Without a need for the website, it does nothing after this step.
       - uses: ./.github/actions/plan
         if: github.event_name == 'pull_request'
         id: plan
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
@@ -101,6 +103,7 @@ jobs:
       # A new line adds cards, so the name of a set holds the newest one. A pull
       # request reads the set of dev or main and only saves some if there is none.
       - name: Identify the card renderer
+        if: github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site
         id: cards
         run: |
           set -euo pipefail
