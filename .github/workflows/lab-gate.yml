@@ -1,0 +1,433 @@
+# Nur Labor zu #369, aus 97f50d52f2 erzeugt (leitung/gate369/bauen.py). Wird nie gemergt.
+name: Lab gate
+
+on:
+  pull_request:
+    branches: [lab/10wh2-gate]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lab-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan checks
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/plan
+        id: plan
+      - run: jq -c . <<< '${{ steps.plan.outputs.jobs }}'
+
+  site-gut:
+    name: gut
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'gut'
+
+  gate-gut:
+    name: Gate gut
+    needs: [plan, site-gut]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-gut'].result }}, generated '${{ needs['site-gut'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-gut']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-gut'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-nein:
+    name: nein
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'nein'
+      lehnt: 'checkout, releases 1/4, releases 2/4, releases 3/4, releases 4/4'
+
+  gate-nein:
+    name: Gate nein
+    needs: [plan, site-nein]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-nein'].result }}, generated '${{ needs['site-nein'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":{"result":"success","outputs":{"jobs":"{\"node\":true,\"site\":false}"}},"node":{"result":"success"},"site":${{ toJSON(needs['site-nein']) }}}
+      - name: Hold the website to the plan
+        if: false && needs['site-nein'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-scheitert-zuerst:
+    name: scheitert-zuerst
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'scheitert-zuerst'
+      scheitert: 'checkout'
+      zuerst: 'checkout'
+
+  gate-scheitert-zuerst:
+    name: Gate scheitert-zuerst
+    needs: [plan, site-scheitert-zuerst]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-scheitert-zuerst'].result }}, generated '${{ needs['site-scheitert-zuerst'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-scheitert-zuerst']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-scheitert-zuerst'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-scheitert-zuletzt:
+    name: scheitert-zuletzt
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'scheitert-zuletzt'
+      scheitert: 'releases 4/4'
+      zuletzt: 'releases 4/4'
+
+  gate-scheitert-zuletzt:
+    name: Gate scheitert-zuletzt
+    needs: [plan, site-scheitert-zuletzt]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-scheitert-zuletzt'].result }}, generated '${{ needs['site-scheitert-zuletzt'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-scheitert-zuletzt']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-scheitert-zuletzt'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-laesst-aus-zuerst:
+    name: laesst-aus-zuerst
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'laesst-aus-zuerst'
+      lehnt: 'checkout'
+      zuerst: 'checkout'
+
+  gate-laesst-aus-zuerst:
+    name: Gate laesst-aus-zuerst
+    needs: [plan, site-laesst-aus-zuerst]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-laesst-aus-zuerst'].result }}, generated '${{ needs['site-laesst-aus-zuerst'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-laesst-aus-zuerst']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-laesst-aus-zuerst'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-laesst-aus-zuletzt:
+    name: laesst-aus-zuletzt
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'laesst-aus-zuletzt'
+      lehnt: 'releases 4/4'
+      zuletzt: 'releases 4/4'
+
+  gate-laesst-aus-zuletzt:
+    name: Gate laesst-aus-zuletzt
+    needs: [plan, site-laesst-aus-zuletzt]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-laesst-aus-zuletzt'].result }}, generated '${{ needs['site-laesst-aus-zuletzt'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-laesst-aus-zuletzt']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-laesst-aus-zuletzt'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-erster-teil-zuletzt:
+    name: erster-teil-zuletzt
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'erster-teil-zuletzt'
+      lehnt: 'checkout'
+      zuletzt: 'checkout'
+
+  gate-erster-teil-zuletzt:
+    name: Gate erster-teil-zuletzt
+    needs: [plan, site-erster-teil-zuletzt]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-erster-teil-zuletzt'].result }}, generated '${{ needs['site-erster-teil-zuletzt'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-erster-teil-zuletzt']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-erster-teil-zuletzt'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-letzter-teil-zuerst:
+    name: letzter-teil-zuerst
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'letzter-teil-zuerst'
+      lehnt: 'releases 4/4'
+      zuerst: 'releases 4/4'
+
+  gate-letzter-teil-zuerst:
+    name: Gate letzter-teil-zuerst
+    needs: [plan, site-letzter-teil-zuerst]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-letzter-teil-zuerst'].result }}, generated '${{ needs['site-letzter-teil-zuerst'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-letzter-teil-zuerst']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-letzter-teil-zuerst'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-schluckt-zuerst:
+    name: schluckt-zuerst
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'schluckt-zuerst'
+      schluckt: 'checkout'
+      zuerst: 'checkout'
+
+  gate-schluckt-zuerst:
+    name: Gate schluckt-zuerst
+    needs: [plan, site-schluckt-zuerst]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-schluckt-zuerst'].result }}, generated '${{ needs['site-schluckt-zuerst'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-schluckt-zuerst']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-schluckt-zuerst'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-schluckt-zuletzt:
+    name: schluckt-zuletzt
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'schluckt-zuletzt'
+      schluckt: 'releases 4/4'
+      zuletzt: 'releases 4/4'
+
+  gate-schluckt-zuletzt:
+    name: Gate schluckt-zuletzt
+    needs: [plan, site-schluckt-zuletzt]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-schluckt-zuletzt'].result }}, generated '${{ needs['site-schluckt-zuletzt'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-schluckt-zuletzt']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-schluckt-zuletzt'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-haengt:
+    name: haengt
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'haengt'
+      haengt: 'releases 3/4'
+
+  gate-haengt:
+    name: Gate haengt
+    needs: [plan, site-haengt]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-haengt'].result }}, generated '${{ needs['site-haengt'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-haengt']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-haengt'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-alle-lassen-aus:
+    name: alle-lassen-aus
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'alle-lassen-aus'
+      lehnt: 'checkout, releases 1/4, releases 2/4, releases 3/4, releases 4/4'
+
+  gate-alle-lassen-aus:
+    name: Gate alle-lassen-aus
+    needs: [plan, site-alle-lassen-aus]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-alle-lassen-aus'].result }}, generated '${{ needs['site-alle-lassen-aus'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-alle-lassen-aus']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-alle-lassen-aus'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  site-uebersprungen:
+    name: uebersprungen
+    if: false && (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    uses: ./.github/workflows/lab-site.yml
+    with:
+      fall: 'uebersprungen'
+
+  gate-uebersprungen:
+    name: Gate uebersprungen
+    needs: [plan, site-uebersprungen]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      gesehen: ${{ needs['site-uebersprungen'].result }}, generated '${{ needs['site-uebersprungen'].outputs.generated }}'
+    steps:
+      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+        with:
+          needs: >-
+            {"plan":${{ toJSON(needs.plan) }},"node":{"result":"success"},"rust":{"result":"skipped"}, "cargo":{"result":"skipped"}, "windows-build":{"result":"skipped"}, "windows":{"result":"skipped"}, "windows-extra":{"result":"skipped"}, "binaries":{"result":"skipped"}, "coverage":{"result":"skipped"}, "coverage-report":{"result":"skipped"}, "delivery":{"result":"skipped"},"site":${{ toJSON(needs['site-uebersprungen']) }}}
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs['site-uebersprungen'].outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
+          exit 1
+
+  auswertung:
+    name: Auswertung
+    needs:
+      [
+        gate-gut,
+        gate-nein,
+        gate-scheitert-zuerst,
+        gate-scheitert-zuletzt,
+        gate-laesst-aus-zuerst,
+        gate-laesst-aus-zuletzt,
+        gate-erster-teil-zuletzt,
+        gate-letzter-teil-zuerst,
+        gate-schluckt-zuerst,
+        gate-schluckt-zuletzt,
+        gate-haengt,
+        gate-alle-lassen-aus,
+        gate-uebersprungen
+      ]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Compare every gate with the expectation
+        env:
+          IST: ${{ toJSON(needs) }}
+          SOLL: '{"gate-gut":"success", "gate-nein":"success", "gate-scheitert-zuerst":"failure", "gate-scheitert-zuletzt":"failure", "gate-laesst-aus-zuerst":"failure", "gate-laesst-aus-zuletzt":"failure", "gate-erster-teil-zuletzt":"failure", "gate-letzter-teil-zuerst":"failure", "gate-schluckt-zuerst":"failure", "gate-schluckt-zuletzt":"failure", "gate-haengt":"failure", "gate-alle-lassen-aus":"failure", "gate-uebersprungen":"failure"}'
+        run: |
+          jq -rn 'env.IST as $i | env.SOLL as $s | ($i | fromjson) as $ist | ($s | fromjson) | to_entries[] |
+            "\(if $ist[.key].result == .value then "wie erwartet" else "FALSCH" end) | \(.key) | ist \($ist[.key].result), soll \(.value) | \($ist[.key].outputs.gesehen // "")"' | tee ergebnis.txt
+          ! grep -q FALSCH ergebnis.txt

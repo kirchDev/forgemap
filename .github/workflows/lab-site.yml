@@ -1,0 +1,287 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+# The documentation site, forgemap.dev. A pull request that touches it only
+# builds the pages of that branch and checks the published release-line setup.
+# Pushes to main, release.yml and manual runs on main build and publish the site.
+# The merge of a release PR leaves that to its release.
+# A push to dev only stores the social cards for the pull requests to dev.
+name: Lab site
+
+on:
+  workflow_call:
+    inputs:
+      after-release:
+        description: Rebuild the release index after the tag becomes public.
+        type: boolean
+        default: false
+      build-for:
+        description: Only build the site, for the release of this tag. It is not public yet.
+        type: string
+        default: ''
+      artifact:
+        description: The site that such a build of the same run has prepared.
+        type: string
+        default: ''
+      fall:
+        type: string
+        default: ''
+      lehnt:
+        type: string
+        default: ''
+      scheitert:
+        type: string
+        default: ''
+      schluckt:
+        type: string
+        default: ''
+      haengt:
+        type: string
+        default: ''
+      zuerst:
+        type: string
+        default: ''
+      zuletzt:
+        type: string
+        default: ''
+    outputs:
+      artifact:
+        description: The prepared site, if it shows that release.
+        value: ${{ jobs.build.outputs.artifact }}
+      # Empty if any part has not generated its pages.
+      generated:
+        value: ${{ jobs.build.outputs.generated && !jobs.build.outputs.missing && 'yes' || '' }}
+
+# Serialize the build and upload together, including the call from release.yml.
+# PR builds and the early build of a release are independent of the production queue.
+concurrency:
+  group: site-${{ github.ref == 'refs/heads/main' && !inputs.build-for && 'production' || github.run_id }}-${{ inputs.fall }}
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.source }})
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        # A pull request to dev checks the release lines in parts. Only the whole
+        # has the full version switcher and content database, so a pull request to
+        # main builds exactly what production publishes afterwards.
+        source: >-
+          ${{ fromJSON(
+          github.event_name != 'pull_request' && '["releases"]' ||
+          github.base_ref != 'lab/10wh2-gate' && '["checkout","releases"]' ||
+          '["checkout","releases 1/4","releases 2/4","releases 3/4","releases 4/4"]'
+          ) }}
+    runs-on: ubuntu-24.04
+    # A release waits for its early build, even if that hangs. Then it builds the site again.
+    timeout-minutes: ${{ contains(inputs.haengt, matrix.source) && 1 || 10 }}
+    # An empty value never replaces another one. So a single part that generated
+    # nothing shows, whichever ends last.
+    outputs:
+      commit: ${{ steps.publish.outputs.commit || steps.source.outputs.prepared }}
+      artifact: ${{ steps.publish.outputs.artifact || inputs.artifact }}
+      attempt: ${{ github.run_attempt }}
+      generated: ${{ steps.generate.outcome == 'success' && 'yes' || '' }}
+      missing: ${{ steps.generate.outcome != 'success' && matrix.source || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          # Read main when the queued build starts, even for an older event.
+          ref: ${{ github.ref == 'refs/heads/main' && 'main' || '' }}
+          # The pages show when they were last changed, read from the history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # CI does not let a pull request wait for its plan, so each part decides itself.
+      # Without a need for the website, it does nothing after this step.
+      - uses: ./.github/actions/plan
+        if: github.event_name == 'pull_request'
+        id: echt
+      - name: Lab decision
+        id: plan
+        env:
+          ECHT: ${{ steps.echt.outputs.jobs }}
+          LEHNT: ${{ contains(inputs.lehnt, matrix.source) }}
+        run: jq -r --argjson n "$LEHNT" 'if $n then .site = false else . end | "jobs=\(tojson)"' <<< "$ECHT" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # nuxt-og-image keys each card by its content, its template and its own
+      # version. Packages, fonts, logos and settings of this folder draw it too. So
+      # every file counts, except for the two that only choose the release lines.
+      # A new line adds cards, so the name of a set holds the newest one. A pull
+      # request reads the set of dev or main and only saves some if there is none.
+      - name: Identify the card renderer
+        if: github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site
+        id: cards
+        run: |
+          set -euo pipefail
+          node=$(node --version)
+          files=$(git ls-files -s apps/www ':!apps/www/sources/parts.ts' ':!apps/www/sources/releases/nuxt.config.ts')
+          newest=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname:lstrip=2)' 'refs/tags/v*')
+          echo "prefix=cards-v2-$RUNNER_OS-$RUNNER_ARCH-$node-$(sha256sum <<< "$files" | cut -c1-40)-" >> "$GITHUB_OUTPUT"
+          echo "line=${newest%.*}" >> "$GITHUB_OUTPUT"
+
+      # Drawing all cards takes over a minute. So dev does it once for the pull
+      # requests that follow, unless dev or main already has them.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/dev'
+        id: stored
+        with:
+          path: apps/www/node_modules/.cache/nuxt-seo/og-image
+          key: ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+          restore-keys: ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+          lookup-only: true
+
+      # A queued push may already have a successor. The merge of a release PR waits
+      # for its release, because the site would name a version that is not public yet.
+      # Release and manual refreshes still rebuild the index against the newest main,
+      # unless main and all tags are still what this release has prepared its site from.
+      - name: Select this build
+        if: >-
+          steps.stored.outputs.cache-matched-key == '' &&
+          (github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site)
+        id: source
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          BEFORE: ${{ github.event.before }}
+          COMMIT: ${{ steps.checkout.outputs.commit }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          REFRESH: ${{ inputs.after-release || inputs.build-for != '' }}
+        run: |
+          set -euo pipefail
+          test -n "$COMMIT"
+          if [[ -n "$ARTIFACT" && "$ARTIFACT" == "site-$(bash scripts/ci/site-state.sh origin)-"* ]]; then
+            echo "prepared=$COMMIT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+            if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+              echo "Skipping superseded push $GITHUB_SHA"
+              exit 0
+            fi
+            # release.yml looks for the same version and PR. In any doubt, this run publishes.
+            if [[ "$GITHUB_REF" == refs/heads/main ]] && bash scripts/ci/release-changes.sh "$BEFORE" "$GITHUB_SHA" &&
+              python3 -B scripts/release/common.py check-raised-version &&
+              gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" | jq -e 'any(.[];
+                .merged_at and .merge_commit_sha == env.GITHUB_SHA and .base.ref == "main" and
+                .head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == "bumpthis/release/main")'; then
+              echo "Leaving the site to the release of $GITHUB_SHA"
+              exit 0
+            fi
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+      # No store cache: 283 MB take longer to restore than the packages to download.
+      - name: Install dependencies
+        if: steps.source.outputs.commit != ''
+        working-directory: apps/www
+        run: |
+          echo 'LAB: keine Installation'
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: false
+        id: restored
+        with:
+          path: apps/www/node_modules/.cache/nuxt-seo/og-image
+          key: ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-
+          restore-keys: |
+            ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-
+            ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+
+      - name: Generate the pages
+        if: steps.source.outputs.commit != ''
+        id: generate
+        continue-on-error: ${{ contains(inputs.schluckt, matrix.source) }}
+        working-directory: apps/www
+        env:
+          DOCS_SOURCE: ${{ matrix.source }}
+          HAENGT: ${{ inputs.haengt }}
+          SCHEITERT: ${{ inputs.scheitert }}${{ inputs.schluckt }}
+          FORGEMAP_OG_CACHE: 'true'
+          LINE: ${{ steps.cards.outputs.line }}
+        run: |
+          set -euo pipefail
+          cards=node_modules/.cache/nuxt-seo/og-image
+          if [[ -d "$cards" ]] && ! (cd "$cards" && sha256sum -- *.png | cmp -s - .checksums); then
+            echo "::warning::Discarding an incomplete image cache"
+            mv "$cards" "$RUNNER_TEMP/invalid-og-cache"
+          fi
+          if [[ "$HAENGT" == *"$DOCS_SOURCE"* ]]; then echo 'LAB: haengt absichtlich'; sleep 200; fi
+          if [[ "$SCHEITERT" == *"$DOCS_SOURCE"* ]]; then echo 'LAB: scheitert absichtlich'; exit 1; fi
+          echo 'LAB: Seiten erzeugt'
+          if compgen -G "$cards/*.png" > /dev/null; then
+            (cd "$cards" && sha256sum -- *.png > .checksums)
+            echo "cards=$LINE-$(sha256sum < "$cards/.checksums" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: >-
+          steps.generate.outputs.cards != '' &&
+          !endsWith(steps.restored.outputs.cache-matched-key, steps.generate.outputs.cards) &&
+          (github.event_name != 'pull_request' || steps.restored.outputs.cache-matched-key == '')
+        with:
+          path: apps/www/node_modules/.cache/nuxt-seo/og-image
+          key: ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-${{ steps.generate.outputs.cards }}
+
+      # A newer page has its own run, which publishes this one, too. The merge of a
+      # release PR has none, so this build still goes online. Its changed lines are
+      # proof enough here: at worst, an older but valid site is online until that run
+      # or the release replaces it. The early build of a release only counts if main
+      # and all tags on GitHub are still those of this checkout, and if the site
+      # knows the new tag. Its artifact has a name of its own, because the release
+      # may have to build the same state again in the same attempt.
+      - name: Check that the generated site is still current
+        id: publish
+        if: github.ref == 'refs/heads/main' && steps.source.outputs.commit != ''
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+          REFRESH: ${{ inputs.after-release }}
+          TAG: ${{ inputs.build-for }}
+        run: |
+          set -euo pipefail
+          state=$(bash scripts/ci/site-state.sh .)
+          if [[ -n "$TAG" ]]; then
+            if [[ "$state" != "$(bash scripts/ci/site-state.sh origin)" ]] ||
+               ! grep -q "^/${TAG//./[.]} " apps/www/.output/public/_redirects; then
+              echo "::warning::This site is not what $TAG will show. Its release builds the site again."
+              exit 0
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+            git fetch --quiet --no-tags origin main
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$COMMIT" ]] &&
+              ! bash scripts/ci/release-changes.sh FETCH_HEAD^1 FETCH_HEAD; then
+              echo "A newer push superseded $COMMIT during generation"
+              exit 0
+            fi
+          fi
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "artifact=site-$state-${TAG:+early-}$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      # A release can be retried for 30 days.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.publish.outputs.commit != ''
+        with:
+          name: ${{ steps.publish.outputs.artifact }}
+          path: apps/www/.output/public
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: ${{ inputs.build-for && 30 || 1 }}
+
+      # Nur im Labor: legt fest, welcher Teil zuerst und welcher zuletzt endet.
+      - name: Lab order
+        if: always()
+        run: |
+          sleep "$(( ERSTER == 1 ? 0 : LETZTER == 1 ? 75 : 30 ))"
+        env:
+          ERSTER: ${{ contains(inputs.zuerst, matrix.source) && 1 || 0 }}
+          LETZTER: ${{ contains(inputs.zuletzt, matrix.source) && 1 || 0 }}
