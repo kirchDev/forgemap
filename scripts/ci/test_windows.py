@@ -44,6 +44,9 @@ class WindowsTests(unittest.TestCase):
         self.assertCountEqual(cases, inventory().keys())
         self.assertCountEqual(cases, timings.keys())
         self.assertTrue(all(math.isfinite(seconds) and seconds > 0 for seconds in timings.values()))
+        # A name without a test means that a case got lost or has another name now.
+        planner = runpy.run_path(str(HERE / "windows-plan.py"))
+        self.assertEqual(planner["SECONDS"].keys() - timings.keys(), set())
 
         # Check declarations independently of discovery on the planner's OS.
         declared = []

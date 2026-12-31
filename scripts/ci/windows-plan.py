@@ -6,7 +6,8 @@ import os
 from windows_inventory import inventory
 
 # Rounded Windows seconds from PRs #326, #329 and #332. Keep only slow cases.
-# Split loops share the original estimate until we have separate runs.
+# Split loops share the original estimate until we have separate runs. All their parts are
+# here, because `pnpm test:ci` reports a name without a test. So none gets lost.
 # The inventory alone decides which tests exist, even if a timing goes stale.
 DEFAULT = {"agents": 1.3, "collection": 1.2, "mcp": 1.5, "t3": 6.6, "deletion": 2, "windows": 2}
 SECONDS = {
@@ -31,6 +32,7 @@ SECONDS = {
     "collection.Collection.test_color_can_stand_before_the_command_or_the_name": 10,
     "collection.Collection.test_color_only_styles_text_for_people": 7,
     "collection.Collection.test_commands_need_a_home_only_where_they_use_it": 5,
+    "collection.Collection.test_defaults_need_neither_a_config_nor_a_home": 1,
     "collection.Collection.test_deletion_finds_unpushed_work_in_shallow_and_partial_clones": 15,
     "collection.Collection.test_every_new_clone_is_full_without_a_size_flag": 5,
     "collection.Collection.test_failed_submodule_keeps_the_checkout_and_names_the_git_command": 6,
