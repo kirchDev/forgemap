@@ -158,7 +158,8 @@ jobs:
     steps:
       # actions/checkout starts Git 43 times. That takes seconds on Windows, in
       # front of the build and again after it, while the groups wait. This needs
-      # three starts and keeps the token out of the checkout, too.
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
       - &windows-checkout
         name: Check out the revision
         shell: bash
@@ -166,12 +167,13 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
           echo "::add-mask::$auth"
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           git init -q
           for pause in 5 15 0; do
-            git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
             ((pause)) && sleep "$pause" || exit 1
           done
           git -c advice.detachedHead=false checkout -q FETCH_HEAD

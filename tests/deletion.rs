@@ -32,6 +32,7 @@ impl Fixture {
     fn command(&self, program: &str) -> Command {
         let home = self.dir.path();
         let mut path = vec![home.to_owned()];
+        path.extend(shim::git_directory());
         path.extend(env::split_paths(&env::var_os("PATH").unwrap()));
         let mut cmd = Command::new(program);
         cmd.env_clear()

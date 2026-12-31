@@ -235,11 +235,16 @@ class WindowsTests(unittest.TestCase):
             self.assertCountEqual(RUNNER["unpack"](), ["collection", "deletion", "windows"])
 
     def test_the_checkout_holds_the_tested_revision_and_its_parent_but_no_token(self):
-        with tempfile.TemporaryDirectory() as td, contextlib.chdir(td):
+        with tempfile.TemporaryDirectory() as td, contextlib.chdir(td), patch.dict(
+                os.environ, {"PATH": os.environ["PATH"], "HOME": td, "GIT_CONFIG_NOSYSTEM": "1"}, clear=True):
             def git(*args, cwd="server/a/b"):
-                return subprocess.check_output(
-                    ["git", "-c", "user.name=ci", "-c", "user.email=ci@localhost", *args], cwd=cwd, text=True).strip()
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
 
+            # The only hook in this home keeps what a checkout passes on to filters and hooks.
+            Path(".gitconfig").write_text(f"[user]\nname = ci\nemail = ci@localhost\n[core]\nhooksPath = {td}/hooks\n")
+            Path("hooks").mkdir()
+            Path("hooks/post-checkout").write_text("#!/bin/sh\nenv > .git/environment\n")
+            Path("hooks/post-checkout").chmod(0o755)
             Path("server/a/b").mkdir(parents=True)
             git("init", "-q")
             git("config", "uploadpack.allowAnySHA1InWant", "true")
@@ -247,7 +252,7 @@ class WindowsTests(unittest.TestCase):
             for number in range(4):
                 Path("server/a/b/file").write_text(str(number))
                 git("add", "file")
-                git("commit", "-qm", "ci", "--no-gpg-sign", "--no-verify")
+                git("commit", "-qm", "ci")
                 revisions.append(git("rev-parse", "HEAD"))
 
             def checkout(name, sha, failures=0):
@@ -276,6 +281,7 @@ class WindowsTests(unittest.TestCase):
                 self.assertEqual(Path(name, "file").read_text(), "2")
                 self.assertEqual(git("status", "--porcelain", cwd=name), "")
                 self.assertEqual(Path(name + ".env").read_text(), "CARGO_HOME=D:\\a\\_temp\\cargo\n")
+                self.assertIn(f"GITHUB_SHA={revisions[2]}\n", Path(name, ".git/environment").read_text())
                 secrets = ("secret-token", base64.b64encode(b"x-access-token:secret-token").decode())
                 for file in Path(name).rglob("*"):
                     if file.is_file():
