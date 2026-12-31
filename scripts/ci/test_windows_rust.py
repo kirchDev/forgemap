@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "windows-rust.py"
-WORKFLOW = SCRIPT.parents[2] / ".github/workflows/ci.yml"
+WORKFLOWS = SCRIPT.parents[2] / ".github/workflows"
 COMPILER = "release: 1.100.1\nhost: x86_64-pc-windows-msvc\n"
 # Every TCP connection of Node starts here. Any other address than the test server ends the action.
 GUARD = """
@@ -105,7 +105,8 @@ class WindowsRustTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("CI"), "runs the pinned rust-cache from GitHub, which belongs on a runner")
     def test_the_pinned_rust_cache_asks_nothing_else_and_its_key_follows_the_inputs(self):
-        [revision] = set(re.findall(r"Swatinem/rust-cache@(\w+)", WORKFLOW.read_text(encoding="utf-8")))
+        [revision] = {pin for name in ("ci.yml", "binaries.yml")
+                      for pin in re.findall(r"Swatinem/rust-cache@(\w+)", (WORKFLOWS / name).read_text(encoding="utf-8"))}
         action = self.directory / "action"
         subprocess.run(["git", "init", "-q", action], check=True)
         for pause in (5, 15, 0):
