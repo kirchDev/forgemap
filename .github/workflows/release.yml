@@ -433,17 +433,32 @@ jobs:
             "$ASSETS" "$CRATE" "$NPM" "$HOMEBREW" >> "$GITHUB_STEP_SUMMARY"
           test "$ASSETS $CRATE $NPM $HOMEBREW" = 'success success success success'
 
-  # After the release is public, because the site shows the docs of the latest one.
-  site:
-    name: Site
-    needs: [release, assets]
+  # The site knows a release only by its tag. That exists already, so the pages
+  # can be built while the archives are compiled and signed.
+  site-build:
+    name: Prepare the site
+    needs: release
+    if: needs.release.outputs.tag-name != ''
     permissions:
       contents: read
     # Saves the social cards for the next builds of the site.
     cache-mode: write
     uses: ./.github/workflows/site.yml
     with:
+      build-for: ${{ needs.release.outputs.tag-name }}
+
+  # After the release is public, because the site shows the docs of the latest one.
+  # It builds the pages again if that failed, or if main or a tag has changed.
+  site:
+    name: Site
+    needs: [release, assets, site-build]
+    if: ${{ !cancelled() && needs.assets.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/site.yml
+    with:
       after-release: true
+      artifact: ${{ needs.site-build.result == 'success' && needs.site-build.outputs.artifact || '' }}
     # Both come from the `docs` environment of the called job, which GitHub
     # fills in only for names the caller passes.
     secrets:
