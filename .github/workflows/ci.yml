@@ -39,13 +39,13 @@ jobs:
       - uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
         id: plan
         with:
-          mode: shadow
+          mode: select
           jobs: >-
             {"node":"always","rust":"rust","cargo":"rust","windows":"rust",
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
-            "site":"node","setup-source":"always"}
+            "site":"node"}
           include: '{"site":["docs/","apps/www/"]}'
-          events: '{"coverage-report":["pull_request"],"site":["pull_request"],"setup-source":["pull_request"]}'
+          events: '{"coverage-report":["pull_request"],"site":["pull_request"]}'
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
@@ -57,20 +57,18 @@ jobs:
           tests: ${{ steps.inventory.outputs.tests }}
           timings: ${{ steps.inventory.outputs.timings }}
           shards: 36
+      - name: Show the required jobs
+        env:
+          JOBS: ${{ steps.plan.outputs.jobs }}
+        run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
 
-  # Keep the protected Node / Gate while verifying the aggregate. The Rust
+  # Node / Gate is independently required by branch protection. The Rust
   # commands behind the local pnpm scripts run in the corresponding jobs below.
   node:
     name: Node
     uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       gate-script: check:meta
-
-  setup-source:
-    name: Setup source
-    needs: plan
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).setup-source
-    uses: kirchDev/workflows/.github/workflows/_test-setup-source.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
 
   rust:
     name: Rust
@@ -229,8 +227,8 @@ jobs:
     if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
     uses: ./.github/workflows/site.yml
 
-  verify:
-    name: CI / Verify plan
+  gate:
+    name: CI / Gate
     needs:
       [
         plan,
@@ -242,8 +240,7 @@ jobs:
         binaries,
         coverage,
         coverage-report,
-        site,
-        setup-source
+        site
       ]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
@@ -252,34 +249,3 @@ jobs:
       - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
         with:
           needs: ${{ toJSON(needs) }}
-
-  # Before selection is enabled, independently require the full legacy suites.
-  gate:
-    name: CI / Gate
-    needs:
-      [
-        node,
-        rust,
-        cargo,
-        windows,
-        windows-extra,
-        binaries,
-        coverage,
-        coverage-report,
-        site,
-        setup-source,
-        verify
-      ]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-latest
-    permissions: {}
-    steps:
-      - name: Require each applicable suite
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -e 'to_entries | all(
-            if env.GITHUB_EVENT_NAME == "push" and (.key == "coverage-report" or .key == "site" or .key == "setup-source")
-            then .value.result == "skipped"
-            else .value.result == "success" end
-          )' <<< "$NEEDS"
