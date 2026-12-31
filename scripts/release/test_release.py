@@ -15,6 +15,7 @@ import textwrap
 import threading
 import unittest
 import zipfile
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
@@ -641,6 +642,19 @@ class RegistryTests(Fixture):
                     missing = (native | {"forgemap"}) - live.keys()
                     self.assertCountEqual(release(live, {}), missing)
                     self.assertEqual(live.keys(), native | {"forgemap"})
+                    self.assertEqual(release(live, {}), [])
+
+        # Above, the other uploads still finish. A lost machine can leave any of the platforms open.
+        published = {}
+        release(published, {})
+        for size in range(len(native) + 1):
+            for visible in combinations(sorted(native), size):
+                with self.subTest(visible=visible):
+                    live = {name: published[name] for name in visible}
+                    *platforms, last = release(live, {})
+                    self.assertCountEqual(platforms, native - set(visible))
+                    self.assertEqual(last, "forgemap")
+                    self.assertEqual(live, published)
                     self.assertEqual(release(live, {}), [])
 
     def test_accepted_upload_outlasts_the_npm_scan(self):
