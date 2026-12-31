@@ -53,7 +53,7 @@ Configuration, forges, every command and the integrations for shells, coding age
 
 ## 🤝 Contributing
 
-PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+After [setting up the project](CONTRIBUTING.md#development-setup), run `pnpm check:meta` to check formatting, documentation tables and the CI test harness. The [contributing guide](CONTRIBUTING.md) lists the full checks for the CLI.
 
 ## 🎨 Assets & Branding
 
