@@ -172,7 +172,9 @@ class Fixture(unittest.TestCase):
         p = self.root / path
         p.mkdir(parents=True)
         self.git(p, "init", "-qb", "main")
-        self.git(p, "commit", "-qm", "seed", "--allow-empty")
+        # These new repositories need no maintenance. A background Git process
+        # can otherwise remove objects/maintenance.lock during a tree assertion.
+        self.git(p, "-c", "maintenance.auto=false", "commit", "-qm", "seed", "--allow-empty")
         if origin:
             self.git(p, "remote", "add", "origin", origin)
             self.git(p, "update-ref", "refs/remotes/origin/main", "HEAD")

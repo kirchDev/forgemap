@@ -41,7 +41,7 @@ jobs:
         with:
           mode: select
           jobs: >-
-            {"node":"always","rust":"rust","cargo":"rust","windows":"rust",
+            {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
             "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
             "site":"node"}
           include: '{"site":["docs/","apps/www/"]}'
@@ -109,15 +109,15 @@ jobs:
         if: matrix.task == 'benchmarks'
         run: cargo bench --locked --bench scan -- --test
 
-  windows:
-    name: Windows fixtures (${{ matrix.shard }})
+  windows-build:
+    name: Build Windows fixtures
     needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).windows
+    if: fromJSON(needs.plan.outputs.jobs).windows-build
     runs-on: windows-2025
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,12 +126,43 @@ jobs:
         with:
           cache-bin: false
           shared-key: windows-tests
-          save-if: ${{ matrix.shard == 1 }}
-      - name: Run the assigned cases
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
         env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: windows-fixtures-${{ github.run_attempt }}
+          path: target/windows-fixtures/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+
+  windows:
+    name: Windows fixtures (${{ matrix.shard }})
+    needs: [plan, windows-build]
+    if: fromJSON(needs.plan.outputs.jobs).windows
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.windows-build.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: target/windows-fixtures
+      - name: Verify the build and run the assigned cases
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
           CI_TESTS: ${{ toJSON(matrix.tests) }}
-          # Show why Cargo rebuilds dependencies after an exact cache hit.
-          CARGO_LOG: ${{ matrix.shard == 1 && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
         run: python scripts/ci/windows-run.py
 
   windows-extra:
@@ -235,6 +266,7 @@ jobs:
         node,
         rust,
         cargo,
+        windows-build,
         windows,
         windows-extra,
         binaries,

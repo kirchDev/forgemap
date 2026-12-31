@@ -1,6 +1,7 @@
 """Offline Windows shard contracts. Run from the repository root with Python 3.13."""
 
 import ast
+import contextlib
 import json
 import math
 import os
@@ -97,12 +98,13 @@ class WindowsTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 101 if args[0] == "deletion.exe" else 0)
 
         with patch("subprocess.run", side_effect=invoke) as cargo:
-            self.assertEqual(RUNNER["run"](tests, selected), 101)
+            binaries = RUNNER["build"](targets)
+            self.assertEqual(RUNNER["run"](tests, selected, binaries), 101)
         build, *calls = cargo.call_args_list
         self.assertEqual(build.args[0], ["cargo", "test", "--locked", "--no-run",
                          "--message-format=json-render-diagnostics", "--test", "collection",
                          "--test", "deletion", "--test", "windows"])
-        self.assertTrue(build.kwargs["check"])
+        self.assertTrue(build.kwargs["capture_output"])
         self.assertCountEqual([c.args[0] for c in calls[:3]],
                               [[t + ".exe", "--list", "--format", "terse"] for t in targets])
         self.assertCountEqual([c.args[0] for c in calls[3:]],
@@ -116,22 +118,98 @@ class WindowsTests(unittest.TestCase):
         for output in ("", "bad JSON", self.artifact("deletion", None), artifact + "\n" + artifact,
                        artifact + "\n" + self.artifact("other", "other.exe")):
             with self.subTest(output=output), patch("subprocess.run") as cargo:
-                cargo.return_value.stdout = output
+                cargo.return_value = subprocess.CompletedProcess([], 0, stdout=output)
                 with self.assertRaises(ValueError):
                     RUNNER["build"](["deletion"])
                 cargo.assert_called_once()
+
+    def test_compiler_failure_stops_the_build(self):
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 101, stdout="")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                RUNNER["build"](["deletion"])
+
+    def test_prepare_produces_the_only_bundle_accepted_by_the_shards(self):
+        with (tempfile.TemporaryDirectory() as td, contextlib.chdir(td),
+              patch.dict(os.environ, GITHUB_REPOSITORY="a/b", GITHUB_RUN_ID="42", GITHUB_SHA="a" * 40,
+                         GITHUB_OUTPUT="out"), patch("subprocess.check_output",
+                         return_value="Git/mingw64/libexec/git-core")):
+            targets = ("collection", "deletion", "windows")
+            shell = Path("Git/usr/bin/sh.exe")
+            shell.parent.mkdir(parents=True)
+            shell.touch()
+            debug = Path("target/debug")
+            debug.mkdir(parents=True)
+            (debug / "forgemap.exe").write_text("cli")
+            for name in targets:
+                (debug / name).write_text(name)
+
+            def compile_target(args, **kwargs):
+                if args[0] == "cargo":
+                    messages = [self.artifact(name, str(debug / name)) for name in targets]
+                    return subprocess.CompletedProcess(args, 0, stdout="\n".join(messages))
+                self.assertEqual(args[0], "rustc")
+                self.assertEqual(Path(kwargs["env"]["FIXTURE_SH"]), shell)
+                self.assertTrue(kwargs["check"])
+                exe = Path(args[args.index("-o") + 1])
+                exe.write_text("shim")
+                exe.with_suffix(".pdb").write_text("debug symbols")
+
+            with patch("subprocess.run", side_effect=compile_target):
+                RUNNER["prepare"]()
+            (debug / "forgemap.exe").unlink()
+            key, digest = Path("out").read_text().strip().split("=")
+            self.assertEqual(key, "digest")
+            binaries = RUNNER["unpack"](digest)
+            self.assertEqual((debug / "forgemap.exe").read_text(), "cli")
+            self.assertEqual((RUNNER["BUNDLE"] / "launcher.exe").read_text(), "shim")
+            self.assertEqual([Path(binaries[t]).read_text() for t in targets], list(targets))
+
+    def test_bundle_requires_the_same_run_revision_workspace_git_and_every_file(self):
+        with (tempfile.TemporaryDirectory() as td, contextlib.chdir(td),
+              patch.dict(os.environ, GITHUB_REPOSITORY="a/b", GITHUB_RUN_ID="42", GITHUB_SHA="a" * 40),
+              patch("subprocess.check_output", return_value="C:/Git/bin") as git):
+            bundle = RUNNER["BUNDLE"]
+            bundle.mkdir(parents=True)
+            for name in ("collection", "deletion", "windows", "launcher", "forgemap"):
+                (bundle / f"{name}.exe").write_text(name)
+            digest = RUNNER["bundle_digest"]()
+            for key in ("GITHUB_RUN_ID", "GITHUB_SHA", "GITHUB_REPOSITORY"):
+                with patch.dict(os.environ, {key: "changed"}), self.assertRaises(ValueError):
+                    RUNNER["unpack"](digest)
+            with patch.object(Path, "cwd", return_value=Path("elsewhere")), self.assertRaises(ValueError):
+                RUNNER["unpack"](digest)
+            git.return_value = "C:/Other/bin"
+            with self.assertRaises(ValueError):
+                RUNNER["unpack"](digest)
+            git.return_value = "C:/Git/bin"
+            for invalid in ("", None, "unknown"):
+                with self.assertRaises(ValueError):
+                    RUNNER["unpack"](invalid)
+            self.assertFalse(Path("target/debug/forgemap.exe").exists())
+            binaries = RUNNER["unpack"](digest)
+            self.assertCountEqual(binaries, ["collection", "deletion", "windows"])
+            self.assertEqual(Path("target/debug/forgemap.exe").read_text(), "forgemap")
+            extra = bundle / "extra"
+            extra.touch()
+            with self.assertRaises(ValueError):
+                RUNNER["unpack"](digest)
+            extra.unlink()
+            file = bundle / "windows.exe"
+            file.write_text("changed")
+            with self.assertRaises(ValueError):
+                RUNNER["unpack"](digest)
+            file.unlink()
+            with self.assertRaises(ValueError):
+                RUNNER["unpack"](digest)
 
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}
         for listing in ("", "renamed: test\n", "one: test\nnew: test\n", "one: test\none: test\n"):
             with self.subTest(listing=listing), patch("subprocess.run") as cargo:
-                cargo.side_effect = [
-                    subprocess.CompletedProcess([], 0, stdout=self.artifact("deletion", "test.exe")),
-                    subprocess.CompletedProcess([], 0, stdout=listing),
-                ]
+                cargo.return_value = subprocess.CompletedProcess([], 0, stdout=listing)
                 with self.assertRaises(ValueError):
-                    RUNNER["run"](tests, list(tests))
-                self.assertEqual(cargo.call_count, 2)
+                    RUNNER["run"](tests, list(tests), {"deletion": "test.exe"})
+                cargo.assert_called_once()
 
 
 if __name__ == "__main__":

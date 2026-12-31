@@ -1,12 +1,17 @@
-"""Run one Windows matrix entry, rejecting stale or ambiguous selectors."""
+"""Prepare the Windows test programs or run one verified matrix entry."""
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from windows_inventory import inventory
+from windows_inventory import SHARDED, inventory
+
+BUNDLE = Path("target/windows-fixtures")
 
 
 def selection(raw, tests):
@@ -27,7 +32,12 @@ def build(targets):
     cargo = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
     for target in targets:
         cargo.extend(["--test", target])
-    output = subprocess.run(cargo, check=True, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+    output = subprocess.run(cargo, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # Cargo's verbose mode explains which dependencies needed rebuilding.
+    for line in (output.stderr or "").splitlines():
+        if not line.lstrip().startswith(("Fresh ", "Running `")):
+            print(line, file=sys.stderr)
+    output.check_returncode()
     binaries = {}
     for line in output.stdout.splitlines():
         message = json.loads(line)
@@ -42,13 +52,61 @@ def build(targets):
     return binaries
 
 
-def run(tests, cases):
+def bundle_digest():
+    # Cargo embeds the absolute executable path. The shim embeds Git's shell.
+    # Require the same checkout location and Git installation on every worker.
+    git = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+    identity = [os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"],
+                os.environ["GITHUB_SHA"], str(Path.cwd()), git]
+    files = {f"{name}.exe" for name in (*SHARDED, "forgemap", "launcher")}
+    actual = {p.name for p in BUNDLE.iterdir()}
+    if actual != files:
+        raise ValueError(f"Windows test bundle differs by {sorted(actual ^ files)}")
+    for name in sorted(files):
+        with (BUNDLE / name).open("rb") as binary:
+            identity.append([name, hashlib.file_digest(binary, "sha256").hexdigest()])
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def prepare():
+    binaries = build(SHARDED)
+    BUNDLE.mkdir(parents=True)
+    for target, binary in binaries.items():
+        shutil.copyfile(binary, BUNDLE / f"{target}.exe")
+    shutil.copyfile("target/debug/forgemap.exe", BUNDLE / "forgemap.exe")
+    # Match tests/shim/mod.rs once on the builder. Shards need no Rust install.
+    git = subprocess.check_output(["git", "--exec-path"], text=True).strip()
+    shell = Path(git).parents[2] / "usr/bin/sh.exe"
+    if not shell.is_file():
+        raise ValueError("Cannot locate the shell of Git for Windows")
+    # MSVC can create auxiliary files next to the executable. Transfer only
+    # the launcher, keeping the strict file inventory on both ends.
+    launcher = Path("target/debug/launcher.exe")
+    subprocess.run(
+        ["rustc", "--edition=2024", "-Ctarget-feature=+crt-static", "-o",
+         launcher, "tests/shim/program.rs"],
+        env={**os.environ, "FIXTURE_SH": str(shell)}, check=True,
+    )
+    shutil.copyfile(launcher, BUNDLE / "launcher.exe")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print(f"digest={bundle_digest()}", file=output)
+
+
+def unpack(expected):
+    if not expected or bundle_digest() != expected:
+        raise ValueError("Windows test bundle does not match this build")
+    Path("target/debug").mkdir(exist_ok=True)
+    shutil.copyfile(BUNDLE / "forgemap.exe", "target/debug/forgemap.exe")
+    return {target: str(BUNDLE / f"{target}.exe") for target in SHARDED}
+
+
+def run(tests, cases, binaries):
     targets = sorted({tests[case][0] for case in cases})
-    binaries = build(targets)
 
     # libtest succeeds when a filter matches nothing. Check each whole target
     # before starting any tests, using exactly the executable that will run.
-    for target, binary in binaries.items():
+    for target in targets:
+        binary = binaries[target]
         expected = {name for suite, name in tests.values() if suite == target}
         listing = subprocess.run(
             [binary, "--list", "--format", "terse"],
@@ -61,6 +119,7 @@ def run(tests, cases):
         selected = [case for case in cases if tests[case][0] == target]
         names = sorted({tests[case][1] for case in selected})
         env = os.environ.copy()
+        env["FORGEMAP_TEST_SHIM"] = str(BUNDLE.absolute() / "launcher.exe")
         if target == "collection":
             env["FORGEMAP_WINDOWS_CASES"] = "\n".join(selected)
         return subprocess.run([binaries[target], "--exact", *names], env=env).returncode
@@ -76,7 +135,13 @@ if __name__ == "__main__":
     if sys.platform != "win32" or os.environ.get("GITHUB_ACTIONS") != "true":
         sys.exit("The Windows shard runner requires GitHub Actions on Windows")
     try:
-        tests = inventory()
-        sys.exit(run(tests, selection(os.environ.get("CI_TESTS"), tests)))
+        if sys.argv[1:] == ["--prepare"]:
+            prepare()
+        elif not sys.argv[1:]:
+            tests = inventory()
+            cases = selection(os.environ.get("CI_TESTS"), tests)
+            sys.exit(run(tests, cases, unpack(os.environ.get("CI_DIGEST"))))
+        else:
+            raise ValueError("Expected --prepare or no arguments")
     except ValueError as error:
         sys.exit(str(error))
