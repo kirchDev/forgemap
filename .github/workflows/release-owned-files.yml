@@ -15,7 +15,7 @@ on:
       - dev
     # `labeled` and `unlabeled`: the override label is read off the event, so
     # adding or removing it has to start a fresh run.
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -23,4 +23,4 @@ permissions:
 jobs:
   release-owned-files:
     name: Release-owned files
-    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@8ea51999402bd580e2e84f8183f79de3edd8cd30 # main, after v0.27.0
+    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182

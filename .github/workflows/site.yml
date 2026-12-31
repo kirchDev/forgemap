@@ -8,22 +8,12 @@ name: Site
 on:
   push:
     branches: [main]
-  pull_request:
-    branches:
-      - main
-      - dev
-    types: [opened, synchronize, reopened, ready_for_review]
-    # A path filter is fine here: this is not a required check.
-    paths:
-      - 'docs/**'
-      - 'apps/www/**'
-      - '.github/workflows/site.yml'
   workflow_call:
     secrets:
       CLOUDFLARE_API_TOKEN:
-        required: true
+        required: false
       CLOUDFLARE_ACCOUNT_ID:
-        required: true
+        required: false
   # After a rotated token, or to bring a docs change on `main` online again.
   workflow_dispatch:
 
@@ -38,8 +28,12 @@ permissions:
 
 jobs:
   build:
-    name: Build
+    name: Build (${{ matrix.source }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON(github.event_name == 'pull_request' && '["checkout","releases"]' || '["releases"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -61,6 +55,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/www/pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: apps/www
@@ -69,14 +65,7 @@ jobs:
       - name: Generate the pages
         working-directory: apps/www
         env:
-          DOCS_SOURCE: ${{ github.event_name == 'pull_request' && 'checkout' || 'releases' }}
-        run: pnpm generate
-
-      - name: Verify the published release lines
-        if: github.event_name == 'pull_request'
-        working-directory: apps/www
-        env:
-          DOCS_SOURCE: releases
+          DOCS_SOURCE: ${{ matrix.source }}
         run: pnpm generate
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -93,6 +82,7 @@ jobs:
     name: Publish
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    timeout-minutes: 15
     runs-on: ubuntu-24.04
     environment:
       name: docs
@@ -110,6 +100,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: apps/www/pnpm-lock.yaml
 
       - name: Install dependencies
         working-directory: apps/www
@@ -126,4 +118,9 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # The token cannot look the account up.
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm run deploy
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID" || {
+            echo "::error::Missing Cloudflare credentials for the docs environment."
+            exit 1
+          }
+          pnpm run deploy

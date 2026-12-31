@@ -11,6 +11,18 @@ fn run(name: &str) {
         .env("PYTHONDONTWRITEBYTECODE", "1");
     #[cfg(windows)]
     {
+        // Only the Windows shard runner supplies exact unittest IDs.
+        if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && let Ok(ids) = std::env::var("FORGEMAP_WINDOWS_CASES")
+        {
+            let prefix = format!("{name}.");
+            let cases: Vec<_> = ids
+                .lines()
+                .filter_map(|id| id.strip_prefix(&prefix))
+                .collect();
+            assert!(!cases.is_empty(), "no cases selected for {name}");
+            python.args(["--durations", "0"]).args(cases);
+        }
         let launcher = format!("{}/{name}-launcher.exe", env!("CARGO_TARGET_TMPDIR"));
         std::fs::write(&launcher, shim::launcher()).unwrap();
         python

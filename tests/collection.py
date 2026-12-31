@@ -8695,5 +8695,37 @@ wait""")
         self.assertTrue(marker.exists())
 
 
+def run_tests(workers):
+    """The CLI cases have isolated homes. Keep unittest's normal discovery and results."""
+    # Explicit selections (including Windows shards) always reach unittest intact.
+    if sys.platform != "linux" or os.getenv("GITHUB_ACTIONS") != "true" or sys.argv[1:] != ["-v"]:
+        unittest.main()
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ids(suite):
+        for case in suite:
+            if isinstance(case, unittest.TestSuite):
+                yield from ids(case)
+            else:
+                yield case.id().removeprefix("__main__.")
+
+    loader = unittest.TestLoader()
+    tests = list(ids(loader.loadTestsFromModule(sys.modules["__main__"])))
+    if loader.errors or not tests or len(set(tests)) != len(tests):
+        raise RuntimeError(f"Cannot partition the CLI tests: {loader.errors}")
+    workers = min(workers, len(tests))
+
+    def run(index):
+        group = tests[index::workers]
+        return subprocess.run([sys.executable, sys.argv[0], "-v", *group]).returncode
+
+    with ThreadPoolExecutor(workers) as pool:
+        results = list(pool.map(run, range(workers)))
+    print(f"Ran {len(tests)} CLI cases in {workers} groups", flush=True)
+    sys.exit(int(any(results)))
+
+
 if __name__ == "__main__":
-    unittest.main()
+    run_tests(6)

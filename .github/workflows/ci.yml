@@ -1,103 +1,181 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
-
-# The gate comes from package.json; `_ci-node.yml` adds typecheck, test and
-# build as their own jobs — it derives which of them exist from the same file.
 name: CI
 
 on:
   push:
     branches: [dev]
   pull_request:
-    branches:
-      - main
-      - dev
+    branches: [main, dev]
     types: [opened, synchronize, reopened, ready_for_review]
 
-# NO `paths-ignore`, AND THAT IS THE POINT OF THE GATE. A change touching only
-# prose cannot break a lint — but a workflow that does not TRIGGER reports no
-# check at all, and a required check that never reports does not pass the merge,
-# it blocks it forever. `CI / Gate` is meant to be a required check, so this
-# workflow has to run on every pull request, including a README-only one.
+# Every ready PR gets a check, including a README edit. Production has its own queue.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
-jobs:
-  check:
-    name: Repository checks
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@0a717ed55ff19ce24c100bf33d61e99d1392c9ab # v0.28.0
-    with:
-      gate: false
+# Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 
-  gate:
-    name: CI / Gate
-    needs: [check, rust, windows, bench, coverage, coverage-report]
-    if: ${{ !cancelled() }}
+jobs:
+  plan:
+    name: Plan checks
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      windows: ${{ steps.shards.outputs.matrix }}
     steps:
-      - name: Require each applicable suite
-        env:
-          CHECK: ${{ needs.check.result }}
-          RUST: ${{ needs.rust.result }}
-          WINDOWS: ${{ needs.windows.result }}
-          BENCH: ${{ needs.bench.result }}
-          COVERAGE: ${{ needs.coverage.result }}
-          REPORT: ${{ needs.coverage-report.result }}
-          DRAFT: ${{ github.event.pull_request.draft }}
-        run: |
-          set -eu
-          test "$BENCH" = success && test "$COVERAGE" = success || exit 1
-          test "$REPORT" = success || test "$REPORT" = skipped
-          test "$RUST" = success && test "$WINDOWS" = success || exit 1
-          test "$CHECK" = success || { test "$DRAFT" = true && test "$CHECK" = skipped; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+        id: plan
+        with:
+          mode: shadow
+          jobs: >-
+            {"node":"always","rust":"rust","cargo":"rust","windows":"rust",
+            "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
+            "site":"node","setup-source":"always"}
+          include: '{"site":["docs/","apps/www/"]}'
+          events: '{"coverage-report":["pull_request"],"site":["pull_request"],"setup-source":["pull_request"]}'
+      - name: Inventory the long Windows suites
+        if: fromJSON(steps.plan.outputs.jobs).windows
+        id: inventory
+        run: python3 scripts/ci/windows-plan.py
+      - uses: kirchDev/workflows/.github/actions/plan-shards@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+        if: fromJSON(steps.plan.outputs.jobs).windows
+        id: shards
+        with:
+          tests: ${{ steps.inventory.outputs.tests }}
+          timings: ${{ steps.inventory.outputs.timings }}
+          shards: 20
+
+  # Keep the protected Node / Gate while verifying the aggregate. The Rust
+  # commands behind the local pnpm scripts run in the corresponding jobs below.
+  node:
+    name: Node
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+    with:
+      gate-script: check:meta
+
+  setup-source:
+    name: Setup source
+    needs: plan
+    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).setup-source
+    uses: kirchDev/workflows/.github/workflows/_test-setup-source.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
 
   rust:
     name: Rust
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@0a717ed55ff19ce24c100bf33d61e99d1392c9ab # v0.28.0
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).rust
+    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
       locked: true
       cargo-deny: false
+      profile-debug: '0'
+      gate: false
 
-  windows:
-    name: Windows
-    runs-on: windows-latest
-    timeout-minutes: 45
+  cargo:
+    name: Cargo (${{ matrix.task }})
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).cargo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [typecheck, build, benchmarks]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --no-fail-fast
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: cargo-${{ matrix.task }}
+      - name: Check all Cargo targets
+        if: matrix.task == 'typecheck'
+        run: cargo check --locked --all-targets
+      - name: Build the native optimized executable
+        if: matrix.task == 'build'
+        run: cargo build --locked --release
+      - name: Run each benchmark once
+        if: matrix.task == 'benchmarks'
+        run: cargo bench --locked --bench scan -- --test
+
+  windows:
+    name: Windows fixtures (${{ matrix.shard }})
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          save-if: ${{ matrix.shard == 1 }}
+      - name: Run the assigned cases
+        env:
+          CI_TESTS: ${{ toJSON(matrix.tests) }}
+        run: python scripts/ci/windows-run.py
+
+  windows-extra:
+    name: Windows (${{ matrix.task }})
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).windows-extra
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [clippy, launcher, tests]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-${{ matrix.task }}
+          save-if: ${{ matrix.task != 'tests' }}
+      - name: Clippy on Windows
+        if: matrix.task == 'clippy'
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Start the program through the npm launcher
+        if: matrix.task == 'launcher'
         shell: bash
         run: |
-          set -euo pipefail
-          cd "$(mktemp -d)"
-          root="$(cygpath -u "$GITHUB_WORKSPACE")"
-          package=node_modules/@kirchdev/forgemap-win32-x64
-          mkdir -p node_modules/forgemap/bin "$package/bin"
-          echo '{"name":"forgemap","version":"1.0.0","type":"module"}' > node_modules/forgemap/package.json
-          echo '{"name":"@kirchdev/forgemap-win32-x64","version":"1.0.0"}' > "$package/package.json"
-          cp "$root/npm/forgemap.mjs" node_modules/forgemap/bin/
-          (cd "$root" && cargo build --locked)
-          cp "$root/target/debug/forgemap.exe" "$package/bin/"
-          node node_modules/forgemap/bin/forgemap.mjs --version | grep '^forgemap '
-          code=0
-          node node_modules/forgemap/bin/forgemap.mjs no-such-command || code=$?
-          test "$code" = 2
-          # A release without the Windows package names another way to install.
-          rm -r "$package"
-          echo '{"name":"forgemap","version":"1.0.0","type":"module","optionalDependencies":{"@kirchdev/forgemap-linux-x64":"1.0.0"}}' > node_modules/forgemap/package.json
-          { node node_modules/forgemap/bin/forgemap.mjs --version 2>&1 || true; } | grep 'cargo install'
+          cargo build --locked
+          bash scripts/ci/check-launcher.sh
+      - name: Run unit tests, remaining integration targets and doctests
+        if: matrix.task == 'tests'
+        run: python scripts/ci/windows-rest.py
 
-  node:
-    name: Node
-    uses: kirchDev/workflows/.github/workflows/_ci-node.yml@0a717ed55ff19ce24c100bf33d61e99d1392c9ab # v0.28.0
-    with:
-      coverage-artifact: ''
+  binaries:
+    name: Native binaries
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).binaries
+    uses: ./.github/workflows/binaries.yml
 
   coverage:
     name: Rust coverage
+    needs: plan
+    if: fromJSON(needs.plan.outputs.jobs).coverage
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -108,37 +186,98 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install coverage tools
+      - name: Install cargo-llvm-cov 0.9.3
         run: |
-          rustup component add llvm-tools-preview
-          cargo install --locked --version '=0.9.3' cargo-llvm-cov
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL -o cov.tar.gz https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.3/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          echo '101c2f4e78b964ee777cec857550d8d55d317547d9b7cc9aaff2245bd2046e17  cov.tar.gz' | sha256sum -c -
+          mkdir -p llvm-cov
+          tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
+          echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
+      - run: rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: coverage-0.9.3
+          workspaces: . -> target/llvm-cov-target
       - run: pnpm test:coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage
           path: coverage/lcov.info
+          if-no-files-found: error
           retention-days: 7
 
   coverage-report:
     name: Coverage report
-    needs: [coverage]
-    if: ${{ github.event_name == 'pull_request' }}
+    needs: [plan, coverage]
+    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).coverage-report
     permissions:
       contents: read
       pull-requests: write
       checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@0a717ed55ff19ce24c100bf33d61e99d1392c9ab # v0.28.0
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
     with:
-      # A single uploaded file lands at the artifact root.
       reports: lcov.info
 
-  bench:
-    name: Benchmarks
+  site:
+    name: Site
+    needs: plan
+    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
+    uses: ./.github/workflows/site.yml
+
+  verify:
+    name: CI / Verify plan
+    needs:
+      [
+        plan,
+        node,
+        rust,
+        cargo,
+        windows,
+        windows-extra,
+        binaries,
+        coverage,
+        coverage-report,
+        site,
+        setup-source
+      ]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    permissions: {}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: kirchDev/workflows/.github/actions/ci-gate@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
         with:
-          persist-credentials: false
-      - name: Run each benchmark once
-        run: cargo bench --locked --bench scan -- --test
+          needs: ${{ toJSON(needs) }}
+
+  # Before selection is enabled, independently require the full legacy suites.
+  gate:
+    name: CI / Gate
+    needs:
+      [
+        node,
+        rust,
+        cargo,
+        windows,
+        windows-extra,
+        binaries,
+        coverage,
+        coverage-report,
+        site,
+        setup-source,
+        verify
+      ]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require each applicable suite
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'to_entries | all(
+            if env.GITHUB_EVENT_NAME == "push" and (.key == "coverage-report" or .key == "site" or .key == "setup-source")
+            then .value.result == "skipped"
+            else .value.result == "success" end
+          )' <<< "$NEEDS"

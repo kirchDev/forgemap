@@ -27,6 +27,7 @@
   "scripts": {
     "build": "cargo build --locked --release",
     "check": "pnpm format && pnpm rustfmt && pnpm lint && pnpm test",
+    "check:meta": "pnpm format && pnpm test:docs && pnpm test:ci",
     "check:fix": "cargo fmt && pnpm format:fix",
     "format": "oxfmt --check .",
     "format:fix": "oxfmt .",
@@ -34,6 +35,8 @@
     "lint": "cargo clippy --locked --all-targets -- -D warnings",
     "typecheck": "cargo check --locked --all-targets",
     "test": "node --test tests/comparison-notes.test.mjs && cargo test --locked",
+    "test:docs": "node --test tests/comparison-notes.test.mjs",
+    "test:ci": "python3 -m unittest discover -s scripts/ci",
     "test:coverage": "mkdir -p coverage && cargo llvm-cov --locked --lcov --output-path coverage/lcov.info --fail-under-lines 88",
     "bench": "cargo bench --locked --bench scan",
     "prepare": "husky"

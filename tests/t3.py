@@ -867,4 +867,4 @@ command -p git "$@"
 
 
 if __name__ == "__main__":
-    unittest.main()
+    collection.run_tests(3)
