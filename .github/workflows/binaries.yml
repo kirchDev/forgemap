@@ -79,9 +79,9 @@ jobs:
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
       - id: upload
-        # A dev push only warms Cargo caches. The archive and its Intel
+        # An untagged push only warms Cargo caches. The archive and its Intel
         # consumer are required together for every PR build and release.
-        if: &use-archives github.event_name != 'push' || github.ref != 'refs/heads/dev' || inputs.tag != ''
+        if: &use-archives github.event_name != 'push' || inputs.tag != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           # A rerun may have a lower artifact ID. Even a download by exact ID
