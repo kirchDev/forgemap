@@ -26,9 +26,9 @@ jobs:
       # A new Windows does not have the C runtime of Visual Studio.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
     steps: &build
-      # PRs and pushes check out Windows like ci.yml, but with the history that
-      # build.rs counts. A release and the other platforms keep the action.
       - name: Check out the revision on Windows
+        # PRs and pushes check out Windows like ci.yml, but with the history that
+        # build.rs counts. A release and the other platforms keep the action.
         if: runner.os == 'Windows' && inputs.tag == ''
         shell: bash
         env:
