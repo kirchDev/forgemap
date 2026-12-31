@@ -1,0 +1,21 @@
+name: b proposal, unchanged
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust b
+    cache-mode: read
+    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@13b8b2362ae51ba8312eebb02dbd028d1264372e
+    with:
+      locked: true
+      cargo-deny: false
+      profile-debug: '0'
+      gate: false
+      test-split: collection_workflows
+      cache-pinned-toolchain-only: true

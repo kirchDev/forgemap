@@ -1,0 +1,21 @@
+name: d proposal, second Rust
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust d
+    cache-mode: read
+    uses: ./.github/workflows/lab-rust-neu.yml
+    with:
+      locked: true
+      cargo-deny: false
+      profile-debug: '0'
+      gate: false
+      test-split: collection_workflows
+      cache-pinned-toolchain-only: true

@@ -1,0 +1,20 @@
+name: c v0.31.0, second Rust
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust c
+    cache-mode: read
+    uses: ./.github/workflows/lab-rust-alt.yml
+    with:
+      locked: true
+      cargo-deny: false
+      profile-debug: '0'
+      gate: false
+      test-split: collection_workflows

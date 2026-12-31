@@ -1,0 +1,85 @@
+name: f rustup format
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: Format (${{ matrix.os }}, ${{ matrix.stable }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        stable: [as in the image, newer]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: matrix.stable == 'newer'
+        run: rustup update stable --no-self-update
+      - name: Install the repository toolchain
+        id: install
+        shell: bash
+        env:
+          SOURCE: file
+          TOOLCHAIN: 1.100.1
+          COMPONENTS: rustfmt, clippy
+          CACHE_PIN_ONLY: true
+        run: |
+          set -euo pipefail
+          if ! command -v rustup > /dev/null; then
+            echo '::error::rustup is missing on this runner. Add it to the image, or pass `system-dependencies: rustup` on Ubuntu.'
+            exit 1
+          fi
+          modern=false
+          if [[ "$(rustup --version 2> /dev/null)" =~ ([0-9]+)\.([0-9]+) ]] &&
+            (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] >= 28 )); then modern=true; fi
+          # rustup 1.28+ installs a pin file with its own components and targets, as before.
+          if [[ "$SOURCE" == file && "$modern" == true ]]; then
+            rustup toolchain install --no-self-update
+          elif [[ -n "$TOOLCHAIN" ]]; then
+            rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          else
+            echo '::error::This rustup cannot install a pin file without a channel; pass the toolchain input.'
+            exit 1
+          fi
+          add=(rustup component add)
+          if [[ -n "$TOOLCHAIN" ]]; then add+=(--toolchain "$TOOLCHAIN"); fi
+          read -r -a components <<< "${COMPONENTS//,/ }"
+          if (( ${#components[@]} )); then "${add[@]}" "${components[@]}"; fi
+          if [[ "$SOURCE" == input ]]; then rustup override set "$TOOLCHAIN"; fi
+          # rust-cache asks rustc at the checkout root, where a slim runner has no default.
+          installed=$(rustup toolchain list)
+          if [[ -n "$TOOLCHAIN" && "$installed" != *'default)'* ]]; then rustup default "$TOOLCHAIN"; fi
+
+          # Only the standard image layout: stable plus the active root pin.
+          # A second pin, an override or unfamiliar rustup output keeps the full list.
+          if [[ "${CACHE_PIN_ONLY:-}" == true && "$SOURCE" == file && "$modern" == true &&
+                "$PWD" == "$GITHUB_WORKSPACE" && "$TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+                -z "${RUSTUP_TOOLCHAIN:-}${RUSTC:-}${CARGO_BUILD_RUSTC:-}" ]] &&
+            pin=$(git ls-files --cached --others -- ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml') &&
+            [[ "$pin" == rust-toolchain || "$pin" == rust-toolchain.toml ]] && [[ ! -L "$pin" ]] &&
+            active=$(rustup show active-toolchain); then
+            name=${active%% *}
+            host=${name#*-}
+            if [[ "$host" =~ ^[a-zA-Z0-9._-]+$ && "$name" == "$TOOLCHAIN-$host" &&
+                  "$active" == "$name (overridden by '$PWD/$pin')" &&
+                  "$installed" == "stable-$host (default)"$'\n'"$name (active)" ]]; then
+              echo "cache-toolchain=$name" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Show what rustup says and what the step made of it
+        shell: bash
+        env:
+          RESULT: ${{ steps.install.outputs.cache-toolchain }}
+        run: |
+          bash --version | head -1; rustup --version 2> /dev/null
+          echo 'LAB list'; rustup toolchain list | cat -vet
+          echo 'LAB active'; rustup show active-toolchain | cat -vet
+          rustup run stable rustc -V
+          echo "LAB result [$RESULT]"
