@@ -2383,7 +2383,19 @@ mod tests {
         let script = if cfg!(windows) {
             "cmd /c \"echo.> started & ping -n 4 127.0.0.1 > nul & echo.> finished\""
         } else {
-            "(touch started; sleep 3; touch finished) & wait"
+            "exec 3> alive; (touch started; sleep 10; touch finished) & wait"
+        };
+        // Everything that the command starts keeps this pipe open for writing. The system
+        // closes it with the last of them, even if nobody collects their exit status.
+        #[cfg(unix)]
+        let mut alive = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let pipe = dir.path().join("alive");
+            let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+            assert!(made.success());
+            let mut options = fs::OpenOptions::new();
+            options.read(true).custom_flags(libc::O_NONBLOCK);
+            options.open(pipe).unwrap()
         };
         let mut command = if cfg!(windows) {
             let script_file = dir.path().join("run.cmd");
@@ -2395,10 +2407,29 @@ mod tests {
             shell
         };
         let limit = std::time::Duration::from_millis(1500);
+        #[cfg(unix)]
+        let start = std::time::Instant::now();
         let error = output_within(command.current_dir(dir.path()), limit).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(dir.path().join("started").exists());
+        #[cfg(windows)]
         std::thread::sleep(std::time::Duration::from_secs(4));
+        #[cfg(unix)]
+        {
+            use std::{
+                io::{ErrorKind, Read},
+                time::Duration,
+            };
+            // On their own, the programs would keep the pipe open for ten seconds.
+            let bound = Duration::from_secs(8);
+            while let Err(error) = alive.read(&mut [0])
+                && start.elapsed() < bound
+            {
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(start.elapsed() < bound, "the programs were not ended");
+        }
         assert!(!dir.path().join("finished").exists());
     }
 }
