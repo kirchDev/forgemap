@@ -1,0 +1,41 @@
+name: Plan the jobs
+description: >-
+  Pick the jobs that a change needs. The plan job of ci.yml uses this, and so does each job
+  that starts before it. The checkout must hold the parents of the commit.
+outputs:
+  jobs:
+    description: JSON object with one boolean per job.
+    value: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
+runs:
+  using: composite
+  steps:
+    - uses: kirchDev/workflows/.github/actions/ci-plan@112805c91d2091aaf6058a72628536ef1ebfd4dc # main after PR 182
+      id: plan
+      with:
+        mode: select
+        jobs: >-
+          {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
+          "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
+          "site":"node","delivery":"rust"}
+        include: '{"site":["docs/","apps/www/"]}'
+        # Keep the Windows compiler cache on push. The workers, release
+        # contract tests and report do not populate a shared cache.
+        events: >-
+          {"coverage-report":["pull_request"],"site":["pull_request"],
+          "windows":["pull_request"],"delivery":["pull_request"]}
+    # Only on main, a version bump starts the real release builds. The
+    # independent Node check still runs. Keep normal planning for all PRs
+    # and fall back to the full warmup when either version is unreadable.
+    - name: Leave the compiler runners to a new release
+      id: warmup
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        JOBS: ${{ steps.plan.outputs.jobs }}
+      run: |
+        set -euo pipefail
+        version='.version | strings | select(length > 0)'
+        if before=$(git show HEAD^1:package.json | jq -er "$version") &&
+           after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
+          jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
+        fi
