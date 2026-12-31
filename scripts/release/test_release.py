@@ -25,7 +25,6 @@ import homebrew
 import registry
 from common import ARCHIVES, FILES, RELEASE, SIGNED, TARGETS, sha256
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
 VERSION = "0.29.0"
 SHA = "a" * 40
 PACKAGE = {
@@ -370,14 +369,16 @@ def packument(name, entry=None, latest=None):
 
 
 class DeliveryTests(unittest.TestCase):
+    workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+
     def delivered(self, failed="", building="v1.0.0"):
         """Follow the jobs of the workflow. Without a status function in its `if`,
         GitHub skips a job unless everything it needs has succeeded."""
         conditions = {"": True, "github.ref_name == 'main'": True, "needs.release.outputs.tag-name != ''": True,
                       "needs.version.outputs.tag != ''": building != ""}
-        jobs = re.findall(r"(?m)^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", WORKFLOW.read_text().partition("\njobs:\n")[2])
+        jobs = self.workflow.read_text().partition("\njobs:\n")[2]
         results = {}
-        for name, body in jobs:
+        for name, body in re.findall(r"(?m)^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", jobs):
             fields = dict(re.findall(r"(?m)^    ([a-z]+): (.+)", body))
             if name == "delivered":
                 break
