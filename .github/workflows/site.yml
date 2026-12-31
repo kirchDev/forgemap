@@ -192,6 +192,8 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.commit != ''
     timeout-minutes: 15
+    # No step saves a cache, so no installed package may write one either.
+    cache-mode: read
     runs-on: ubuntu-24.04
     environment:
       name: docs
