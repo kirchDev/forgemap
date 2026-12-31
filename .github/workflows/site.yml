@@ -192,6 +192,8 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.commit != ''
     timeout-minutes: 15
+    # No step saves a cache, so no installed package may write one either.
+    cache-mode: read
     runs-on: ubuntu-24.04
     environment:
       name: docs
@@ -231,3 +233,27 @@ jobs:
             exit 1
           }
           pnpm run deploy
+
+      # The upload can succeed while the domain still points elsewhere. Nuxt names
+      # the build of a site in this manifest. The pages themselves stay unchecked.
+      - name: Check the build manifest on forgemap.dev
+        working-directory: apps/www
+        run: |
+          set -euo pipefail
+          # Only a single JSON object with a complete ID counts. The length rejects
+          # an ID with a line break at its end, which the pattern alone would accept.
+          id='select(length == 1)[0].id | select(type == "string" and length == 36 and test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"))'
+          build=$(jq -ser "$id" .output/public/_nuxt/builds/latest.json) || {
+            echo "::error::The published site has no valid build ID."
+            exit 1
+          }
+          for delay in 0 1 2 4 8 15 30; do
+            sleep "$delay"
+            answer=$(mktemp)
+            # A redirect fails, as its target could be another site.
+            status=$(curl -sS --max-time 10 -o "$answer" -w '%{http_code}' https://forgemap.dev/_nuxt/builds/latest.json) || status=none
+            served=$(jq -ser "$id" "$answer") || served=unknown
+            [[ "$status $served" != "200 $build" ]] || exit 0
+          done
+          echo "::error::Expected status 200 and build $build, but forgemap.dev sent status $status and build $served."
+          exit 1

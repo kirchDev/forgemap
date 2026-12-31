@@ -17,7 +17,6 @@ WRITERS = {
     "promotion-pr.yml promotion-pr": "never runs on main",
     "release.yml site": "social cards",
     "site.yml build": "social cards, also on dev for its pull requests",
-    "site.yml publish": "saves nothing, the next change to that file can drop it",
 }
 
 # A called workflow may ask for these modes. Beyond them GitHub does not even start the run.
