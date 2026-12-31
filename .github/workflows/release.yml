@@ -481,6 +481,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/site.yml
+    with:
+      after-release: true
     # Both come from the `docs` environment of the called job, which GitHub
     # fills in only for names the caller passes.
     secrets:
