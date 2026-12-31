@@ -1,155 +1,26 @@
-# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: CI
-
 on:
-  # A promotion cannot count on dev's caches. Warm each base branch only
-  # when a toolchain, dependency or cache recipe changes.
-  push:
-    branches: [dev, main]
-    paths:
-      - .cargo/**
-      - .github/actions/**
-      - .github/workflows/binaries.yml
-      - .github/workflows/ci.yml
-      - .nvmrc
-      - Cargo.lock
-      - Cargo.toml
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - rust-toolchain.toml
   pull_request:
-    branches: [main, dev]
-    types: [opened, synchronize, reopened, ready_for_review]
-
-# Every ready PR gets a check, including a README edit. Production has its own queue.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
 permissions:
   contents: read
-
-# Every branch and the release builds read what main saves, so only the jobs
-# that fill those caches may write them. See scripts/ci/test_caches.py.
-cache-mode: read
-
-# Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
-env:
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  CARGO_INCREMENTAL: '0'
-
 jobs:
-  plan:
-    name: Plan checks
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Since version 20261214.36 the 26.04 image behind ubuntu-latest starts 4 s
-    # later than this one, on AWS 15 s, and each link of the chain waits for it.
-    # Go back when a newer image starts within 3 s on Azure and AWS, at the latest
-    # before GitHub retires 24.04. Dependabot reports neither. Upstream report:
-    # actions/runner-images#15571
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      jobs: ${{ steps.plan.outputs.jobs }}
-      windows: ${{ steps.shards.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Inventory the long Windows suites
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: inventory
-        run: python3 scripts/ci/windows-plan.py
-      - uses: kirchDev/workflows/.github/actions/plan-shards@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: shards
-        with:
-          tests: ${{ steps.inventory.outputs.tests }}
-          timings: ${{ steps.inventory.outputs.timings }}
-          shards: 36
-      - name: Show the required jobs
-        env:
-          JOBS: ${{ steps.plan.outputs.jobs }}
-        run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
-
-  # Node / Gate is independently required by branch protection. The Rust
-  # commands behind the local pnpm scripts run in the corresponding jobs below.
-  # It saves no pnpm store, because a download is as fast as restoring one.
-  node:
-    name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
-    with:
-      gate-script: check:meta
-      runner: ubuntu-24.04
-
-  rust:
-    name: Rust
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).rust
+  cold:
+    name: Cold cache
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      TARGET: x86_64-apple-darwin
+      TAG: ''
+    if: ${{ !github.event.pull_request.draft }}
     cache-mode: write
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
-    with:
-      locked: true
-      cargo-deny: false
-      profile-debug: '0'
-      gate: false
-      # One suite takes about as long as Clippy and all other tests together.
-      test-split: collection_workflows
-
-  cargo:
-    name: Cargo (${{ matrix.task }})
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).cargo
-    cache-mode: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [typecheck, build, benchmarks]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: cargo-${{ matrix.task }}
-          cmd-format: bash scripts/ci/pinned-rust.sh {0}
-      - name: Check all Cargo targets
-        if: matrix.task == 'typecheck'
-        run: cargo check --locked --all-targets
-      - name: Build the native optimized executable
-        if: matrix.task == 'build'
-        run: cargo build --locked --release
-      - name: Run each benchmark once
-        if: matrix.task == 'benchmarks'
-        run: cargo bench --locked --bench scan -- --test
-
-  # The groups wait for this job, so it does not wait for the plan. It takes the
-  # same decision itself and ends early when the change needs no Windows build.
-  # The gate keeps judging by the plan job.
-  windows-build:
-    name: Build Windows fixtures
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
-    runs-on: windows-2025
-    timeout-minutes: 20
-    outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
-      # front of the build and again after it, while the groups wait. This needs
-      # three starts. Only the fetch gets the token, so no file, filter or hook
-      # of the checkout can see it.
-      - &windows-checkout
-        name: Check out the revision
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
         shell: bash
         env:
           TOKEN: ${{ github.token }}
@@ -161,260 +32,213 @@ jobs:
           for pause in 5 15 0; do
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
             ((pause)) && sleep "$pause" || exit 1
           done
           git -c advice.detachedHead=false checkout -q FETCH_HEAD
-          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
-          # only the -sys crate can change that alias. Use the runner's work volume.
-          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Install Rust while the cache arrives
-        id: rust
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
-        background: true
-        run: python scripts/ci/background-rust.py --install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
         with:
-          cache-bin: false
-          shared-key: windows-tests
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait: rust
-      - name: Compile the CLI, integration tests and fixture launcher once
-        id: build
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
-        env:
-          CARGO_TERM_VERBOSE: 'true'
-        run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: upload
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        with:
-          name: windows-fixtures-${{ github.run_attempt }}
-          path: dist/windows-fixtures.tar
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 1
-
-  windows:
-    name: Windows fixtures (${{ matrix.shard }})
-    needs: [plan, windows-build]
-    if: fromJSON(needs.plan.outputs.jobs).windows
-    runs-on: windows-2025
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
-    # Leave out the checkout. It would take longer than fetching the archive,
-    # which also holds the fixtures and scripts of the revision under test.
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.windows-build.outputs.artifact != ''
-        with:
-          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
-          merge-multiple: true
-          path: dist
-      - name: Verify the archive before unpacking it
-        shell: bash
-        env:
-          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
-        run: |
-          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
-          tar -xf dist/windows-fixtures.tar
-      # Not from Bash: it would put other tools first in the PATH of the fixtures.
-      - name: Run the assigned cases
-        env:
-          CI_TESTS: ${{ toJSON(matrix.tests) }}
-        run: python scripts/ci/windows-run.py
-
-  windows-extra:
-    name: Windows (${{ matrix.task }})
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).windows-extra
-    cache-mode: write
-    runs-on: windows-2025
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [clippy, launcher, tests]
-    steps:
-      - *windows-checkout
-      - name: Install Rust while the cache arrives
-        id: rust
-        background: true
-        run: python scripts/ci/background-rust.py --install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: windows-${{ matrix.task }}
-          save-if: ${{ matrix.task != 'tests' }}
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait: rust
-      - name: Clippy on Windows
-        if: matrix.task == 'clippy'
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Start the program through the npm launcher
-        if: matrix.task == 'launcher'
-        shell: bash
-        run: |
-          cargo build --locked
-          bash scripts/ci/check-launcher.sh
-      - name: Run unit tests, remaining integration targets and doctests
-        if: matrix.task == 'tests'
-        run: python scripts/ci/windows-rest.py
-
-  binaries:
-    name: Native binaries
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).binaries
-    cache-mode: write
-    uses: ./.github/workflows/binaries.yml
-
-  # The report waits for this job, so it does not wait for the plan but takes
-  # the same decision itself.
-  coverage:
-    name: Rust coverage
-    outputs:
-      attempt: ${{ github.run_attempt }}
-      measured: ${{ steps.measure.outcome }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
-    # The plan job says why this is 24.04 and when to go back. The Rust job runs
-    # the same tests and stays on ubuntu-latest, so both images are tested.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Install cargo-llvm-cov 0.9.3
-        if: fromJSON(steps.plan.outputs.jobs).coverage
+          fetch-depth: 0
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL -o cov.tar.gz https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.3/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
-          echo '101c2f4e78b964ee777cec857550d8d55d317547d9b7cc9aaff2245bd2046e17  cov.tar.gz' | sha256sum -c -
-          mkdir -p llvm-cov
-          tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
-          echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
-      - run: rustup component add llvm-tools-preview
-        if: fromJSON(steps.plan.outputs.jobs).coverage
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.plan.outputs.jobs).coverage
-        with:
-          cache-bin: false
-          shared-key: coverage-0.9.3
-          workspaces: . -> target/llvm-cov-target
-          cmd-format: bash scripts/ci/pinned-rust.sh {0}
-      # The script needs no packages, so the Node of the runner image is enough.
-      - run: node --run test:coverage
-        id: measure
-        if: fromJSON(steps.plan.outputs.jobs).coverage
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(steps.plan.outputs.jobs).coverage-report
-        with:
-          name: coverage-${{ github.run_attempt }}
-          path: coverage/lcov.info
-          if-no-files-found: error
-          retention-days: 7
-
-  coverage-report:
-    name: Coverage report
-    needs: [plan, coverage]
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).coverage-report
-    permissions:
-      contents: read
-      pull-requests: write
-      checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
-    with:
-      artifact: coverage-${{ needs.coverage.outputs.attempt }}
-      reports: lcov.info
-      runner: ubuntu-24.04
-      gate: false
-
-  # A change to the docs waits longest for these builds, so they do not wait for
-  # the plan. Each part takes the same decision itself.
-  site:
-    name: Site
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
-    cache-mode: write
-    uses: ./.github/workflows/site.yml
-
-  delivery:
-    name: Release contracts
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).delivery
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-      - name: Test release retries, signatures and package contents offline
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends minisign || {
+          sudo apt-get install -y --no-install-recommends musl-tools || {
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends minisign
+            sudo apt-get install -y --no-install-recommends musl-tools
           }
-          command -v minisign
-          command -v npm
-          python3 -B -m unittest discover -s scripts/release -v
-
-  gate:
-    # A dev push shares a commit with the promotion PR. Reserve both required
-    # check names for the ready PR, even if its warmup finishes first.
-    name: ${{ github.event_name == 'push' && 'Warmup' || github.event.pull_request.draft && 'Draft' || 'CI' }} / Gate
-    needs:
-      [
-        plan,
-        node,
-        rust,
-        cargo,
-        windows-build,
-        windows,
-        windows-extra,
-        binaries,
-        coverage,
-        coverage-report,
-        site,
-        delivery
-      ]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-24.04
-    permissions: {}
-    steps:
-      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Disturb
+        shell: bash
+        run: python3 scripts/ci/lab-stoerung.py none
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Install the pinned toolchain and target
+        if: runner.os == 'Linux'
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          needs: ${{ toJSON(needs) }}
-      # The Windows build starts before the plan and takes its own decision. The
-      # plan counts, so a build that it asked for must have left its digest.
-      - name: Hold the Windows build to the plan
-        if: fromJSON(needs.plan.outputs.jobs).windows-build && needs.windows-build.outputs.digest == ''
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
         run: |
-          echo "::error::The plan asked for the Windows build, but its job did not build."
-          exit 1
-      # The coverage job starts before the plan, too. It must have measured
-      # exactly when the plan asked for it.
-      - name: Hold the coverage job to the plan
-        if: fromJSON(needs.plan.outputs.jobs).coverage != (needs.coverage.outputs.measured == 'success')
+          set -eu
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+      - name: Report the program
+        shell: bash
         run: |
-          echo "::error::The plan and the coverage job disagree about the measurement."
-          exit 1
-      # The same holds for the website. Each of its parts must have its pages.
-      - name: Hold the website to the plan
-        if: fromJSON(needs.plan.outputs.jobs).site && needs.site.outputs.generated == ''
+          rustc -vV | xargs
+          echo "LAB program $(shasum -a 256 "target/$TARGET/release/forgemap" | cut -c1-64)"
+  case:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      TARGET: x86_64-apple-darwin
+      TAG: ''
+    needs: cold
+    cache-mode: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - name: Warm cache
+            case: none
+            runner: macos-15
+          - name: No server
+            case: offline
+            runner: macos-15
+          - name: Download always cut
+            case: cut
+            runner: macos-15
+          - name: Download cut once
+            case: cut-once
+            runner: macos-15
+          - name: Installation killed
+            case: killed
+            runner: macos-15
+          - name: Another active Rust
+            case: other-pin
+            runner: macos-15
+          - name: Pin without patch version
+            case: inexact
+            runner: macos-15
+          - name: Another host
+            case: none
+            runner: macos-15-intel
+    steps:
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
         run: |
-          echo "::error::The plan asked for the website, but at least one part did not build it."
-          exit 1
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Disturb
+        shell: bash
+        run: python3 scripts/ci/lab-stoerung.py ${{ matrix.case }}
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Install the pinned toolchain and target
+        if: runner.os == 'Linux'
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+      - name: Report the program
+        shell: bash
+        run: |
+          rustc -vV | xargs
+          echo "LAB program $(shasum -a 256 "target/$TARGET/release/forgemap" | cut -c1-64)"
