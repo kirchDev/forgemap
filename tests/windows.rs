@@ -1213,17 +1213,24 @@ fn exec_does_not_wait_for_a_background_process() {
 }
 
 #[test]
+fn pwsh_enters_a_checkout_with_any_name() {
+    check_checkout_names("pwsh");
+}
+
+#[test]
 fn powershell_enters_a_checkout_with_any_name() {
+    check_checkout_names("powershell");
+}
+
+fn check_checkout_names(shell: &str) {
     let f = Fixture::new();
     let repo = f.repo("team/Größe-データ");
     let mut path = f.path();
     let binary = Path::new(env!("CARGO_BIN_EXE_forgemap"));
     path.insert(0, binary.parent().unwrap().into());
-    for (shell, options, cd) in [
-        ("pwsh", ["--name", "fm"].as_slice(), "fm cd"),
-        ("powershell", &["--name", "fm"], "fm cd"),
-        ("pwsh", &["--aliases"], "fcd"),
-        ("powershell", &["--aliases"], "fcd"),
+    for (options, cd) in [
+        (["--name", "fm"].as_slice(), "fm cd"),
+        (&["--aliases"], "fcd"),
     ] {
         let wrapper = f.cli(&[&["shell-init", "powershell"], options].concat());
         let script = f.dir.path().join("check.ps1");

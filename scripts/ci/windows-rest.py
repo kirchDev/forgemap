@@ -1,10 +1,10 @@
-"""Run Cargo's normal test selection except the two separately sharded targets."""
+"""Run Cargo's normal test selection except the separately sharded targets."""
 
 import json
 import subprocess
 import sys
 
-SHARDED = {"collection", "deletion"}
+from windows_inventory import SHARDED
 
 
 def commands(metadata):
@@ -13,10 +13,10 @@ def commands(metadata):
         raise ValueError("Check Windows test selection after workspace changes")
     targets = packages[0]["targets"]
     tests = {t["name"] for t in targets if t["kind"] == ["test"] and t["test"]}
-    if not SHARDED <= tests:
-        raise ValueError("Expected the collection and deletion integration suites")
+    if not set(SHARDED) <= tests:
+        raise ValueError("Missing a partitioned Windows target")
     args = ["cargo", "test", "--locked", "--no-fail-fast", "--lib", "--bins"]
-    for name in sorted(tests - SHARDED):
+    for name in sorted(tests - set(SHARDED)):
         args.extend(["--test", name])
     for target in targets:
         if target["kind"] == ["example"]:

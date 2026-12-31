@@ -56,7 +56,7 @@ jobs:
         with:
           tests: ${{ steps.inventory.outputs.tests }}
           timings: ${{ steps.inventory.outputs.timings }}
-          shards: 20
+          shards: 36
 
   # Keep the protected Node / Gate while verifying the aggregate. The Rust
   # commands behind the local pnpm scripts run in the corresponding jobs below.
@@ -132,6 +132,8 @@ jobs:
       - name: Run the assigned cases
         env:
           CI_TESTS: ${{ toJSON(matrix.tests) }}
+          # Show why Cargo rebuilds dependencies after an exact cache hit.
+          CARGO_LOG: ${{ matrix.shard == 1 && 'cargo::core::compiler::fingerprint=info' || 'warn' }}
         run: python scripts/ci/windows-run.py
 
   windows-extra:
