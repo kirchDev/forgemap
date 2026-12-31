@@ -2,8 +2,21 @@
 name: CI
 
 on:
+  # Every merge already passed CI on the up-to-date candidate. Only warm
+  # shared caches on dev when a toolchain, dependency or cache recipe changes.
   push:
     branches: [dev]
+    paths:
+      - .cargo/**
+      - .github/workflows/binaries.yml
+      - .github/workflows/ci.yml
+      - .nvmrc
+      - Cargo.lock
+      - Cargo.toml
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - rust-toolchain.toml
   pull_request:
     branches: [main, dev]
     types: [opened, synchronize, reopened, ready_for_review]
