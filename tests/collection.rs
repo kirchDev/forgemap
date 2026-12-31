@@ -23,6 +23,8 @@ fn run(name: &str) {
             assert!(!cases.is_empty(), "no cases selected for {name}");
             python.args(["--durations", "0"]).args(cases);
         }
+        // The separate CI test workers do not run Cargo to create this path.
+        std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let launcher = format!("{}/{name}-launcher.exe", env!("CARGO_TARGET_TMPDIR"));
         std::fs::write(&launcher, shim::launcher()).unwrap();
         python
