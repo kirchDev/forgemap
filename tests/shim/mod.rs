@@ -20,12 +20,13 @@ pub fn tool(path: &Path, body: &str) {
 }
 
 /// Write a shell script and the program that starts it. The script sees the paths that
-/// forgemap sees, not those of the shell.
+/// forgemap sees, not those of the shell. It only asks for them if a shell starts it.
 #[cfg(windows)]
 pub fn tool(path: &Path, body: &str) {
-    const PATHS: &str = r#"[ -z "$HOME" ] || HOME=$(/usr/bin/cygpath -m "$HOME")
+    const PATHS: &str = r#"[ -z "$HOME" ] || HOME=${FIXTURE_HOME:-$(/usr/bin/cygpath -m "$HOME")}
 pwd() { builtin pwd -W; }
-PWD=$(pwd)"#;
+PWD=${FIXTURE_PWD:-$(pwd)}
+unset FIXTURE_HOME FIXTURE_PWD"#;
     fs::write(path, format!("{PATHS}\n{body}\n")).unwrap();
     fs::write(path.with_added_extension("exe"), launcher()).unwrap();
 }

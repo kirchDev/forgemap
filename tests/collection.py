@@ -34,10 +34,12 @@ if WINDOWS:
     # Shell scripts must not get Windows line endings.
     Path.write_text = functools.partialmethod(Path.write_text, newline="\n")
 
-# The shell of Git for Windows has paths of its own. Show those that forgemap sees.
-TOOL_PATHS = """[ -z "$HOME" ] || HOME=$(cygpath -m "$HOME")
+# The shell of Git for Windows has paths of its own. Show those that forgemap sees. The
+# launcher passes them, and the script only asks for them if a shell starts it.
+TOOL_PATHS = """[ -z "$HOME" ] || HOME=${FIXTURE_HOME:-$(cygpath -m "$HOME")}
 pwd() { builtin pwd -W; }
-PWD=$(pwd)
+PWD=${FIXTURE_PWD:-$(pwd)}
+unset FIXTURE_HOME FIXTURE_PWD
 """ if WINDOWS else ""
 PWD = 'pwd() { cygpath -w "$PWD"; }\n' if WINDOWS else ""
 
