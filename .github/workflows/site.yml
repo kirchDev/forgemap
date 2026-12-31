@@ -92,7 +92,7 @@ jobs:
         id: cards
         run: |
           set -euo pipefail
-          node=$(node --version)
+          node=$(echo "v24.99.0-${GITHUB_RUN_ID:-0}")
           files=$(git ls-files -s apps/www ':!apps/www/sources/parts.ts' ':!apps/www/sources/releases/nuxt.config.ts')
           newest=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname:lstrip=2)' 'refs/tags/v*')
           echo "prefix=cards-v2-$RUNNER_OS-$RUNNER_ARCH-$node-$(sha256sum <<< "$files" | cut -c1-40)-" >> "$GITHUB_OUTPUT"

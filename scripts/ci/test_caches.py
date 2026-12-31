@@ -8,12 +8,8 @@ WORKFLOWS = Path(".github/workflows")
 
 # Whatever runs in one of these jobs could replace a dependency of the next release.
 WRITERS = {
-    "ci.yml rust": "compiled dependencies for Clippy and the tests",
-    "ci.yml cargo": "compiled dependencies for the type check, build and benchmark",
     "ci.yml windows-build": "compiled dependencies of the Windows fixtures",
     "ci.yml windows-extra": "compiled dependencies for Clippy and the launcher",
-    "ci.yml binaries": "compiled dependencies of the release builds",
-    "ci.yml coverage": "instrumented dependencies",
     "promotion-pr.yml promotion-pr": "never runs on main",
     "release.yml site-build": "social cards",
     "site.yml build": "social cards, also on dev for its pull requests",
