@@ -39,6 +39,12 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends musl-tools
           }
+      # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+      # only the -sys crate can change that alias. Use the runner's work volume.
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - name: Install the pinned toolchain and native target
         shell: bash
         run: rustup target add "$TARGET"

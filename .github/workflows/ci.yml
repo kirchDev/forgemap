@@ -2,8 +2,21 @@
 name: CI
 
 on:
+  # Every merge already passed CI on the up-to-date candidate. Only warm
+  # shared caches on dev when a toolchain, dependency or cache recipe changes.
   push:
     branches: [dev]
+    paths:
+      - .cargo/**
+      - .github/workflows/binaries.yml
+      - .github/workflows/ci.yml
+      - .nvmrc
+      - Cargo.lock
+      - Cargo.toml
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - rust-toolchain.toml
   pull_request:
     branches: [main, dev]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -122,6 +135,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+      # only the -sys crate can change that alias. Use the runner's work volume.
+      - &windows-registry
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -179,6 +198,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *windows-registry
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
