@@ -100,7 +100,7 @@ class RunnerImages(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             for step in text.split("\n      - "):
                 if "Swatinem/rust-cache@" in step:
-                    self.assertRegex(step, r"cmd-format: .*scripts/ci/(pinned-rust\.sh|windows-rust\.py) \{0\}", path.name)
+                    self.assertRegex(step, r"cmd-format: .*scripts/ci/(pinned-rust\.sh|background-rust\.py) \{0\}", path.name)
             self.assertNotRegex(text, r"(cargo|rustc) \+|RUSTUP_TOOLCHAIN|rustup (default|override|run|toolchain)", path.name)
 
     def test_the_shared_rust_jobs_ignore_the_other_toolchains_too(self):
