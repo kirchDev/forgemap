@@ -6,6 +6,7 @@ import {
   refIsTag,
   refName
 } from '@kirchdev/duxt/sources-resolve';
+import { readSource, takePart } from '../parts';
 
 const [discovered] = resolveLatestRefs([
   {
@@ -27,15 +28,15 @@ const [discovered] = resolveLatestRefs([
 // v0.10.0 was the first tag with a docs/ tree. Earlier tags have no pages
 // to publish, and an empty collection fails duxt's site checks.
 const { releases, refs = [], releaseAliases = {}, ...source } = discovered!;
-const publishableRefs = refs.filter(
+const lines = refs.filter(
   (ref) => !refIsTag(ref) || !/^v0\.[0-9]\./.test(refName(ref))
 );
-const [current] = publishableRefs;
-const publishedAliases = Object.fromEntries(
-  publishableRefs.filter(refIsTag).map((ref) => {
-    const tag = refName(ref);
-    return [tag, releaseAliases[tag] ?? []];
-  })
+const [current] = lines;
+
+const { refs: publishableRefs, releaseAliases: publishedAliases } = takePart(
+  lines,
+  releaseAliases,
+  readSource(process.env.DOCS_SOURCE)!
 );
 
 const releaseSources = [
