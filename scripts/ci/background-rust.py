@@ -17,31 +17,40 @@ READY = Path(os.environ["RUNNER_TEMP"], "rust-ready")
 HOST = {"Windows": "x86_64-pc-windows-msvc", "macOS": "aarch64-apple-darwin"}[os.environ["RUNNER_OS"]]
 
 
-def compiler():
-    """What the key says about the compiler. An exact version leaves no choice of the commit."""
+def pinned():
+    """The version that the key names. An exact one leaves no choice of the commit."""
     version = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit(f"rust-toolchain.toml must pin an exact version such as 1.100.1, not {version}")
-    return [f"release: {version}", f"host: {HOST}"]
+    return version
+
+
+def compiler(*question):
+    return subprocess.run(["rustc", *question], stdout=subprocess.PIPE, text=True, check=True).stdout
 
 
 def install():
     try:
-        expected = compiler()
+        version = pinned()
         subprocess.run(["rustup", "toolchain", "install", "--no-self-update"], check=True)
         target = os.environ.get("TARGET", HOST)
         if target != HOST:
             subprocess.run(["rustup", "target", "add", target], check=True)
     finally:
         READY.touch()
-    actual = subprocess.run(["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    if not set(expected) <= set(actual.splitlines()):
-        sys.exit(f"The cache key names {expected}, but this compiler is installed:\n{actual}")
+    actual = compiler("-vV")
+    if not {f"release: {version}", f"host: {HOST}"} <= set(actual.splitlines()):
+        sys.exit(f"The cache key names {version} for {HOST}, but this compiler is active:\n{actual}")
+    # The `stable` of a runner image can be the same compiler under another name.
+    # Its path alone changes the program, so only the pinned toolchain may build it.
+    toolchain = Path(compiler("--print", "sysroot").strip())
+    if toolchain.name != f"{version}-{HOST}":
+        sys.exit(f"The pinned {version}-{HOST} is not active, but {toolchain}")
 
 
 def answer(command):
     if command == ["rustc", "-vV"]:
-        print(*compiler(), "commit-hash: pinned", sep="\n")
+        print(f"release: {pinned()}", f"host: {HOST}", "commit-hash: pinned", sep="\n")
     elif command == ["rustup", "toolchain", "list", "--quiet"]:
         pass
     elif command == ["cargo", "metadata", "--all-features", "--format-version", "1", "--no-deps"]:
