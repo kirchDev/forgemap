@@ -103,6 +103,10 @@ class RunnerImages(unittest.TestCase):
                     self.assertRegex(step, r"cmd-format: .*scripts/ci/(pinned-rust\.sh|windows-rust\.py) \{0\}", path.name)
             self.assertNotRegex(text, r"(cargo|rustc) \+|RUSTUP_TOOLCHAIN|rustup (default|override|run|toolchain)", path.name)
 
+    def test_the_shared_rust_jobs_ignore_the_other_toolchains_too(self):
+        [call] = [job for _, job, _, _ in jobs(WORKFLOWS / "ci.yml") if "/_ci-rust.yml@" in job]
+        self.assertIn("\n      cache-pinned-toolchain-only: true\n", call)
+
 
 if __name__ == "__main__":
     unittest.main()
