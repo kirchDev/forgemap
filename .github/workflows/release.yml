@@ -42,6 +42,7 @@ jobs:
     outputs:
       attempt: ${{ github.run_attempt }}
       tag: ${{ steps.version.outputs.tag }}
+      previous: ${{ steps.version.outputs.previous }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,7 +50,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - id: version
-        run: python3 -B scripts/release/common.py new-version
+        run: |
+          echo "previous=$(git show HEAD^1:package.json | jq -er .version)" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/release/common.py new-version
 
   # Any other merge into main opens or refreshes the release PR. The merge of
   # that PR creates the tag and the draft. The reusable workflow of bumpthis
@@ -432,6 +435,40 @@ jobs:
           printf 'GitHub %s, crates.io %s, npm %s, Homebrew %s\n' \
             "$ASSETS" "$CRATE" "$NPM" "$HOMEBREW" >> "$GITHUB_STEP_SUMMARY"
           test "$ASSETS $CRATE $NPM $HOMEBREW" = 'success success success success'
+
+  # Exercise the migration once, after the draft and all of its signatures
+  # are public. No package or signing credentials reach the old clients.
+  upgrade:
+    name: Upgrade ${{ matrix.source }} on ${{ matrix.platform }}
+    needs: [version, release, assets]
+    if: needs.version.outputs.previous == '0.28.1' && needs.release.outputs.tag-name != ''
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04, source: v0.28.1 }
+          - { platform: darwin-arm64, runner: macos-15, source: v0.28.1 }
+          - { platform: win32-x64, runner: windows-2025, source: v0.28.1 }
+          - { platform: linux-x64, runner: ubuntu-24.04, source: v0.27.0 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Check the installed version, signed image and unchanged YAML
+        env:
+          SOURCE: ${{ matrix.source }}
+          PLATFORM: ${{ matrix.platform }}
+          TAG: ${{ needs.release.outputs.tag-name }}
+          MANIFEST_SHA: ${{ needs.assets.outputs.manifest }}
+        run: python -B scripts/release/upgrade.py
 
   # The site knows a release only by its tag. That exists already, so the pages
   # can be built while the archives are compiled and signed.
