@@ -588,19 +588,23 @@ dependencies = [
  "rusqlite",
  "rustix",
  "same-file",
+ "schemars",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sha2",
  "shell-words",
+ "struson",
  "tar",
  "tempfile",
+ "toml",
  "toml_edit",
  "ureq",
  "url",
  "windows-sys 0.101.0",
  "yaml-edit",
  "zunder",
+ "zunder-config",
  "zunder-mcp",
  "zunder-platform",
 ]
@@ -1304,9 +1308,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
+ "indexmap",
  "ref-cast",
+ "schemars_derive",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 3.0.12",
 ]
 
 [[package]]
@@ -1378,6 +1396,17 @@ name = "serde_derive"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.12",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1639,8 +1668,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap",
+ "serde_core",
+ "serde_spanned",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -2107,14 +2139,16 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zunder"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dd5814cfc4c340ffa78a229ac4255a8dbb65cf87cd8b4ec71562d476c9fcc02"
+checksum = "c99e068def4e8646e4ff63c5f4eb82ac148b726d32f894041bd1168ba02b2fb1"
 dependencies = [
  "clap",
+ "clap_complete",
  "clap_lex",
  "serde",
  "serde_json",
+ "tempfile",
  "zunder-config",
  "zunder-diagnostic",
  "zunder-output",
@@ -2125,9 +2159,9 @@ dependencies = [
 
 [[package]]
 name = "zunder-config"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b632d94790079da90ce085565d6526e7e6ce9b5b57239da03b43e4199f82f840"
+checksum = "8b227797b12979efedf818172d89f0852f556907ae4cc8aadecfad69b4415bc8"
 dependencies = [
  "schemars",
  "serde",
@@ -2146,9 +2180,9 @@ checksum = "1334c2b6662d2b66a4c0ec57e2d0ad70bd4f8ba687961c3bbd41f1bf2855b2cd"
 
 [[package]]
 name = "zunder-mcp"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "101eb611929bffe3f450ec3c02829cd21a25fff130ac2f547adaf70fa4c875ca"
+checksum = "3ccf394efd917df470de1e2632efbbbcf1af0f4f32b25737fe697378651abe3c"
 dependencies = [
  "serde",
  "serde_json",
@@ -2172,9 +2206,9 @@ dependencies = [
 
 [[package]]
 name = "zunder-platform"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ae1432e55df8a9495c2f4c65a622988a3cfd3ef507f13ef2103d7939c48e3da"
+checksum = "f0acb0f625c22fa7639a8440a79281751eb9481c75d3d5d953b651d917eec46b"
 dependencies = [
  "rustix",
  "windows-sys 0.101.0",
@@ -2191,9 +2225,9 @@ dependencies = [
 
 [[package]]
 name = "zunder-update"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e6fbcce5000fe7c1223059ac1c518cbb675a55f6f5407221434ceed6bd1ce60"
+checksum = "782324340d5a86c7d09f8255afadc02d80e4a56f8bc5056bb25dac42050e5cfb"
 dependencies = [
  "flate2",
  "minisign-verify",
