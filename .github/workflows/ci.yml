@@ -9,97 +9,403 @@ on:
 permissions:
   contents: read
 jobs:
-  pinned:
-    name: Program (pinned)
+  early-mac:
+    name: 'Early: another Rust on macOS'
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 12
+    cache-mode: read
     env:
       TARGET: x86_64-apple-darwin
       TAG: ''
-      CARGO_INCREMENTAL: '0'
     steps:
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: runner.os != 'Windows' || inputs.tag != ''
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Install both
-        shell: bash
-        run: |-
-          set -eu
-          rustup toolchain install --no-self-update
-          rustup target add "$TARGET"
-          RUSTUP_TOOLCHAIN=stable rustup target add "$TARGET"
-          rustup toolchain list
-          T="$(rustup show home)/toolchains"
-          ls "$T"
-          echo "LAB different files:"; diff -rq "$T/stable-aarch64-apple-darwin" "$T/1.100.1-aarch64-apple-darwin" || true
-          echo "LAB end"
-          true
-      - name: Build
-        shell: bash
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
         run: |
-          set -eu
-          cargo build --release --locked --target "$TARGET"
-      - name: Report the program
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Disturb
         shell: bash
-        run: |
-          rustc -vV | xargs
-          echo "LAB sysroot $(rustc --print sysroot)"
-          bin="target/$TARGET/release/forgemap"
-          echo "LAB program $(shasum -a 256 "$bin" | cut -c1-64)"
-          otool -l "$bin" | grep -A2 LC_UUID
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        run: python3 scripts/ci/lab-stoerung.py same-rust
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Install the pinned toolchain and target
+        if: runner.os == 'Linux'
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          name: program-pinned
-          path: target/x86_64-apple-darwin/release/forgemap
-          if-no-files-found: error
-          retention-days: 1
-  stable:
-    name: Program (stable)
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+  late-mac:
+    name: 'Late: another Rust on macOS'
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 12
+    cache-mode: read
     env:
       TARGET: x86_64-apple-darwin
       TAG: ''
-      CARGO_INCREMENTAL: '0'
     steps:
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: runner.os != 'Windows' || inputs.tag != ''
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Install both
-        shell: bash
-        run: |-
-          set -eu
-          rustup toolchain install --no-self-update
-          rustup target add "$TARGET"
-          RUSTUP_TOOLCHAIN=stable rustup target add "$TARGET"
-          rustup toolchain list
-          T="$(rustup show home)/toolchains"
-          ls "$T"
-          echo "LAB different files:"; diff -rq "$T/stable-aarch64-apple-darwin" "$T/1.100.1-aarch64-apple-darwin" || true
-          echo "LAB end"
-          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
-      - name: Build
-        shell: bash
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
         run: |
-          set -eu
-          cargo build --release --locked --target "$TARGET"
-      - name: Report the program
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Install the pinned toolchain and target
+        if: runner.os == 'Linux'
         shell: bash
-        run: |
-          rustc -vV | xargs
-          echo "LAB sysroot $(rustc --print sysroot)"
-          bin="target/$TARGET/release/forgemap"
-          echo "LAB program $(shasum -a 256 "$bin" | cut -c1-64)"
-          otool -l "$bin" | grep -A2 LC_UUID
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          name: program-stable
-          path: target/x86_64-apple-darwin/release/forgemap
-          if-no-files-found: error
-          retention-days: 1
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Disturb
+        shell: bash
+        run: python3 scripts/ci/lab-stoerung.py same-rust
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+  late-linux:
+    name: 'Late: another Rust on Linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    cache-mode: read
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      TAG: ''
+    steps:
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Install the pinned toolchain and target
+        if: runner.os == 'Linux'
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Disturb
+        shell: bash
+        run: python3 scripts/ci/lab-stoerung.py same-rust
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+  late-windows:
+    name: 'Late: another Rust on Windows'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    cache-mode: read
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      TAG: ''
+    steps:
+      - name: Check out the revision on Windows
+        if: runner.os == 'Windows' && inputs.tag == ''
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install system C compiler for musl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          }
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Install the pinned toolchain and target
+        if: runner.os == 'Linux'
+        shell: bash
+        run: rustup target add "$TARGET"
+      - name: Cache dependencies separately for each platform
+        if: inputs.tag == '' || github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: ${{ inputs.tag == '' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      - name: Give the build its release version
+        if: inputs.tag != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Disturb
+        shell: bash
+        run: python3 scripts/ci/lab-stoerung.py same-rust
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+  release:
+    name: Like a release
+    cache-mode: read
+    permissions:
+      contents: read
+    uses: ./.github/workflows/binaries.yml
+    with:
+      tag: v0.28.0
