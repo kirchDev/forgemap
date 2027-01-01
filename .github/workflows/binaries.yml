@@ -180,5 +180,3 @@ jobs:
           test "$(lipo -archs forgemap)" = x86_64
           version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin ./forgemap --version)
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
-
-# lab
