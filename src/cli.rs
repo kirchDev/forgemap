@@ -1061,18 +1061,14 @@ enum TagCommand {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    #[command(about = "Create a forgemap.config.yaml in the current (or given) directory")]
+    #[command(about = "Create a YAML config in the selected directory, or use --toml for TOML")]
     Init {
         #[arg(
             long,
             help = "Create forgemap.config.toml instead of the legacy YAML file"
         )]
         toml: bool,
-        #[arg(
-            long,
-            value_name = "out",
-            help = "Directory to write forgemap.config.yaml into"
-        )]
+        #[arg(long, value_name = "out", help = "Directory for the new config")]
         out: Option<PathBuf>,
         #[arg(long, help = "Overwrite the selected config if it already exists")]
         force: bool,
