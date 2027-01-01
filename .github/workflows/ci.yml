@@ -5,7 +5,7 @@ on:
   # A promotion cannot count on dev's caches. Warm each base branch only
   # when a toolchain, dependency or cache recipe changes.
   push:
-    branches: [dev, main]
+    branches: [dev, main, lab/10wh2-kombi]
     paths:
       - .cargo/**
       - .github/actions/**
@@ -19,7 +19,7 @@ on:
       - pnpm-workspace.yaml
       - rust-toolchain.toml
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, lab/10wh2-kombi]
     types: [opened, synchronize, reopened, ready_for_review]
 
 # Every ready PR gets a check, including a README edit. Production has its own queue.
