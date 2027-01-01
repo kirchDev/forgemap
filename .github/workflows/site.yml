@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py site delete
+        run: python3 scripts/ci/lab-disturb.py site garbage
 
       # CI does not let a pull request wait for its plan, so each part decides itself.
       # Without a need for the website, it does nothing after this step.
@@ -200,11 +200,14 @@ jobs:
             mv "$cards" "$RUNNER_TEMP/invalid-og-cache"
           fi
           pnpm generate
-          python3 ../../scripts/ci/lab-disturb.py --search .output/public
           if compgen -G "$cards/*.png" > /dev/null; then
             (cd "$cards" && sha256sum -- *.png > .checksums)
             echo "cards=$LINE-$(sha256sum < "$cards/.checksums" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Search the pages for the mark
+        if: steps.source.outputs.commit != ''
+        run: python3 scripts/ci/lab-disturb.py --search apps/www/.output/public
 
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: >-

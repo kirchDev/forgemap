@@ -53,7 +53,7 @@ jobs:
           fetch-depth: 0
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py binaries delete
+        run: python3 scripts/ci/lab-disturb.py binaries garbage
       - name: Install system C compiler for musl
         if: runner.os == 'Linux'
         run: |
