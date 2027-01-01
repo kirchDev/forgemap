@@ -65,6 +65,15 @@ class BackgroundRustTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\n{script}\n")
         path.chmod(0o755)
 
+    def rustc(self, compiler, toolchain=None, status=0):
+        """The installed compiler. Without another name its toolchain is called like the pinned one."""
+        toolchain = toolchain or "-".join(re.findall(": (.+)", compiler))
+        self.tool("rustc", f"""case $* in
+              -vV) printf '{compiler}' ;;
+              '--print sysroot') echo '/rustup/toolchains/{toolchain}' ;;
+            esac
+            exit {status}""")
+
     def start(self, *args):
         return subprocess.Popen([sys.executable, SCRIPT, *args], cwd=self.directory, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -92,11 +101,16 @@ class BackgroundRustTests(unittest.TestCase):
         for system, compiler in COMPILERS.items():
             self.env["RUNNER_OS"] = system
             self.tool("rustup", '[ "$*" = "toolchain install --no-self-update" ]')
-            for installed, status, code in ((compiler, 0, 0), (compiler, 9, 1), (compiler.replace("1.100.1", "1.101.0"), 0, 1),
-                                            (compiler.replace("host: ", "host: other-"), 0, 1), ("", 0, 1)):
-                self.tool("rustc", f"printf '{installed}'; exit {status}")
-                self.assertEqual(self.result("--install")[2], code, (installed, status))
-            self.tool("rustc", f"printf '{compiler}'")
+            self.rustc(compiler)
+            self.assertEqual(self.result("--install")[1:], ("", 0))
+            host = compiler.split()[-1]
+            for broken in ({"status": 9}, {"compiler": ""}, {"compiler": compiler.replace("1.100.1", "1.101.0")},
+                           {"compiler": compiler.replace(host, "other")},
+                           # The same compiler under another name, such as the stable of the runner image.
+                           {"toolchain": f"stable-{host}"}, {"toolchain": "1.100.1-other"}):
+                self.rustc(**{"compiler": compiler, "toolchain": f"1.100.1-{host}", **broken})
+                self.assertEqual(self.result("--install")[2], 1, broken)
+            self.rustc(compiler)
             for end in ("exit 7", "kill -9 $$"):
                 self.ready.unlink()
                 self.tool("rustup", end)
@@ -107,7 +121,7 @@ class BackgroundRustTests(unittest.TestCase):
         toolchain, target = "toolchain install --no-self-update", "target add x86_64-apple-darwin"
         asked = self.directory / "asked"
         self.env["RUNNER_OS"] = "macOS"
-        self.tool("rustc", f"printf '{COMPILERS['macOS']}'")
+        self.rustc(COMPILERS["macOS"])
         for wanted, broken, expected, code in (("aarch64-apple-darwin", "none", [toolchain], 0),
                                                ("x86_64-apple-darwin", "none", [toolchain, target], 0),
                                                ("x86_64-apple-darwin", toolchain, [toolchain], 1),
