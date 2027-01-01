@@ -337,5 +337,3 @@ jobs:
           done
           echo "::error::Expected status 200 and build $build, but forgemap.dev sent status $status and build $served."
           exit 1
-
-# lab
