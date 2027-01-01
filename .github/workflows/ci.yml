@@ -10,24 +10,13 @@ permissions:
   contents: read
 jobs:
   case:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
+    name: Another active Rust
+    runs-on: macos-15
     timeout-minutes: 12
+    cache-mode: read
     env:
       TARGET: x86_64-apple-darwin
       TAG: ''
-    cache-mode: read
-    strategy:
-      fail-fast: false
-      max-parallel: 5
-      matrix:
-        include:
-          - name: Another active Rust
-            case: other-pin
-            runner: macos-15
-          - name: Target download always cut
-            case: cut-target
-            runner: macos-15
     steps:
       - name: Check out the revision on Windows
         if: runner.os == 'Windows' && inputs.tag == ''
@@ -65,7 +54,7 @@ jobs:
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - name: Disturb
         shell: bash
-        run: python3 scripts/ci/lab-stoerung.py ${{ matrix.case }}
+        run: python3 scripts/ci/lab-stoerung.py same-rust
       - name: Install Rust while the cache arrives
         if: runner.os != 'Linux'
         id: rust
@@ -116,8 +105,151 @@ jobs:
           fi
           if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
           if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+  pinned:
+    name: Program (pinned)
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      TARGET: x86_64-apple-darwin
+      TAG: ''
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install both
+        shell: bash
+        run: |-
+          set -eu
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+          RUSTUP_TOOLCHAIN=stable rustup target add "$TARGET"
+          rustup toolchain list
+          T="$(rustup show home)/toolchains"
+          ls "$T"
+          echo "LAB different files:"; diff -rq "$T/stable-aarch64-apple-darwin" "$T/1.100.1-aarch64-apple-darwin" || true
+          echo "LAB end"
+          true
+      - name: Build
+        shell: bash
+        run: |
+          set -eu
+          cargo build --release --locked --target "$TARGET"
       - name: Report the program
         shell: bash
         run: |
           rustc -vV | xargs
-          echo "LAB program $(shasum -a 256 "target/$TARGET/release/forgemap" | cut -c1-64)"
+          echo "LAB sysroot $(rustc --print sysroot)"
+          bin="target/$TARGET/release/forgemap"
+          echo "LAB program $(shasum -a 256 "$bin" | cut -c1-64)"
+          otool -l "$bin" | grep -A2 LC_UUID
+          codesign -dv "$bin" 2>&1 | head -5
+          ld -v 2>&1 | head -2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: program-pinned
+          path: target/x86_64-apple-darwin/release/forgemap
+          if-no-files-found: error
+          retention-days: 1
+  stable:
+    name: Program (stable)
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      TARGET: x86_64-apple-darwin
+      TAG: ''
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install both
+        shell: bash
+        run: |-
+          set -eu
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+          RUSTUP_TOOLCHAIN=stable rustup target add "$TARGET"
+          rustup toolchain list
+          T="$(rustup show home)/toolchains"
+          ls "$T"
+          echo "LAB different files:"; diff -rq "$T/stable-aarch64-apple-darwin" "$T/1.100.1-aarch64-apple-darwin" || true
+          echo "LAB end"
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+      - name: Build
+        shell: bash
+        run: |
+          set -eu
+          cargo build --release --locked --target "$TARGET"
+      - name: Report the program
+        shell: bash
+        run: |
+          rustc -vV | xargs
+          echo "LAB sysroot $(rustc --print sysroot)"
+          bin="target/$TARGET/release/forgemap"
+          echo "LAB program $(shasum -a 256 "$bin" | cut -c1-64)"
+          otool -l "$bin" | grep -A2 LC_UUID
+          codesign -dv "$bin" 2>&1 | head -5
+          ld -v 2>&1 | head -2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: program-stable
+          path: target/x86_64-apple-darwin/release/forgemap
+          if-no-files-found: error
+          retention-days: 1
+  renamed:
+    name: Program (renamed)
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      TARGET: x86_64-apple-darwin
+      TAG: ''
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os != 'Windows' || inputs.tag != ''
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install both
+        shell: bash
+        run: |-
+          set -eu
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+          RUSTUP_TOOLCHAIN=stable rustup target add "$TARGET"
+          rustup toolchain list
+          T="$(rustup show home)/toolchains"
+          ls "$T"
+          echo "LAB different files:"; diff -rq "$T/stable-aarch64-apple-darwin" "$T/1.100.1-aarch64-apple-darwin" || true
+          echo "LAB end"
+          rm -rf "$T/1.100.1-aarch64-apple-darwin"
+          cp -R "$T/stable-aarch64-apple-darwin" "$T/1.100.1-aarch64-apple-darwin"
+      - name: Build
+        shell: bash
+        run: |
+          set -eu
+          cargo build --release --locked --target "$TARGET"
+      - name: Report the program
+        shell: bash
+        run: |
+          rustc -vV | xargs
+          echo "LAB sysroot $(rustc --print sysroot)"
+          bin="target/$TARGET/release/forgemap"
+          echo "LAB program $(shasum -a 256 "$bin" | cut -c1-64)"
+          otool -l "$bin" | grep -A2 LC_UUID
+          codesign -dv "$bin" 2>&1 | head -5
+          ld -v 2>&1 | head -2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: program-renamed
+          path: target/x86_64-apple-darwin/release/forgemap
+          if-no-files-found: error
+          retention-days: 1

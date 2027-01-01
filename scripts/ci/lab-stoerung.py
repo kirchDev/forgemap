@@ -8,6 +8,7 @@ cut-once   nur der erste bricht ab
 cut-target jeder Download des zusaetzlichen Ziels bricht ab, der Compiler selbst kommt an
 killed     rustup wird mitten in der Installation hart beendet
 other-pin  im Job ist ein anderes Rust aktiv als das gepinnte (1.99.0; im ersten Lauf stable, das im Mac-Image aber selbst 1.100.1 ist)
+same-rust  aktiv ist das stable des Images, das derselbe Compiler unter anderem Namen ist
 inexact    rust-toolchain.toml nennt keine genaue Version"""
 import os, re, subprocess, sys, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +60,7 @@ def main(fall):
         neben("--mirror", fall); time.sleep(1); umgebung("RUSTUP_DIST_SERVER", f"http://127.0.0.1:{PORT}")
     elif fall == "killed": neben("--kill")
     elif fall == "other-pin": umgebung("RUSTUP_TOOLCHAIN", "1.99.0")
+    elif fall == "same-rust": umgebung("RUSTUP_TOOLCHAIN", "stable")
     elif fall == "inexact":
         datei = Path("rust-toolchain.toml"); text = datei.read_text(); neu = re.sub(r'channel = "(\d+\.\d+)\.\d+"', r'channel = "\1"', text)
         assert neu != text; datei.write_text(neu); print("LAB", neu)
