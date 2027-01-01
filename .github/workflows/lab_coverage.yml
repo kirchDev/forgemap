@@ -1,0 +1,164 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Coverage Report (reusable)
+
+# One sticky comment and one check run, built from reports a previous job
+# uploaded — via the estate's own `kirchDev/coverage-report`, which reads Vitest
+# and Pest output alike and sends no coverage data anywhere.
+#
+# THIS REPLACES FIVE IMPLEMENTATIONS across eight repos: codecov-action,
+# vitest-coverage-report-action (in two versions), irongut/CodeCoverageSummary
+# and a hand-built sticky-pull-request-comment. Being stack-agnostic is what
+# makes it possible — it is also what removes the hardest stack-specific piece
+# from a shared `ci.yml`.
+on:
+  workflow_call:
+    inputs:
+      gate:
+        description: Keep the stable Gate job; disable only when the caller aggregates every job result itself.
+        type: boolean
+        default: true
+      runner:
+        description: >-
+          Runner label for this body's jobs. THE ONE THING A BODY CANNOT DERIVE:
+          nothing in a repository states which fleet it belongs to, and the three
+          repos that run on Blacksmith chose that deliberately rather than
+          inheriting it. Default keeps every other caller on GitHub-hosted.
+        required: false
+        type: string
+        default: ubuntu-latest
+      artifact:
+        description: Name of the artifact holding the coverage report(s).
+        required: false
+        type: string
+        default: coverage
+      artifact-pattern:
+        description: >-
+          Glob for the artifacts of a split test suite, such as `coverage-*`.
+          Replaces `artifact` and skips the checkout. At least two artifacts have
+          to match. Every path in `reports` starts with the name of its artifact.
+        required: false
+        type: string
+        default: ''
+      reports:
+        description: >-
+          Newline-separated report paths, e.g. "coverage/lcov.info" for Vitest
+          or "coverage.xml" for Pest. Both may be listed.
+        required: true
+        type: string
+      min-patch:
+        description: Minimum patch coverage in percent; empty disables the check.
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  report:
+    name: Coverage
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+      # The sticky comment and the check run.
+      pull-requests: write
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.artifact-pattern == ''
+        with:
+          fetch-depth: 1
+      - name: Disturb the listed files
+        if: inputs.artifact-pattern == ''
+        shell: bash
+        run: python3 scripts/ci/lab-disturb.py coverage-report delete
+
+      # The reports come from whichever job produced them — this body never
+      # runs a test suite itself, so it stays free of every stack it serves.
+      - name: Download the coverage reports
+        if: inputs.artifact-pattern == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+
+      # A pattern that matches nothing does not fail the download. The parts go
+      # into a new directory outside the workspace, so that no committed or old
+      # report can pass for a missing one.
+      - name: Create a new directory for the parts
+        if: inputs.artifact-pattern != ''
+        id: parts
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { mkdirSync, mkdtempSync } = require('node:fs');
+            const { join } = require('node:path');
+            const root = mkdtempSync(join(process.env.RUNNER_TEMP, 'coverage-'));
+            mkdirSync(join(root, 'archives'));
+            core.setOutput('path', root);
+
+      # download-artifact unpacks a single match without a directory of its own,
+      # so one artifact could pass for several parts. As archives, two or more
+      # matches get a directory each as well, but no content can add another.
+      - name: Download the archives of the parts
+        if: inputs.artifact-pattern != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: ${{ steps.parts.outputs.path }}/archives
+          skip-decompress: true
+
+      - name: Download the reports of the parts
+        if: inputs.artifact-pattern != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: ${{ steps.parts.outputs.path }}/reports
+
+      - name: Accept only the listed reports of these parts
+        if: inputs.artifact-pattern != ''
+        id: reports
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PARTS: ${{ steps.parts.outputs.path }}
+          REPORTS: ${{ inputs.reports }}
+        with:
+          script: |
+            const { readdirSync, realpathSync } = require('node:fs');
+            const { join, relative, resolve, sep } = require('node:path');
+            const { PARTS, REPORTS } = process.env;
+
+            const artifacts = readdirSync(join(PARTS, 'archives'), { withFileTypes: true })
+              .filter((entry) => entry.isDirectory())
+              .map((entry) => entry.name);
+            if (!artifacts.length)
+              throw new Error('artifact-pattern has to match at least two artifacts');
+
+            const root = realpathSync(join(PARTS, 'reports'));
+            const files = REPORTS.split(/[\n,]/)
+              .map((path) => path.trim())
+              .filter(Boolean)
+              .map((path) => realpathSync(resolve(root, path)));
+            const foreign = files.find(
+              (file) => !artifacts.includes(relative(root, file).split(sep)[0])
+            );
+            if (foreign) throw new Error(`${foreign} is not in a downloaded artifact`);
+            core.setOutput('paths', files.join('\n'));
+
+      - uses: kirchDev/coverage-report@445c5909244f6a9b7154087eb416e9b20d555d46 # v0.4.0
+        with:
+          reports: ${{ inputs.artifact-pattern == '' && inputs.reports || steps.reports.outputs.paths }}
+          min-patch: ${{ inputs.min-patch }}
+
+  gate:
+    name: Gate
+    needs: [report]
+    if: ${{ !cancelled() && inputs.gate }}
+    runs-on: ${{ inputs.runner }}
+    permissions: {}
+    steps:
+      - name: Require report to succeed
+        env:
+          RESULT: ${{ needs.report.result }}
+        run: |
+          if [[ "$RESULT" != success ]]; then
+            echo "::error::Expected report to succeed, got '$RESULT'."
+            exit 1
+          fi

@@ -51,6 +51,9 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
+      - name: Disturb the listed files
+        shell: bash
+        run: python3 scripts/ci/lab-disturb.py binaries delete
       - name: Install system C compiler for musl
         if: runner.os == 'Linux'
         run: |
@@ -105,6 +108,7 @@ jobs:
           name=forgemap
           if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
           bin="target/$TARGET/release/$name"
+          python3 scripts/ci/lab-disturb.py --search "$bin"
           # Through stdout, because tar reads the drive in a Windows path as a host.
           file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
           tar -czf - -C "target/$TARGET/release" "$name" > "$file"

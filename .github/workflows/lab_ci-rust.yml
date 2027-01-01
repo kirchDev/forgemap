@@ -1,0 +1,449 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: CI Rust (reusable)
+
+# Reusable body for a Rust crate: toolchain, cached build, fmt, clippy, tests,
+# and the supply-chain gate. Taken from TitusKirch/glimpse, the estate's Tauri
+# app, and generalised at the three points that were repo-local — where the
+# manifest lives, which platforms matter, and which system libraries the crate
+# links against.
+#
+# WRITTEN AHEAD OF A SECOND CALLER, deliberately. One instance is normally not a
+# pattern here, but the alternative is worse: the next Rust repo would start by
+# copying a 3-OS matrix with an apt list in it, and that copy would be wrong
+# within a release. Migrating glimpse onto this is allowed to break its check
+# names — that migration happens once, alongside every other repo's.
+#
+# `cargo fmt --check` may ALSO run through the gate script, as it does in
+# glimpse (`"check": "… && pnpm cargofmt"`). That is not duplication worth
+# removing: the gate catches it in seconds on one runner, this catches it on
+# every platform in the matrix.
+on:
+  workflow_call:
+    inputs:
+      gate:
+        description: Keep the stable Gate job; disable only when the caller aggregates every job result itself.
+        type: boolean
+        default: true
+      runner:
+        description: >-
+          Runner label for this body's jobs. THE ONE THING A BODY CANNOT DERIVE:
+          nothing in a repository states which fleet it belongs to, and the three
+          repos that run on Blacksmith chose that deliberately rather than
+          inheriting it. Default keeps every other caller on GitHub-hosted.
+        required: false
+        type: string
+        default: ubuntu-latest
+      working-directory:
+        description: Directory holding Cargo.toml.
+        required: false
+        type: string
+        default: .
+      platforms:
+        description: >-
+          JSON array of runners for the build matrix. Empty builds once on
+          `runner`. An explicit list overrides `runner` for builds only.
+        required: false
+        type: string
+        default: ''
+      system-dependencies:
+        description: >-
+          apt packages to install on Linux runners before building — the
+          libraries the crate links against. Empty for a crate that links none.
+        required: false
+        type: string
+        default: ''
+      toolchain:
+        description: >-
+          Rust toolchain to install, such as nightly-2026-10-07, set as the
+          working directory's override. Empty reads the channel from the nearest
+          rust-toolchain.toml or rust-toolchain, and without one uses stable.
+        required: false
+        type: string
+        default: ''
+      components:
+        description: Rust toolchain components.
+        required: false
+        type: string
+        default: rustfmt, clippy
+      cache-shared-key:
+        description: >-
+          `shared-key` for `Swatinem/rust-cache`. Empty — the default — leaves
+          the action keying on `github.job`, which here is always `build`.
+          THAT DEFAULT IS A FOOTGUN FOR A CALLER THAT ALSO BUILDS RUST ELSEWHERE:
+          a repo whose own workflow has a job called `build` writes into the same
+          `<prefix>-build-<os>-…` family as this body, and the two overwrite each
+          other whenever they build different profiles — glimpse's release Tauri
+          builds and this body's dev-profile checks did exactly that, and every
+          run started from a cold cache. Naming the family explicitly separates
+          them, and lets a caller deliberately SHARE one across several of its
+          own jobs. Purely a cache key: nothing else about the build changes.
+        required: false
+        type: string
+        default: ''
+      cache-pinned-toolchain-only:
+        description: >-
+          Ignore the runner's default stable Rust in the cache key on Linux and
+          macOS. Enable only if the entire build uses the single exact Rust
+          version pinned at the checkout root, including in build scripts.
+        type: boolean
+        default: false
+      locked:
+        description: Require Cargo.lock to remain unchanged during Clippy and tests.
+        required: false
+        type: boolean
+        default: false
+      all-features:
+        description: Enable every crate feature during Clippy and tests.
+        required: false
+        type: boolean
+        default: true
+      features:
+        description: Additional Cargo features, separated by commas or spaces.
+        required: false
+        type: string
+        default: ''
+      profile-debug:
+        description: >-
+          Optional Cargo dev/test debug information override. Empty preserves the
+          repository settings; line-tables-only keeps file/line backtraces with
+          less compilation and cache data than full debug information.
+        type: string
+        default: ''
+      test-split:
+        description: >-
+          Part of a test name as cargo prints it, such as import::tests. Splits
+          every platform into two jobs: `split` runs the tests whose name
+          contains it, `rest` runs fmt, Clippy and all other tests. Empty keeps
+          one job. Only letters, digits, `_` and `:`. A `harness = false` target
+          must support a name filter and `--skip`, or tests can go missing while
+          both jobs pass.
+        required: false
+        type: string
+        default: ''
+      cargo-deny:
+        description: >-
+          Run the supply-chain gate. Left as an input rather than derived from a
+          deny.toml, because the file may sit anywhere and its absence is a
+          policy choice rather than a fact about the repo.
+        required: false
+        type: boolean
+        default: true
+      timeout-minutes:
+        description: Per-platform timeout — a cold Rust build is slow.
+        required: false
+        type: number
+        default: 30
+
+# THE GROUP CARRIES THIS BODY'S NAME, and that is not decoration. In a called
+# workflow `github.workflow` is the CALLER's name, so two bodies invoked by the
+# same caller would share one group and cancel each other — the second to start
+# would kill the first, silently, and the run would report a job that never ran.
+concurrency:
+  group: ${{ github.workflow }}-ci-rust-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Separate from the build matrix on purpose: the gate reads Cargo.lock and
+  # needs no toolchain, so it answers in seconds and does not wait behind three
+  # platform builds. Security advisories, licence policy and the crate-source
+  # allowlist all come from deny.toml.
+  deny:
+    name: Cargo deny
+    if: inputs.cargo-deny
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: ${{ inputs.working-directory }}/Cargo.toml
+          command: check
+
+  build:
+    name: Rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    strategy:
+      # One platform failing must not cancel the others — knowing that only
+      # Windows breaks is the reason for running a matrix at all.
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.platforms || format('[{0}]', toJSON(inputs.runner))) }}
+        # Legs of one matrix: `needs.build.result` succeeds only if both pass.
+        part: ${{ fromJSON(inputs.test-split == '' && '[""]' || '["split","rest"]') }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Disturb the listed files
+        shell: bash
+        run: python3 scripts/ci/lab-disturb.py rust delete
+
+      # Linux only: macOS and Windows runners carry what a crate normally links
+      # against, while a Linux image is minimal by design.
+      - name: Install system dependencies
+        if: runner.os == 'Linux' && inputs.system-dependencies != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          SYSTEM_DEPENDENCIES: ${{ inputs.system-dependencies }}
+        run: |
+          sudo apt-get update
+          # Word splitting is intended — the input is a package LIST — but the
+          # value reaches the shell as a variable rather than as script text.
+          # shellcheck disable=SC2086
+          sudo apt-get install -y $SYSTEM_DEPENDENCIES
+
+      - name: Detect the repository toolchain
+        id: toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          set -euo pipefail
+          toolchain=$TOOLCHAIN
+          source=${TOOLCHAIN:+input}
+          directory="$PWD"
+          while [[ -z "$source" ]]; do
+            for file in "$directory/rust-toolchain" "$directory/rust-toolchain.toml"; do
+              [[ -f "$file" ]] || continue
+              source='file'
+              # TOML names a channel (a `path` toolchain names none); the legacy form is the name itself.
+              if grep -q '=' "$file"; then
+                toolchain=$(sed -nE "s/^[[:space:]]*channel[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "$file" | head -n 1)
+              else
+                toolchain=$(tr -d '[:space:]' < "$file")
+              fi
+              break
+            done
+            if [[ "$directory" == "$GITHUB_WORKSPACE" || "$directory" == / ]]; then break; fi
+            directory=$(dirname "$directory")
+          done
+          if [[ ! "$toolchain" =~ ^[A-Za-z0-9._-]*$ ]]; then
+            echo '::error::Invalid Rust toolchain name.'
+            exit 1
+          fi
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+
+      # A slim runner image (actions-runner) carries no rustup. Failing here beats
+      # a pinned rustup-init: one checksum per platform to maintain, while Ubuntu
+      # already packages it for `system-dependencies: rustup`.
+      - name: Install the repository toolchain
+        id: install
+        if: steps.toolchain.outputs.source != ''
+        shell: bash
+        env:
+          SOURCE: ${{ steps.toolchain.outputs.source }}
+          TOOLCHAIN: ${{ steps.toolchain.outputs.toolchain }}
+          COMPONENTS: ${{ inputs.components }}
+          CACHE_PIN_ONLY: ${{ inputs.cache-pinned-toolchain-only && inputs.working-directory == '.' && (runner.os == 'Linux' || runner.os == 'macOS') }}
+        run: |
+          set -euo pipefail
+          if ! command -v rustup > /dev/null; then
+            echo '::error::rustup is missing on this runner. Add it to the image, or pass `system-dependencies: rustup` on Ubuntu.'
+            exit 1
+          fi
+          modern=false
+          if [[ "$(rustup --version 2> /dev/null)" =~ ([0-9]+)\.([0-9]+) ]] &&
+            (( BASH_REMATCH[1] > 1 || BASH_REMATCH[2] >= 28 )); then modern=true; fi
+          # rustup 1.28+ installs a pin file with its own components and targets, as before.
+          if [[ "$SOURCE" == file && "$modern" == true ]]; then
+            rustup toolchain install --no-self-update
+          elif [[ -n "$TOOLCHAIN" ]]; then
+            rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          else
+            echo '::error::This rustup cannot install a pin file without a channel; pass the toolchain input.'
+            exit 1
+          fi
+          add=(rustup component add)
+          if [[ -n "$TOOLCHAIN" ]]; then add+=(--toolchain "$TOOLCHAIN"); fi
+          read -r -a components <<< "${COMPONENTS//,/ }"
+          if (( ${#components[@]} )); then "${add[@]}" "${components[@]}"; fi
+          if [[ "$SOURCE" == input ]]; then rustup override set "$TOOLCHAIN"; fi
+          # rust-cache asks rustc at the checkout root, where a slim runner has no default.
+          installed=$(rustup toolchain list)
+          if [[ -n "$TOOLCHAIN" && "$installed" != *'default)'* ]]; then rustup default "$TOOLCHAIN"; fi
+
+          # Only the standard image layout: stable plus the active root pin.
+          # A second pin, an override or unfamiliar rustup output keeps the full list.
+          if [[ "${CACHE_PIN_ONLY:-}" == true && "$SOURCE" == file && "$modern" == true &&
+                "$PWD" == "$GITHUB_WORKSPACE" && "$TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+                -z "${RUSTUP_TOOLCHAIN:-}${RUSTC:-}${CARGO_BUILD_RUSTC:-}" ]] &&
+            pin=$(git ls-files --cached --others -- ':(glob)**/rust-toolchain' ':(glob)**/rust-toolchain.toml') &&
+            [[ "$pin" == rust-toolchain || "$pin" == rust-toolchain.toml ]] && [[ ! -L "$pin" ]] &&
+            active=$(rustup show active-toolchain); then
+            name=${active%% *}
+            host=${name#*-}
+            if [[ "$host" =~ ^[a-zA-Z0-9._-]+$ && "$name" == "$TOOLCHAIN-$host" &&
+                  "$active" == "$name (overridden by '$PWD/$pin')" &&
+                  "$installed" == "stable-$host (default)"$'\n'"$name (active)" ]]; then
+              echo "cache-toolchain=$name" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Set up Rust
+        if: steps.toolchain.outputs.source == ''
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: ${{ inputs.components }}
+
+      - name: Configure CI debug information
+        if: inputs.profile-debug != ''
+        shell: bash
+        env:
+          PROFILE_DEBUG: ${{ inputs.profile-debug }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE_DEBUG" in
+            0 | false | none) debug=0 ;;
+            1 | limited) debug=1 ;;
+            2 | true | full) debug=2 ;;
+            line-tables-only) debug=line-tables-only ;;
+            line-directives-only) debug=line-directives-only ;;
+            *) echo '::error::Invalid Cargo profile-debug value.'; exit 1 ;;
+          esac
+          # Set before rust-cache: its CARGO prefix includes both values in the cache key.
+          echo "CARGO_PROFILE_DEV_DEBUG=$debug" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_TEST_DEBUG=$debug" >> "$GITHUB_ENV"
+
+      # Keyed on the workspace so a crate in a subdirectory caches correctly;
+      # a cold Rust build is minutes, a warm one seconds.
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          CI_CACHE_TOOLCHAIN: ${{ steps.install.outputs.cache-toolchain }}
+        with:
+          # Only the job that also runs Clippy has everything the cache needs.
+          save-if: ${{ matrix.part != 'split' }}
+          workspaces: ${{ inputs.working-directory }}
+          # Empty is the action's own default, so a caller that passes nothing
+          # keeps the exact key it has today and no existing cache is orphaned.
+          shared-key: ${{ inputs.cache-shared-key }}
+          # rust-cache also hashes every installed compiler. Narrow just its list
+          # query, keeping both rustc -vV and rustup run <pin> rustc -vV intact.
+          # @actions/exec parses the escaped quotes before Bash sees "$@".
+          cmd-format: >-
+            ${{ steps.install.outputs.cache-toolchain &&
+            'bash -c "if [[ $# == 4 && $1 == rustup && $2 == toolchain && $3 == list && $4 == --quiet ]]; then
+            echo \"$CI_CACHE_TOOLCHAIN\"; else exec \"$@\"; fi" -- {0}' || '{0}' }}
+
+      - name: Format check
+        if: matrix.part != 'split'
+        run: cargo fmt --all --check
+
+      # `-D warnings` makes clippy a gate rather than advice. Without it the job
+      # stays green while the lint output scrolls past unread.
+      - name: Clippy
+        if: matrix.part != 'split'
+        shell: bash
+        env:
+          LOCKED: ${{ inputs.locked }}
+          ALL_FEATURES: ${{ inputs.all-features }}
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -euo pipefail
+          args=(--all-targets)
+          if [[ "$LOCKED" == true ]]; then args+=(--locked); fi
+          if [[ "$ALL_FEATURES" == true ]]; then args+=(--all-features); fi
+          if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+          cargo clippy "${args[@]}" -- -D warnings
+
+      - name: Tests
+        shell: bash
+        env:
+          LOCKED: ${{ inputs.locked }}
+          ALL_FEATURES: ${{ inputs.all-features }}
+          FEATURES: ${{ inputs.features }}
+          TEST_SPLIT: ${{ inputs.test-split }}
+          TEST_PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$LOCKED" == true ]]; then args+=(--locked); fi
+          if [[ "$ALL_FEATURES" == true ]]; then args+=(--all-features); fi
+          if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+          # libtest matches names by substring, so a filter and a --skip with
+          # the same text are exact complements: each test runs in one job.
+          if [[ -n "${TEST_SPLIT:-}" ]]; then
+            if [[ ! "$TEST_SPLIT" =~ ^[A-Za-z0-9_:]+$ ]]; then
+              echo '::error::Invalid test-split: use letters, digits, underscores and colons.'
+              exit 1
+            fi
+            case "${TEST_PART:-}" in
+              split) args+=(-- "$TEST_SPLIT") ;;
+              rest) args+=(-- --skip "$TEST_SPLIT") ;;
+              *) echo '::error::Unknown matrix part for test-split.'; exit 1 ;;
+            esac
+          fi
+          cargo test "${args[@]}"
+
+  # THE ONE CHECK BRANCH PROTECTION NAMES. `Rust (ubuntu-latest)` carries
+  # the platform in its name, so a rule naming it waits forever the day the
+  # matrix moves — silently, and on the next pull request rather than the
+  # one that changed it.
+  #
+  # This job's name never changes, so the required check is `<caller-job> / Gate`
+  # — a name the CALLING repo already owns, since it chose the caller job's name.
+  # Adding, renaming or removing a job in this body therefore never touches a
+  # branch-protection rule again. Same rule as everywhere else here: what a
+  # caller would otherwise have to maintain by hand is a copy, and copies drift.
+  gate:
+    name: Gate
+    needs: [deny, build]
+    # `!cancelled()` RATHER THAN `always()`, and the difference is not cosmetic.
+    # Under `always()` this job still runs while concurrency is cancelling the run
+    # around it, sees `cancelled` in the results and reports a FAILURE — turning a
+    # superseded run, which GitHub reports neutrally, into a red required check.
+    # This way the gate is cancelled with the run it belongs to, and the run that
+    # superseded it reports under the same name. A job cancelled on its own (a
+    # timeout, say) still fails the gate, which is correct.
+    if: ${{ !cancelled() && inputs.gate }}
+    runs-on: ${{ inputs.runner }}
+    permissions: {}
+    steps:
+      # Reject failures and cancellations across all dependencies, then check
+      # by name that every expected job reported and only allowed skips occurred.
+      - name: Every job must have succeeded or been skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success | skipped) ;;
+              *)
+                echo "::error::A job in this reusable workflow ended as '$result'."
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Check the Rust jobs
+        run: |
+          set -euo pipefail
+          check_job() {
+            local job=$1 result=$2 required=$3
+            case "$result:$required" in
+              success:true | success:false | skipped:false) ;;
+              *)
+                echo "::error::$job was ${result:-missing} (required: ${required:-unknown})."
+                exit 1
+                ;;
+            esac
+          }
+          check_job deny "$DENY" "$REQUIRE_DENY"
+          check_job build "$BUILD" "$REQUIRE_BUILD"
+        env:
+          DENY: ${{ needs.deny.result }}
+          BUILD: ${{ needs.build.result }}
+          REQUIRE_DENY: ${{ inputs.cargo-deny }}
+          REQUIRE_BUILD: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
