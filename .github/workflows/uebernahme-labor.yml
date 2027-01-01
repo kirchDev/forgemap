@@ -16,7 +16,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 labor/uebernahme.py paket
+      - run: |
+          set -euo pipefail
+          python3 labor/uebernahme.py paket | tee "$RUNNER_TEMP/werte.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: werte-paket
+          path: ${{ runner.temp }}/werte.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: paket
@@ -44,8 +50,13 @@ jobs:
           name: paket
           path: ${{ runner.temp }}/paket
       - run: |
+          set -euo pipefail
           corepack enable pnpm
-          python3 labor/uebernahme.py satz
+          python3 labor/uebernahme.py satz | tee "$RUNNER_TEMP/werte.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: werte-satz
+          path: ${{ runner.temp }}/werte.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: satz-neu
@@ -116,6 +127,27 @@ jobs:
           set -euo pipefail
           mv apps/www/node_modules/.cache/nuxt-seo/og-image "$RUNNER_TEMP/satz-alt"
           corepack enable pnpm
-          lscpu | grep 'Model name'
           read -ra task <<< "$TASK"
-          python3 labor/uebernahme.py "${task[@]}"
+          { lscpu | grep 'Model name'; python3 labor/uebernahme.py "${task[@]}"; } | tee "$RUNNER_TEMP/werte.txt"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: werte-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/werte.txt
+
+  # T3 reads logs and no artifacts, so the last job prints every value and the evaluation.
+  results:
+    name: Results
+    needs: [package, cards, builds]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: werte-*
+          path: ${{ runner.temp }}/werte
+      - run: python3 labor/ergebnis.py "$RUNNER_TEMP/werte"
