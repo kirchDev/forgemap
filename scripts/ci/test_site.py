@@ -169,7 +169,7 @@ class CardsOnDev(unittest.TestCase):
         return re.findall(r"cards-.*", step)
 
     def test_a_push_to_dev_builds_only_if_no_cards_are_stored(self):
-        self.assertIn("\n  push:\n    branches: [main, dev]\n", self.trigger)
+        self.assertIn("\n  push:\n    branches: [main, dev, lab/10wh2-duxt-alt, lab/10wh2-duxt-neu]\n", self.trigger)
         self.assertIn("lookup-only: true", self.lookup)
         for ref in "refs/heads/dev", "refs/heads/main", "refs/pull/1/merge":
             self.assertEqual(applies(self.lookup, {"github.ref": ref}), ref == "refs/heads/dev")

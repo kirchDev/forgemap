@@ -13,6 +13,8 @@ on:
     branches:
       - main
       - dev
+      - lab/10wh2-duxt-alt
+      - lab/10wh2-duxt-neu
     # `labeled` and `unlabeled`: the override label is read off the event, so
     # adding or removing it has to start a fresh run.
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]

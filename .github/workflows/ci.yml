@@ -19,7 +19,7 @@ on:
       - pnpm-workspace.yaml
       - rust-toolchain.toml
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, lab/10wh2-duxt-alt, lab/10wh2-duxt-neu]
     types: [opened, synchronize, reopened, ready_for_review]
 
 # Every ready PR gets a check, including a README edit. Production has its own queue.

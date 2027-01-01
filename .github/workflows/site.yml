@@ -9,7 +9,7 @@ name: Site
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, lab/10wh2-duxt-alt, lab/10wh2-duxt-neu]
   workflow_call:
     inputs:
       after-release:
@@ -61,7 +61,7 @@ jobs:
         source: >-
           ${{ fromJSON(
           github.event_name != 'pull_request' && '["releases"]' ||
-          github.base_ref != 'dev' && '["checkout","releases"]' ||
+          github.base_ref != 'dev' && github.base_ref != 'lab/10wh2-duxt-alt' && github.base_ref != 'lab/10wh2-duxt-neu' && '["checkout","releases"]' ||
           '["checkout","releases 1/4","releases 2/4","releases 3/4","releases 4/4"]'
           ) }}
     runs-on: ubuntu-24.04
@@ -116,7 +116,7 @@ jobs:
       # Drawing all cards takes over a minute. So dev does it once for the pull
       # requests that follow, unless dev or main already has them.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.ref == 'refs/heads/dev'
+        if: github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/lab/10wh2-duxt-alt' || github.ref == 'refs/heads/lab/10wh2-duxt-neu'
         id: stored
         with:
           path: apps/www/node_modules/.cache/nuxt-seo/og-image
