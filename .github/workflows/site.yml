@@ -33,7 +33,7 @@ on:
       artifact:
         description: The prepared site, if it shows that release.
         value: ${{ jobs.build.outputs.artifact }}
-      # Empty if any part has not generated its pages.
+      # Empty if any part has not generated all its pages.
       generated:
         value: ${{ jobs.build.outputs.generated && !jobs.build.outputs.missing && 'yes' || '' }}
   # After a rotated token, or to bring a docs change on `main` online again.
@@ -73,8 +73,8 @@ jobs:
       commit: ${{ steps.publish.outputs.commit || steps.source.outputs.prepared }}
       artifact: ${{ steps.publish.outputs.artifact || inputs.artifact }}
       attempt: ${{ github.run_attempt }}
-      generated: ${{ steps.generate.outcome == 'success' && 'yes' || '' }}
-      missing: ${{ steps.generate.outcome != 'success' && matrix.source || '' }}
+      generated: ${{ steps.check.outcome == 'success' && 'yes' || '' }}
+      missing: ${{ steps.check.outcome != 'success' && matrix.source || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -202,6 +202,15 @@ jobs:
             echo "cards=$LINE-$(sha256sum < "$cards/.checksums" | cut -c1-16)" >> "$GITHUB_OUTPUT"
           fi
 
+      # Nuxt also succeeds without most of the pages or with old ones. After a failure
+      # here, no step stores cards or a site, and the job counts as a failed build.
+      - name: Check the generated pages
+        if: steps.source.outputs.commit != ''
+        id: check
+        env:
+          DOCS_SOURCE: ${{ matrix.source }}
+        run: python3 scripts/ci/site-check.py "$DOCS_SOURCE"
+
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: >-
           steps.generate.outputs.cards != '' &&
@@ -242,8 +251,9 @@ jobs:
               exit 0
             fi
           fi
+          digest=$(bash scripts/ci/site-digest.sh apps/www/.output/public)
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "artifact=site-$state-${TAG:+early-}$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "artifact=site-$state-${TAG:+early-}$GITHUB_RUN_ATTEMPT-$digest" >> "$GITHUB_OUTPUT"
 
       # A release can be retried for 30 days.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -289,6 +299,18 @@ jobs:
         with:
           name: ${{ needs.build.outputs.artifact }}
           path: apps/www/.output/public
+
+      # A run can hold several artifacts of one name. The digest at its end belongs
+      # to the files that the build has checked, so nothing else goes online.
+      - name: Check the downloaded site
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: |
+          digest=$(bash scripts/ci/site-digest.sh apps/www/.output/public)
+          if [[ "$ARTIFACT" != *"-$digest" ]]; then
+            echo "::error::The downloaded files are not the site that was built as $ARTIFACT."
+            exit 1
+          fi
 
       # A rerun of this job alone uploads what an earlier attempt has built.
       - name: Check that nothing has changed since that build
