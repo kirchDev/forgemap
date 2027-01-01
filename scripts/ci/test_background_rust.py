@@ -1,12 +1,14 @@
-"""Checks of the Rust setup in the Windows and macOS jobs. Run from the repository root."""
+"""Checks of the Rust setup in CI, mostly of the Windows and macOS jobs. Run from the repository root."""
 
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tomllib
@@ -19,6 +21,7 @@ WORKFLOWS = SCRIPT.parents[2] / ".github/workflows"
 COMPILERS = {
     "Windows": "release: 1.100.1\nhost: x86_64-pc-windows-msvc\n",
     "macOS": "release: 1.100.1\nhost: aarch64-apple-darwin\n",
+    "Linux": f"release: 1.100.1\nhost: {platform.machine()}-unknown-linux-gnu\n",
 }
 # Every TCP connection of Node starts here. Any other address than the test server ends the action.
 GUARD = """
@@ -65,6 +68,15 @@ class BackgroundRustTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\n{script}\n")
         path.chmod(0o755)
 
+    def rustc(self, compiler, toolchain=None, status=0):
+        """The installed compiler. Without another name its toolchain is called like the pinned one."""
+        toolchain = toolchain or "-".join(re.findall(": (.+)", compiler))
+        self.tool("rustc", f"""case $* in
+              -vV) printf '{compiler}' ;;
+              '--print sysroot') echo '/rustup/toolchains/{toolchain}' ;;
+            esac
+            exit {status}""")
+
     def start(self, *args):
         return subprocess.Popen([sys.executable, SCRIPT, *args], cwd=self.directory, env=self.env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -88,26 +100,50 @@ class BackgroundRustTests(unittest.TestCase):
                 self.assertEqual((output, code), ("", 1))
                 self.assertIn(f"not {version}", error)
 
-    def test_the_job_fails_without_the_compiler_that_the_key_names(self):
+    def test_only_the_pinned_toolchain_passes(self):
+        self.tool("rustup", '[ "$*" = "toolchain install --no-self-update" ]')
         for system, compiler in COMPILERS.items():
             self.env["RUNNER_OS"] = system
-            self.tool("rustup", '[ "$*" = "toolchain install --no-self-update" ]')
-            for installed, status, code in ((compiler, 0, 0), (compiler, 9, 1), (compiler.replace("1.100.1", "1.101.0"), 0, 1),
-                                            (compiler.replace("host: ", "host: other-"), 0, 1), ("", 0, 1)):
-                self.tool("rustc", f"printf '{installed}'; exit {status}")
-                self.assertEqual(self.result("--install")[2], code, (installed, status))
-            self.tool("rustc", f"printf '{compiler}'")
-            for end in ("exit 7", "kill -9 $$"):
-                self.ready.unlink()
-                self.tool("rustup", end)
-                self.assertEqual(self.result("--install")[2], 1, end)
-                self.assertTrue(self.ready.exists(), "a waiting command must not outlast a failed installation")
+            host = compiler.split()[-1]
+            self.rustc(compiler)
+            for step in ("--install", "--check"):
+                self.assertEqual(self.result(step), ("", "", 0), (system, step))
+            for broken in ({"status": 9}, {"compiler": ""}, {"compiler": compiler.replace("1.100.1", "1.101.0")},
+                           {"compiler": compiler.replace(host, "other")}, {"toolchain": "1.100.1-other"},
+                           # The same compiler under another name, such as the stable of the runner image.
+                           {"toolchain": f"stable-{host}"}):
+                self.rustc(**{"compiler": compiler, "toolchain": f"1.100.1-{host}", **broken})
+                self.assertEqual(self.result("--check")[2], 1, (system, broken))
+            self.assertEqual(self.result("--install")[2], 1, "the installation has to end with the same check")
+
+    def test_a_failed_installation_fails_the_job_and_ends_the_waiting(self):
+        self.env["RUNNER_OS"] = "macOS"
+        self.rustc(COMPILERS["macOS"])
+        for end in ("exit 7", "kill -9 $$"):
+            self.tool("rustup", end)
+            self.assertEqual(self.result("--install")[2], 1, end)
+            self.assertTrue(self.ready.exists(), "a waiting command must not outlast a failed installation")
+            self.ready.unlink()
+
+    def test_every_native_build_starts_only_with_the_pinned_rust(self):
+        [step] = (WORKFLOWS / "binaries.yml").read_text(encoding="utf-8").split("cargo build --release")[:-1]
+        script = textwrap.dedent(step.split("        run: |\n")[-1]) + "cargo build --release"
+        shutil.copytree(SCRIPT.parent, self.directory / "scripts/ci", ignore=shutil.ignore_patterns("test_*", "__pycache__"))
+        built = self.directory / "built"
+        self.tool("cargo", f'echo "$*" >> "{built}"')
+        for system, compiler in COMPILERS.items():
+            for toolchain, code in ((None, 0), ("stable-" + compiler.split()[-1], 1)):
+                self.rustc(compiler, toolchain)
+                built.unlink(missing_ok=True)
+                step = subprocess.run(["bash", "-c", script], cwd=self.directory, capture_output=True, text=True,
+                                      env={**self.env, "RUNNER_OS": system, "TARGET": "any"})
+                self.assertEqual((step.returncode, built.exists()), (code, code == 0), step.stderr)
 
     def test_another_target_comes_with_the_toolchain(self):
         toolchain, target = "toolchain install --no-self-update", "target add x86_64-apple-darwin"
         asked = self.directory / "asked"
         self.env["RUNNER_OS"] = "macOS"
-        self.tool("rustc", f"printf '{COMPILERS['macOS']}'")
+        self.rustc(COMPILERS["macOS"])
         for wanted, broken, expected, code in (("aarch64-apple-darwin", "none", [toolchain], 0),
                                                ("x86_64-apple-darwin", "none", [toolchain, target], 0),
                                                ("x86_64-apple-darwin", toolchain, [toolchain], 1),

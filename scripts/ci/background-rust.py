@@ -1,11 +1,13 @@
 """Install the pinned Rust on Windows or macOS and meanwhile answer what rust-cache asks for its key.
 
---install runs in the background. Everything else is a command of rust-cache. Its key
-follows from the pin alone, whatever other toolchains the runner image contains.
+--install runs in the background. --check also works on Linux and fails unless the pinned
+Rust is the active one. Everything else is a command of rust-cache. Its key follows from
+the pin alone, whatever other toolchains the runner image contains.
 """
 
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -14,34 +16,49 @@ import tomllib
 from pathlib import Path
 
 READY = Path(os.environ["RUNNER_TEMP"], "rust-ready")
-HOST = {"Windows": "x86_64-pc-windows-msvc", "macOS": "aarch64-apple-darwin"}[os.environ["RUNNER_OS"]]
+HOST = {"Windows": "x86_64-pc-windows-msvc", "macOS": "aarch64-apple-darwin",
+        "Linux": f"{platform.machine()}-unknown-linux-gnu"}[os.environ["RUNNER_OS"]]
 
 
-def compiler():
-    """What the key says about the compiler. An exact version leaves no choice of the commit."""
+def pinned():
+    """The version that the key names. An exact one leaves no choice of the commit."""
     version = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit(f"rust-toolchain.toml must pin an exact version such as 1.100.1, not {version}")
-    return [f"release: {version}", f"host: {HOST}"]
+    return version
+
+
+def rustc(*question):
+    return subprocess.run(["rustc", *question], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+
+def check():
+    """The `stable` of a runner image can be the same compiler under another name.
+
+    It builds the same code. But macOS programs get an ID that depends on the path of the
+    compiler, and a release has to be reproducible. So the name has to be right as well.
+    """
+    version, compiler, path = pinned(), rustc("-vV"), rustc("--print", "sysroot")
+    if (not {f"release: {version}", f"host: {HOST}"} <= set(compiler.splitlines())
+            or Path(path).name != f"{version}-{HOST}"):
+        sys.exit(f"Only the pinned {version}-{HOST} may build, but {path} is active:\n{compiler}")
 
 
 def install():
     try:
-        expected = compiler()
+        pinned()
         subprocess.run(["rustup", "toolchain", "install", "--no-self-update"], check=True)
         target = os.environ.get("TARGET", HOST)
         if target != HOST:
             subprocess.run(["rustup", "target", "add", target], check=True)
     finally:
         READY.touch()
-    actual = subprocess.run(["rustc", "-vV"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    if not set(expected) <= set(actual.splitlines()):
-        sys.exit(f"The cache key names {expected}, but this compiler is installed:\n{actual}")
+    check()
 
 
 def answer(command):
     if command == ["rustc", "-vV"]:
-        print(*compiler(), "commit-hash: pinned", sep="\n")
+        print(f"release: {pinned()}", f"host: {HOST}", "commit-hash: pinned", sep="\n")
     elif command == ["rustup", "toolchain", "list", "--quiet"]:
         pass
     elif command == ["cargo", "metadata", "--all-features", "--format-version", "1", "--no-deps"]:
@@ -59,4 +76,9 @@ def answer(command):
 
 
 if __name__ == "__main__":
-    install() if sys.argv[1:] == ["--install"] else answer(sys.argv[1:])
+    if sys.argv[1:] == ["--install"]:
+        install()
+    elif sys.argv[1:] == ["--check"]:
+        check()
+    else:
+        answer(sys.argv[1:])
