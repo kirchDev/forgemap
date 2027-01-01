@@ -372,7 +372,7 @@ pub(crate) fn output_within(
 
 /// Separate launch failures from errors after a command may have taken effect.
 pub(crate) struct Captured {
-    group: platform::Group,
+    group: zunder_platform::OwnedChild,
     stdout: fs::File,
     stderr: fs::File,
 }
@@ -382,7 +382,7 @@ impl Captured {
         // Temporary files avoid a full pipe blocking the child before it exits.
         let stdout = tempfile::tempfile()?;
         let stderr = tempfile::tempfile()?;
-        let group = platform::Group::spawn(
+        let group = zunder_platform::OwnedChild::spawn(
             command
                 .stdin(Stdio::null())
                 .stdout(stdout.try_clone()?)
@@ -402,11 +402,11 @@ impl Captured {
         };
         let deadline = Instant::now() + limit;
         let status = loop {
-            if let Some(s) = self.group.0.try_wait()? {
-                break s;
+            if self.group.exited()? {
+                break self.group.finish()?;
             }
             if Instant::now() >= deadline {
-                self.group.kill()?;
+                self.group.finish()?;
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
             std::thread::sleep(Duration::from_millis(5));
