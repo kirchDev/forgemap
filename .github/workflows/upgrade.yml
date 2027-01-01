@@ -1,0 +1,58 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Standalone upgrades
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      manifest:
+        type: string
+        required: true
+  # Replay the native checks without entering any publishing environment.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Latest public release tag including the v prefix
+        type: string
+        required: true
+      manifest:
+        description: SHA-256 of the verified SHA256SUMS file for that tag
+        type: string
+        required: true
+
+cache-mode: read
+
+jobs:
+  upgrade:
+    name: Upgrade ${{ matrix.source }} on ${{ matrix.platform }}
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04, source: v0.28.1 }
+          - { platform: darwin-arm64, runner: macos-15, source: v0.28.1 }
+          - { platform: win32-x64, runner: windows-2025, source: v0.28.1 }
+          - { platform: linux-x64, runner: ubuntu-24.04, source: v0.27.0 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Check the installed version, signed image and unchanged YAML
+        env:
+          SOURCE: ${{ matrix.source }}
+          PLATFORM: ${{ matrix.platform }}
+          TAG: ${{ inputs.tag }}
+          MANIFEST_SHA: ${{ inputs.manifest }}
+        run: python -B scripts/release/upgrade.py
