@@ -1,3 +1,4 @@
+// Measurement only, never to be merged: this line selects the Rust jobs.
 mod agents;
 mod backup;
 mod cli;
