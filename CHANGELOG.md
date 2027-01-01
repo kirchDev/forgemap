@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.29.0 (2027-01-01)
+
+## Features
+
+- run forgemap on zunder and add a recoverable TOML migration (#416, [6eed95c](https://github.com/kirchdev/forgemap/commit/6eed95ce5405a30a21cf3192220e97de1f6d6f2a))
+
 # 0.28.1 (2026-12-31)
 
 ## Bug Fixes
