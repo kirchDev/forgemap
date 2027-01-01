@@ -45,6 +45,10 @@ fn installed_cli() {
     let Ok(args) = std::env::var(ARGS_VAR) else {
         return;
     };
+    if let Some((crate::update_check::WORKER, ticket)) = args.split_once(' ') {
+        crate::update_check::refresh(ticket);
+        return;
+    }
     let _ = crate::cli::app(|matches, globals| {
         crate::output::configure(&matches, globals);
         let code = crate::self_update::run(matches.subcommand().unwrap().1).unwrap_or_else(|e| {
@@ -514,6 +518,55 @@ fn a_valid_release_replaces_the_standalone_binary() {
         assert!(fs::read(&old).unwrap() == original);
         assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
     }
+}
+
+#[test]
+fn a_background_refresh_consumes_one_fresh_claim_even_if_offline() {
+    let fixture = Fixture::standalone();
+    fixture.dir(".cache/forgemap");
+    let dir = fixture.root.join(".cache/forgemap");
+    let marker = dir.join("update-check.attempt");
+    let cache = dir.join("update-check.json");
+    let release = Release::new();
+    let (server, requests) = serve(release.publish());
+    let refresh = |server: &str, ticket: &str| {
+        let args = format!("{} {ticket}", crate::update_check::WORKER);
+        let output = fixture.run(&args, server, &release.key);
+        assert!(output.status.success(), "{}", stderr(&output));
+    };
+
+    fs::write(&marker, "expired").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&marker)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60))
+        .unwrap();
+    refresh(&server, "expired");
+    fs::write(&marker, "new").unwrap();
+    refresh(&server, "old");
+    assert!(requests.lock().unwrap().paths.is_empty());
+    assert!(!cache.exists());
+    assert_eq!(fs::read(&marker).unwrap(), b"new");
+
+    refresh(&server, "new");
+    refresh(&server, "new");
+    assert_eq!(requests.lock().unwrap().paths, ["/releases/latest"]);
+    let saved = fs::read(&cache).unwrap();
+    let data: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(data["source"], "github");
+    assert_eq!(data["latest"], LATEST);
+
+    let (offline, attempts) = serve(HashMap::from([(
+        "/releases/latest".into(),
+        Reply::Status(503),
+    )]));
+    fs::write(&marker, "offline").unwrap();
+    refresh(&offline, "offline");
+    refresh(&offline, "offline");
+    assert_eq!(attempts.lock().unwrap().paths, ["/releases/latest"]);
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    assert!(fs::read(&marker).unwrap().is_empty());
 }
 
 #[test]
