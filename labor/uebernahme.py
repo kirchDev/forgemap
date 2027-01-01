@@ -2,11 +2,13 @@
 
 A = heutiger Stand mit duxt 0.31.0. B = derselbe Stand mit dem neuen duxt und zwei Render-Threads. C = B mit dem Namen der Linie im Bau `checkout`.
 B und C nutzen dasselbe Paket und denselben Kartensatz. Jeder Bau beginnt ohne Zwischenstaende, wie in der CI."""
-import hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
+import base64, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 
 STAND, KARTEN = "702deaaa6d199fdc921186c820a35fc6b5cf8061", "52bde70786ed2c75dbb79b434a2099e55858eec7"
 DUXT = os.environ["DUXT"]  # ein Commit aus kirchDev/duxt oder eine veroeffentlichte Version
+VERSION = re.fullmatch(r"\d+\.\d+\.\d+", DUXT) is not None  # eine Version kommt ueber die Lockfile von npm, genau wie spaeter in der PR
+HIER = Path(__file__).resolve().parent
 TEMP = Path(os.environ["RUNNER_TEMP"])
 PAKET, SAETZE = TEMP / "paket/duxt.tar", {"alt": TEMP / "satz-alt", "neu": TEMP / "satz-neu"}
 CACHE = Path("apps/www/node_modules/.cache/nuxt-seo/og-image")
@@ -19,8 +21,9 @@ def sh(*befehl, **mehr):
 def packen():
     """Legt das Paket einmal fuer alle Jobs an, mit genau den Dateien, die duxt veroeffentlicht."""
     quelle = TEMP / "duxt"
-    if re.fullmatch(r"\d+\.\d+\.\d+", DUXT):
+    if VERSION:
         sh("npm", "pack", f"@kirchdev/duxt@{DUXT}", "--pack-destination", str(TEMP))
+        print("INTEGRITAET sha512-" + base64.b64encode(hashlib.sha512(next(TEMP.glob("kirchdev-duxt-*.tgz")).read_bytes()).digest()).decode(), flush=True)
         quelle.mkdir()
         sh("tar", "-xzf", str(next(TEMP.glob("kirchdev-duxt-*.tgz"))), "-C", str(quelle), "--strip-components=1")
     else:
@@ -44,8 +47,11 @@ def einrichten(name, commit, neu):
     """Ein eigener Arbeitsbaum je Variante, damit sich die Pakete nicht mischen."""
     ort = TEMP / name
     sh("git", "worktree", "add", "--quiet", "--detach", str(ort), commit)
+    if neu and VERSION:
+        sh(sys.executable, str(HIER / "lockfile_klein.py"), "apps/www", DUXT, cwd=ort)
+        sh("git", "diff", "--stat", cwd=ort)
     sh("pnpm", "install", "--frozen-lockfile", "--silent", cwd=ort / "apps/www")
-    if neu:
+    if neu and not VERSION:
         ziel = (ort / "apps/www/node_modules/@kirchdev/duxt").resolve()
         alt = json.loads((ziel / "package.json").read_text())
         shutil.rmtree(ziel)
@@ -94,18 +100,21 @@ elif aufgabe == "satz":
     zeigen(aufgabe="satz", variante="B", quelle="releases", **bau(neu, "releases", None, 2, TEMP / "ausgabe-neu"))
     shutil.copytree(neu / CACHE, SAETZE["neu"])
 elif aufgabe == "gleich":
-    alt, neu, karten = einrichten("alt", STAND, False), einrichten("neu", STAND, True), einrichten("karten", KARTEN, True)
+    alt, neu = einrichten("alt", STAND, False), einrichten("neu", STAND, True)
+    print("DUXT im Baum", json.loads((neu / "apps/www/node_modules/@kirchdev/duxt/package.json").read_text())["version"], flush=True)
     zeigen(aufgabe="gleich", variante="A", quelle="releases", **bau(alt, "releases", "alt", None, TEMP / "ausgabe-alt"))
-    for name, ort in (("B", neu), ("C", karten)):
-        zeigen(aufgabe="gleich", variante=name, quelle="checkout", **bau(ort, "checkout", "neu", 2, TEMP / f"checkout-{name}"))
-    werkzeug = Path(__file__).resolve().parent
+    zeigen(aufgabe="gleich", variante="B ohne Threads", quelle="releases 1/4", **bau(neu, "releases 1/4", "neu"))
+    zeigen(aufgabe="gleich", variante="B", quelle="checkout", **bau(neu, "checkout", "neu", 2, TEMP / "checkout-B"))
+    # C baut im selben Ordner. Einige Namen in der Ausgabe haengen am Pfad.
+    sh("git", "checkout", "--quiet", "--detach", KARTEN, cwd=neu)
+    zeigen(aufgabe="gleich", variante="C", quelle="checkout", **bau(neu, "checkout", "neu", 2, TEMP / "checkout-C"))
     print("SEITEN alt gegen neu", flush=True)
-    sh(sys.executable, str(werkzeug / "vergleich.py"), str(TEMP / "ausgabe-alt"), str(TEMP / "ausgabe-neu"))
-    print("KARTEN alt gegen neu", flush=True)
-    sh("node", str(werkzeug / "karten.mjs"), str(TEMP / "ausgabe-alt"), str(TEMP / "ausgabe-neu"))
-    sys.path.insert(0, str(werkzeug))
+    enden = [subprocess.run([*befehl, str(TEMP / "ausgabe-alt"), str(TEMP / "ausgabe-neu")]).returncode
+             for befehl in ([sys.executable, str(HIER / "vergleich.py")], ["node", str(HIER / "karten.mjs")], [sys.executable, str(HIER / "nebendateien.py")])]
+    sys.path.insert(0, str(HIER))
     from gleichheit import NAME, vergleichen
     vergleichen("checkout mit neuem duxt: B gegen C, Name der Version angeglichen", TEMP / "checkout-B", TEMP / "checkout-C", ersetzen=NAME, karten=True)
+    sys.exit(any(enden))
 else:
     nummer = int(sys.argv[2])
     quelle = {"klein": "checkout", "teil": f"releases {nummer % 4 + 1}/4", "voll": "releases"}[aufgabe]
