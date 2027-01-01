@@ -57,7 +57,8 @@ class BackgroundRustTests(unittest.TestCase):
         self.directory = Path(directory.name)
         self.ready = self.directory / "rust-ready"
         self.env = {**os.environ, "RUNNER_TEMP": directory.name, "PATH": f"{directory.name}{os.pathsep}{os.environ['PATH']}"}
-        self.env.pop("TARGET", None)
+        for name in ("TARGET", "RUSTUP_DOWNLOAD_TIMEOUT"):
+            self.env.pop(name, None)
         self.pin("1.100.1")
 
     def pin(self, version):
@@ -146,8 +147,8 @@ class BackgroundRustTests(unittest.TestCase):
         self.rustc(COMPILERS["macOS"])
         for wanted, broken, expected, code in (("aarch64-apple-darwin", "none", [toolchain], 0),
                                                ("x86_64-apple-darwin", "none", [toolchain, target], 0),
-                                               ("x86_64-apple-darwin", toolchain, [toolchain] * 3, 1),
-                                               ("x86_64-apple-darwin", target, [toolchain, *[target] * 3], 1)):
+                                               ("x86_64-apple-darwin", toolchain, [toolchain] * 2, 1),
+                                               ("x86_64-apple-darwin", target, [toolchain, *[target] * 2], 1)):
             with self.subTest(wanted, broken=broken):
                 self.env["TARGET"] = wanted
                 asked.write_text("")
@@ -160,17 +161,26 @@ class BackgroundRustTests(unittest.TestCase):
                 self.assertEqual(asked.read_text().splitlines(), expected)
                 self.assertTrue(self.ready.exists())
 
-    def test_only_the_first_try_has_the_short_time_limit(self):
+    def test_only_the_first_try_of_a_command_has_the_short_time_limit(self):
+        commands = ["toolchain install --no-self-update", "target add x86_64-apple-darwin"]
         tries = self.directory / "tries"
-        self.env |= {"RUNNER_OS": "macOS", "CARGO_HOME": "kept"}
+        self.env |= {"RUNNER_OS": "macOS", "TARGET": "x86_64-apple-darwin", "CARGO_HOME": "kept"}
         self.rustc(COMPILERS["macOS"])
-        for broken, limits, code in ((0, ["10"], 0), (1, ["10", "none"], 0), (2, ["10", "none", "none"], 0), (3, ["10", "none", "none"], 1)):
-            with self.subTest(broken=broken):
-                tries.write_text("")
-                self.tool("rustup", f"""echo "${{RUSTUP_DOWNLOAD_TIMEOUT:-none}} $CARGO_HOME" >> "{tries}"
-                    [ $(wc -l < "{tries}") -gt {broken} ]""")
-                self.assertEqual(self.result("--install")[2], code)
-                self.assertEqual(tries.read_text().splitlines(), [f"{limit} kept" for limit in limits])
+        # The second try gets whatever the job itself has set.
+        for own in ("none", "37"):
+            if own != "none":
+                self.env["RUSTUP_DOWNLOAD_TIMEOUT"] = own
+            for broken in range(3):
+                with self.subTest(own=own, broken=broken):
+                    tries.write_text("")
+                    self.tool("rustup", f"""echo "${{RUSTUP_DOWNLOAD_TIMEOUT:-none}} $TARGET $CARGO_HOME $*" >> "{tries}"
+                        [ $(grep -c -- "$*" "{tries}") -gt {broken} ]""")
+                    self.assertEqual(self.result("--install")[2], broken == 2)
+                    self.assertEqual(tries.read_text().splitlines(), [
+                        f"{limit} x86_64-apple-darwin kept {command}"
+                        for command in commands[:1 if broken == 2 else 2]
+                        for limit in ["10", own][:broken + 1]
+                    ])
 
     def test_any_other_command_waits_for_the_installation_and_keeps_its_result(self):
         self.env["RUNNER_OS"] = "macOS"

@@ -45,16 +45,14 @@ def check():
 
 
 def rustup(*command):
-    """Replace a connection after ten silent seconds.
+    """Replace a connection after ten silent seconds, but only in the first of two tries.
 
     Otherwise a connection that never opens holds rustup until the system gives up, and macOS
-    takes 75 seconds for that. rustup repeats a download only once. So up to two more tries
-    follow, with the patience that rustup has on its own.
+    takes 75 seconds for that. The second try has the patience of the job or of rustup itself.
     """
-    for limit in ({"RUSTUP_DOWNLOAD_TIMEOUT": "10"}, {}, {}):
-        if subprocess.run(["rustup", *command], env={**os.environ, **limit}).returncode == 0:
-            return
-    sys.exit(f"rustup {' '.join(command)} failed three times")
+    hasty = {**os.environ, "RUSTUP_DOWNLOAD_TIMEOUT": "10"}
+    if subprocess.run(["rustup", *command], env=hasty).returncode:
+        subprocess.run(["rustup", *command], check=True)
 
 
 def install():
