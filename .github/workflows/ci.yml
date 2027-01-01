@@ -176,13 +176,13 @@ jobs:
         id: rust
         if: fromJSON(steps.plan.outputs.jobs).windows-build
         background: true
-        run: python scripts/ci/windows-rust.py --install
+        run: python scripts/ci/background-rust.py --install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: fromJSON(steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
-          cmd-format: python scripts/ci/windows-rust.py {0}
+          cmd-format: python scripts/ci/background-rust.py {0}
       - wait: rust
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
@@ -247,13 +247,13 @@ jobs:
       - name: Install Rust while the cache arrives
         id: rust
         background: true
-        run: python scripts/ci/windows-rust.py --install
+        run: python scripts/ci/background-rust.py --install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           shared-key: windows-${{ matrix.task }}
           save-if: ${{ matrix.task != 'tests' }}
-          cmd-format: python scripts/ci/windows-rust.py {0}
+          cmd-format: python scripts/ci/background-rust.py {0}
       - wait: rust
       - name: Clippy on Windows
         if: matrix.task == 'clippy'
