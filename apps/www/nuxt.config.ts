@@ -48,3 +48,5 @@ export default defineNuxtConfig({
     prerender: { concurrency: 4 }
   }
 });
+
+// Lab 1. Only the website reads this file.
