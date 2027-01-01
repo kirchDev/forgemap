@@ -6,7 +6,7 @@ permissions:
   contents: read
 cache-mode: read
 env:
-  DUXT: 0.32.0
+  DUXT: 0.32.1
 jobs:
   package:
     name: Package
@@ -80,6 +80,7 @@ jobs:
         task:
           [
             'gleich',
+            'haengt',
             'klein 0',
             'klein 1',
             'klein 2',

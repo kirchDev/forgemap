@@ -1,11 +1,11 @@
-"""uebernahme.py paket | satz | gleich | klein N | teil N | voll N   Labor fuer den Wechsel auf das neue duxt. Liest Caches nur, veroeffentlicht nichts.
+"""uebernahme.py paket | satz | gleich | haengt | klein N | teil N | voll N   Labor fuer den Wechsel auf das neue duxt. Liest Caches nur, veroeffentlicht nichts.
 
-A = heutiger Stand mit duxt 0.31.0. B = derselbe Stand mit dem neuen duxt und zwei Render-Threads. C = B mit dem Namen der Linie im Bau `checkout`.
-B und C nutzen dasselbe Paket und denselben Kartensatz. Jeder Bau beginnt ohne Zwischenstaende, wie in der CI."""
+A = heutiger Stand mit duxt 0.31.0. B = derselbe Stand mit dem neuen duxt und zwei Render-Threads. Jeder Bau beginnt ohne Zwischenstaende, wie in der CI.
+haengt = B mit einer Seite, die auf etwas wartet, das nie kommt. Der Bau muss von selbst rot enden und die Seite nennen."""
 import base64, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 
-STAND, KARTEN = "702deaaa6d199fdc921186c820a35fc6b5cf8061", "52bde70786ed2c75dbb79b434a2099e55858eec7"
+STAND = "334d5b0a1ecbf69ad4e06832f1693e455bab1784"  # dev
 DUXT = os.environ["DUXT"]  # ein Commit aus kirchDev/duxt oder eine veroeffentlichte Version
 VERSION = re.fullmatch(r"\d+\.\d+\.\d+(-[\w.-]+)?", DUXT) is not None  # eine Version kommt ueber die Lockfile von npm, genau wie spaeter in der PR
 HIER = Path(__file__).resolve().parent
@@ -104,23 +104,30 @@ elif aufgabe == "gleich":
     print("DUXT im Baum", json.loads((neu / "apps/www/node_modules/@kirchdev/duxt/package.json").read_text())["version"], flush=True)
     zeigen(aufgabe="gleich", variante="A", quelle="releases", **bau(alt, "releases", "alt", None, TEMP / "ausgabe-alt"))
     zeigen(aufgabe="gleich", variante="B ohne Threads", quelle="releases 1/4", **bau(neu, "releases 1/4", "neu"))
-    zeigen(aufgabe="gleich", variante="B", quelle="checkout", **bau(neu, "checkout", "neu", 2, TEMP / "checkout-B"))
-    # C baut im selben Ordner. Einige Namen in der Ausgabe haengen am Pfad.
-    sh("git", "checkout", "--quiet", "--detach", KARTEN, cwd=neu)
-    zeigen(aufgabe="gleich", variante="C", quelle="checkout", **bau(neu, "checkout", "neu", 2, TEMP / "checkout-C"))
+    zeigen(aufgabe="gleich", variante="B", quelle="checkout", **bau(neu, "checkout", "neu", 2))
     print("SEITEN alt gegen neu", flush=True)
     enden = [subprocess.run([*befehl, str(TEMP / "ausgabe-alt"), str(TEMP / "ausgabe-neu")]).returncode
              for befehl in ([sys.executable, str(HIER / "vergleich.py")], ["node", str(HIER / "karten.mjs")], [sys.executable, str(HIER / "nebendateien.py")])]
-    sys.path.insert(0, str(HIER))
-    from gleichheit import NAME, vergleichen
-    vergleichen("checkout mit neuem duxt: B gegen C, Name der Version angeglichen", TEMP / "checkout-B", TEMP / "checkout-C", ersetzen=NAME, karten=True)
     sys.exit(any(enden))
+elif aufgabe == "haengt":
+    neu, seite = einrichten("neu", STAND, True), "/getting-started/installation"
+    shutil.copy(HIER / "lab-block.server.ts", neu / "apps/www/app/plugins")
+    shutil.copytree(SAETZE["neu"], neu / CACHE)
+    start, zeilen = time.monotonic(), []
+    kind = subprocess.Popen(["pnpm", "generate"], cwd=neu / "apps/www", text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env={**os.environ, "DOCS_SOURCE": "checkout", "FORGEMAP_OG_CACHE": "true", "DUXT_PRERENDER_WORKERS": "2", "LAB_BLOCK": seite})
+    for z in kind.stdout:
+        zeilen.append((time.monotonic() - start, z.rstrip()))
+        print(f"{zeilen[-1][0]:6.1f} {z}", end="", flush=True)
+    ende = kind.wait()
+    beginn = next((t for t, z in zeilen if z.startswith("LAB ") and z.endswith(f"{seite} starts")), None)
+    gemeldet = next((t for t, z in zeilen if f"it waited for something that never came) while it rendered {seite}" in z), None)
+    print("HAENGT", json.dumps({"code": ende, "beginn": beginn, "gemeldet": gemeldet, "dauer": time.monotonic() - start}), flush=True)
+    sys.exit(not (ende and beginn and gemeldet and gemeldet - beginn > 60))
 else:
     nummer = int(sys.argv[2])
     quelle = {"klein": "checkout", "teil": f"releases {nummer % 4 + 1}/4", "voll": "releases"}[aufgabe]
     orte = {"A": einrichten("alt", STAND, False), "B": einrichten("neu", STAND, True)}
-    if aufgabe == "klein":
-        orte["C"] = einrichten("karten", KARTEN, True)
     namen = list(orte)
     folge = namen[nummer % len(namen):] + namen[:nummer % len(namen)]
     for platz, name in enumerate(folge + folge[::-1]):

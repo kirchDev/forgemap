@@ -1,14 +1,14 @@
 """ergebnis.py ORDNER|DATEI.csv   sammelt die Messwerte aller Bauten, prueft sie auf Vollstaendigkeit und rechnet sie aus.
 
 ORDNER enthaelt je Job ein Protokoll mit ERGEBNIS-Zeilen. Die Ausgabe enthaelt alle Werte als CSV. Aus dieser CSV laesst sich dieselbe Auswertung wiederholen.
-A = heute mit duxt 0.31.0, B = neues duxt und zwei Threads, C = B mit dem Karten-Fix. Jede Variante baut je Runner zweimal, in gespiegelter Folge. Ein Paar ist das Mittel je Runner.
+A = heute mit duxt 0.31.0, B = neues duxt und zwei Threads. Jede Variante baut je Runner zweimal, in gespiegelter Folge. Ein Paar ist das Mittel je Runner.
 p90 = Wert auf Rang ceil(0,9 n). Rot bei fehlenden oder doppelten Bauten, bei einer roten Seitenpruefung und bei falscher Kartenzahl."""
 import csv, io, json, math, re, statistics, sys
 from collections import Counter
 from pathlib import Path
 
 FELDER = "aufgabe runner platz variante quelle sekunden rendern cpu rss_mb routen karten_vorher karten_neu pruefung prozessor".split()
-SOLL = {**{("klein", r, p): 1 for r in range(8) for p in range(6)}, **{("teil", r, p): 1 for r in range(8) for p in range(4)}, **{("voll", r, p): 1 for r in range(4) for p in range(4)}, ("satz", -1, -1): 1, ("gleich", -1, -1): 4}
+SOLL = {**{("klein", r, p): 1 for r in range(8) for p in range(4)}, **{("teil", r, p): 1 for r in range(8) for p in range(4)}, **{("voll", r, p): 1 for r in range(4) for p in range(4)}, ("satz", -1, -1): 1, ("gleich", -1, -1): 3}
 GRUPPEN = {"klein": "checkout", "teil": "releases in vier Teilen", "voll": "releases ungeteilt"}
 
 
@@ -42,11 +42,11 @@ fehler += [f"{z['aufgabe']} {z['runner']}.{z['platz']} {z['variante']}: {z['kart
            if z["aufgabe"] != "satz" and (not z["karten_vorher"] or z["quelle"] != "checkout" and z["karten_neu"])]
 print(f"\n{'':24}Var   n  generate Median / p90 / max   CPU s  RSS MiB  neue Karten")
 for aufgabe, titel in GRUPPEN.items():
-    for v in "ABC":
+    for v in "AB":
         if g := [z for z in zeilen if z["aufgabe"] == aufgabe and z["variante"] == v]:
             print(f"{titel:24}{v:>3} {len(g):>3}  {dreier([z['sekunden'] for z in g]):>27}  {statistics.median(z['cpu'] for z in g):6.1f}  {statistics.median(z['rss_mb'] for z in g):7.0f}  {sorted({z['karten_neu'] for z in g})}")
 print("\nPaare je Runner, negativ = rechts schneller")
-for aufgabe, links, rechts in (("klein", "A", "B"), ("klein", "B", "C"), ("teil", "A", "B"), ("voll", "A", "B")):
+for aufgabe, links, rechts in (("klein", "A", "B"), ("teil", "A", "B"), ("voll", "A", "B")):
     d = []
     for r in sorted({z["runner"] for z in zeilen if z["aufgabe"] == aufgabe}):
         m = {v: [z["sekunden"] for z in zeilen if (z["aufgabe"], z["runner"], z["variante"]) == (aufgabe, r, v)] for v in (links, rechts)}
@@ -59,7 +59,7 @@ for z in zeilen:
         print(f"{z['aufgabe']} {z['variante']}, {z['quelle']}: {z['sekunden']} s, {z['karten_vorher']} Karten vorher, {z['karten_neu']} neu, {z['routen']} Seiten")
 if Path(sys.argv[1]).is_dir():
     for text in (p.read_text(encoding="utf-8", errors="replace") for p in sorted(Path(sys.argv[1]).rglob("*")) if p.is_file()):
-        for z in re.findall(r"(?:PAKET|INTEGRITAET|DUXT im Baum) .*", text):
+        for z in re.findall(r"(?:PAKET|INTEGRITAET|DUXT im Baum|HAENGT) .*", text):
             print(z)
         if "SEITEN alt gegen neu" in text:
             print("\n" + text[text.index("SEITEN alt gegen neu"):].strip())
