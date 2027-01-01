@@ -2,7 +2,7 @@ function FORGEMAP_WRAPPER {
     $binary = (Get-Command forgemap -CommandType Application | Select-Object -First 1).Source
     foreach ($option in $args) {
         if ($option -eq '--') { break }
-        if ($option -eq '--format' -or $option -like '--format=*') {
+        if ($option -eq '--json' -or $option -eq '--format' -or $option -like '--format=*') {
             & $binary @args
             return
         }

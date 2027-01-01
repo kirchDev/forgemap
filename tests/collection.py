@@ -2791,6 +2791,57 @@ fm() { printf '%s\\n' "$@" >> completed; }
                 self.cli("shell-init", shell, "--name", "fcd")
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_installed_profiles_navigate_without_overwriting_user_settings(self):
+        (self.root / "forgemap.config.json").write_text(json.dumps({"root": "work area"}))
+        repo = self.repo("work area/comGithub/team/project")
+        self.link_forgemap()
+        # The real shell executes the saved profile. Only the path probe is a double.
+        self.tool("pwsh", 'printf %s "$TEST_PROFILE"')
+        for shell, name in [("bash", ".bashrc"), ("zsh", ".zshrc"), ("fish", ".config/fish/config.fish"),
+                            ("powershell", "user profile.ps1")]:
+            exe = find_shell("pwsh" if shell == "powershell" else shell)
+            if not exe:
+                continue
+            with self.subTest(shell=shell):
+                rc = self.home / name
+                rc.parent.mkdir(parents=True, exist_ok=True)
+                self.env["TEST_PROFILE"] = str(rc)
+                original = b"# user settings\n"
+                rc.write_bytes(original)
+                self.cli("completion", shell, "--install")
+                first = rc.read_bytes()
+                self.assertTrue(first.startswith(original))
+                self.assertNotIn(b"shell-init", first)
+                self.assertIn(f"forgemap completion {shell}".encode(), first)
+                self.cli("completion", shell, "--install")
+                self.assertEqual(rc.read_bytes(), first)
+                opts = ("shell-init", shell, "--name", "jump", "--aliases", "--install")
+                self.cli(*opts)
+                first = rc.read_bytes()
+                self.cli(*opts)
+                self.assertEqual(rc.read_bytes(), first)
+                self.assertTrue(first.startswith(original))
+                self.assertEqual(first.count(b"# >>> forgemap shell >>>"), 1)
+                # Refusing to edit a broken marker must keep the usable definitions.
+                broken = first + b"# >>> forgemap shell >>>\n# personal settings\n"
+                rc.write_bytes(broken)
+                failure = self.cli(*opts, code=1)
+                self.assertIn("Incomplete shell integration block", failure.stderr)
+                self.assertEqual(rc.read_bytes(), broken)
+                if shell == "powershell":
+                    command = [exe, "-NoProfile", "-Command", MODULES +
+                               '. $env:TEST_PROFILE\njump cd team/project --json\nfcd team/project\n(Get-Location).Path']
+                else:
+                    flags = {"zsh": ["-f"], "fish": ["--no-config"]}.get(shell, [])
+                    command = [exe, *flags, "-c", SETUP.get(shell, "") +
+                               f'source "$HOME/{name}"\njump cd team/project --json\nfcd team/project\npwd']
+                out = subprocess.run(command, cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=60, check=True)
+                self.assertEqual(out.stderr, "")
+                data, current = out.stdout.rstrip("\n").rsplit("\n", 1)
+                self.assertEqual(json.loads(data), {"path": str(repo)})
+                self.assertEqual(current, str(repo))
+
     def test_install_adds_and_removes_the_short_forms(self):
         self.tool("pwsh", 'printf %s "$TEST_PROFILE"')
         profile = self.home / "profile.ps1"

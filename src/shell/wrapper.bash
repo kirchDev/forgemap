@@ -29,7 +29,7 @@ FORGEMAP_WRAPPER() {
   for option in "$@"; do
     case "$option" in
       --) break ;;
-      --format|--format=*) "${invoke[@]}" "$@"; return $? ;;
+      --json|--format|--format=*) "${invoke[@]}" "$@"; return $? ;;
     esac
   done
   # Put the command first if --color is in front of it.
