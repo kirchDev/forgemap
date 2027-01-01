@@ -39,6 +39,29 @@ fn first_forge_creates_a_yaml_config_with_only_that_forge() {
     assert_eq!(show["config"]["forges"].as_object().unwrap().len(), 1);
 }
 
+// Exercise the Windows main-thread stack budget on Unix too. A large
+// clap derive frame can overflow before even the first argument is read.
+#[cfg(unix)]
+#[test]
+fn nested_help_fits_a_one_mib_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new("sh")
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("FORGEMAP_NO_UPDATE_CHECK", "1")
+        .args([
+            "-c",
+            r#"ulimit -c 0 && ulimit -s 1024 && exec "$0" config migrate --help"#,
+        ])
+        .arg(env!("CARGO_BIN_EXE_forgemap"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stack-limited CLI returned {out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--apply"));
+}
+
 #[test]
 fn piped_version_is_plain_even_when_color_is_forced() {
     let dir = tempfile::tempdir().unwrap();

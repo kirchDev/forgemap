@@ -316,7 +316,9 @@ fn select<'a>(
     match matched.as_slice() {
         [] => bail!("No matching worktrees"),
         [one] => Ok(one),
-        _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+        _ if (crate::output::input_allowed() && std::io::stdin().is_terminal())
+            && std::io::stderr().is_terminal() =>
+        {
             let names: Vec<_> = matched.iter().map(|t| t.description(repo)).collect();
             let index = dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("Select a worktree")
@@ -860,7 +862,9 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
             0 if heads.is_empty() => return Err(layout::no_match(ctx)?),
             0 => bail!("No matching worktrees"),
             1 => 0,
-            _ if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
+            _ if (crate::output::input_allowed() && std::io::stdin().is_terminal())
+                && std::io::stderr().is_terminal() =>
+            {
                 let names: Vec<_> = rows.iter().map(|(r, (t, _))| t.description(r)).collect();
                 dialoguer::Select::with_theme(&*color::theme())
                     .with_prompt("Select a checkout")
@@ -886,7 +890,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         let rows = entries
             .iter()
             .filter_map(|entry| Some((entry, &entry.tree.as_ref().ok()?.0)));
-        match crate::projects::list_format(a)? {
+        match crate::projects::list_format()? {
             "json" | "yaml" => {
                 let records: Vec<_> = rows.map(|(entry, tree)| tree.report(entry.repo)).collect();
                 crate::output::report(a, json!(records))?;
@@ -921,7 +925,7 @@ pub fn collection(ctx: &Loaded, a: &ArgMatches, command: &str) -> Result<()> {
         ensure!(!failed, "Could not inspect every checkout");
         return Ok(());
     }
-    let format = strarg(a, "format").unwrap_or("pretty");
+    let format = crate::output::format().unwrap_or("pretty");
     ensure!(
         matches!(format, "pretty" | "json" | "yaml"),
         "Invalid status format"

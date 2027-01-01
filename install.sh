@@ -82,12 +82,32 @@ main() {
     tar -xzOf "$tmp/$archive" forgemap > "$stage/forgemap"
     chmod 755 "$stage/forgemap"
     [ "$("$stage/forgemap" --version)" = "forgemap $version" ] || die 'Binary reported the wrong version'
-    # A custom --dir has no distinctive layout. Bind its receipt to these exact
-    # bytes by inode, so a later install at the same path cannot inherit it.
-    ln "$stage/forgemap" "$stage/standalone"
-    [ ! -d "$dir/.forgemap-standalone" ] || die 'The receipt path is a directory'
-    mv -f "$stage/standalone" "$dir/.forgemap-standalone"
-    mv -f "$stage/forgemap" "$dir/forgemap"
+    receipt=$dir/.forgemap.receipt
+    legacy=$dir/.forgemap-standalone
+    for path in "$receipt" "$legacy" "$dir/forgemap"; do
+        [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || die "Unsafe installation path: $path"
+    done
+    # The last releases before the Zunder migration only read the inode-bound
+    # receipt. Newer clients reverify the selected files before issuing theirs.
+    case $version in
+        0.[0-9].*|0.1[0-9].*|0.2[0-8].*)
+            ln "$stage/forgemap" "$stage/next"
+            next=$legacy;;
+        *)
+            "$stage/forgemap" __install-receipt "$tmp" "$dir" > "$stage/next" || die 'Cannot verify this installation'
+            [ -s "$stage/next" ] || die 'Missing installation receipt'
+            next=$receipt;;
+    esac
+    if [ -f "$receipt" ]; then mv "$receipt" "$stage/old"; fi
+    if { [ ! -f "$legacy" ] || mv "$legacy" "$stage/original"; } &&
+        mv "$stage/next" "$next" && mv -f "$stage/forgemap" "$dir/forgemap"; then
+        :
+    else
+        if [ ! -e "$stage/next" ]; then rm -f "$next"; fi
+        if [ -f "$stage/old" ]; then mv "$stage/old" "$receipt"; fi
+        if [ -f "$stage/original" ]; then mv "$stage/original" "$legacy"; fi
+        die 'Installation failed. Restored the previous receipts.'
+    fi
     printf 'Installed %s at %s/forgemap\n' "$version" "$dir"
 }
 main "$@"

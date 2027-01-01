@@ -10,7 +10,7 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
 
 ## Commands and forges
 
-- `src/cli.rs` is the command list. `list` is listing and search in one — don't add a `search` command. `move --agents` carries Claude Code / Codex session state via `src/agents.rs`.
+- `src/cli.rs` defines the clap derive tree dispatched by `zunder::App`. Keep the legacy reports stable and test the versioned JSON path in `src/output.rs`. `list` is listing and search in one — don't add a `search` command. `move --agents` carries Claude Code / Codex session state via `src/agents.rs`.
 - `src/mcp.rs` serves some commands over MCP. A tool only starts this executable with fixed arguments: new behavior belongs in the command. Keep out whatever deletes checkouts, runs programs or skips a check, keep the annotations true, and write nothing but protocol messages to stdout. See [the decision](docs/99.adr/8.mcp-server.md).
 - `src/install.rs` identifies the install owner. `src/release.rs` provides the updater's network client. Only explicit `self-update` and the detached refresh worker fetch update metadata. Ordinary commands can read the cache and schedule a worker. Standalone updates verify the signed assets before replacement. See [the network decision](docs/99.adr/3.update-check.md).
 - A change that requires work from the user on update, such as every breaking change, adds a guide `skills/update-forgemap/upgrades/X.Y.Z.md` in the same PR, named after the release that will contain it. A release without such work gets none. The guide says when it applies, whether its steps come before or after the update, how to tell that they are done and how to check them.
@@ -23,12 +23,12 @@ Rust CLI (Clap, pinned by `rust-toolchain.toml`) managing a local layout `<root>
 
 ## Platforms
 
-- **Platform differences live in `src/unix.rs` and `src/windows.rs`**, which offer the same functions as `platform`. Use `platform::canonicalize`, never the one of `std`, or `\\?\` paths reach Git and the output.
+- Use `zunder-platform` for child processes and access checks. The remaining platform differences live in `src/unix.rs` and `src/windows.rs`, which offer the same functions as `platform`. Use `platform::canonicalize`, never the one of `std`, or `\\?\` paths reach Git and the output.
 - Where Unix checks owner and mode, Windows checks the access list. A check that cannot be made refuses.
 
 ## Config
 
-YAML and JSON load through `src/config.rs`. Precedence is `--config`, `FORGEMAP_CONFIG`, walk-up from cwd, then `$XDG_CONFIG_HOME/forgemap`. See `forgemap.schema.json`.
+TOML, YAML and JSON load through `src/config.rs` and `zunder-config`. Precedence is `--config`, `FORGEMAP_CONFIG`, walk-up from cwd, then `$XDG_CONFIG_HOME/forgemap`. Keep alternate formats readable and conversion explicit. After a schema change, run `cargo run --locked --example config-schema > forgemap.schema.json` and `pnpm exec oxfmt forgemap.schema.json`.
 
 - **User `forges` replace the defaults wholesale — never deep-merge**, or the built-in `github` forge leaks in and `validate` demands `gh`.
 

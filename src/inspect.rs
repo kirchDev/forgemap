@@ -27,7 +27,7 @@ pub fn info(a: &ArgMatches) -> Result<()> {
         "release"
     };
     let data = json!({"version":version,"build":{"kind":build},"binary":{"invoked":env::args_os().next().as_deref().and_then(|s| s.to_str()),"resolved":exe.to_str()},"config":config});
-    if flag(a, "json") || crate::output::structured(a) {
+    if crate::output::structured(a) {
         crate::output::report(a, data)
     } else {
         println!(
@@ -312,7 +312,7 @@ pub fn validate(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         }
     }
     let ok = checks.iter().all(|c| c["severity"] != "fail");
-    if flag(a, "json") || crate::output::structured(a) {
+    if crate::output::structured(a) {
         crate::output::report(a, json!({"ok":ok,"checks":checks}))?
     } else {
         for c in checks {

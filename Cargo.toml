@@ -9,6 +9,8 @@ repository = "https://github.com/kirchDev/forgemap"
 include = [
   "/src/*.rs",
   "/src/shell/*",
+  "/examples/config-schema.rs",
+  "/forgemap.schema.json",
   "/benches/*.rs",
   "/build.rs",
   "/Cargo.lock",
@@ -26,22 +28,27 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 dialoguer = "0.12"
 indexmap = { version = "2", features = ["serde"] }
-flate2 = "1"
 minisign-verify = "0.3"
 sha2 = "0.11"
+struson = "0.8"
 same-file = "1"
 shell-words = "1"
-tar = { version = "0.4", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 nucleo-matcher = "0.3"
+schemars = { version = "1", features = ["indexmap2"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "3"
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+toml = { version = "1", features = ["preserve_order"] }
+toml_edit = { version = "0.25", features = ["serde"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 url = "2"
 yaml-edit = "0.3.6"
+zunder = { version = "=0.1.3", features = ["shell", "update"] }
+zunder-config = { version = "=0.1.1", features = ["schema"] }
+zunder-mcp = "=0.1.3"
+zunder-platform = "=0.1.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -75,6 +82,8 @@ algorithm = "minisign"
 pubkey = "RWRMjvTj3cu1Frih5D4u4rY328gfVMxtlmRGNa+4onyKK2RpDAekUNp3"
 
 [dev-dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 criterion = { version = "0.8", default-features = false }
 minisign = "0.11"
 

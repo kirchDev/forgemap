@@ -44,6 +44,8 @@ the local `forgemap.config.yaml`):
 cd examples/sandbox
 
 forgemap config show
+forgemap config validate
+forgemap config migrate            # preview TOML without writing it
 forgemap validate                  # preflight: schema, git/gh on PATH, root exists
 
 forgemap path kirchDev/laravel-pbac
@@ -57,6 +59,7 @@ forgemap list team --format slug
 
 forgemap status                    # branch / dirty / ahead / behind / last commit
 forgemap status --format json      # machine-readable
+forgemap status --json --output-schema v1 --no-input
 forgemap sync                      # fetch the configured remotes
 
 # With shell-init sourced:
@@ -68,6 +71,25 @@ forgemap open kirchDev/forgemap-php   # opens in OS file manager
 # git-type forge (vanilla) — cloning contacts the configured host:
 forgemap clone vanilla:foo/bar               # default SSH per forge config
 forgemap clone --https vanilla:foo/bar       # override to HTTPS for this call
+```
+
+## Try the switch to TOML
+
+From `examples/sandbox/`, use a temporary copy to leave the checked-in YAML
+alone. Both path commands should print the same location. The backup must
+match the original byte for byte.
+
+```bash
+scratch=$(mktemp -d)
+cp forgemap.config.yaml "$scratch/"
+(
+  cd "$scratch" || exit 1
+  forgemap path vanilla:team-platform/api
+  forgemap config migrate --apply
+  forgemap config validate
+  forgemap path vanilla:team-platform/api
+)
+cmp forgemap.config.yaml "$scratch/forgemap.config.yaml.bak"
 ```
 
 ## Reset

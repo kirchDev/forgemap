@@ -5,6 +5,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
+use schemars::JsonSchema;
+use zunder_config::{Loader, Source};
+
+#[path = "config_migrate.rs"]
+mod migration;
+#[path = "config_toml.rs"]
+mod native;
+
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,8 +27,9 @@ use std::{
 
 pub type Profile = BTreeMap<String, String>;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "Value")]
+#[schemars(!try_from)]
 pub enum T3Code {
     #[default]
     #[serde(rename = "auto")]
@@ -41,24 +50,30 @@ impl TryFrom<Value> for T3Code {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Integrations {
+    /// Register checkouts with local T3 Code. Use true to warn when unavailable or false to disable all T3 calls.
+    #[schemars(schema_with = "native::t3_schema")]
     pub t3code: T3Code,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "worktrees", transform = native::object)]
 pub struct Worktrees {
+    #[schemars(extend("minLength" = 1))]
     pub dir: PathBuf,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SyncConfig {
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sync_concurrency"
     )]
+    /// Default number of parallel sync workers (default: 4).
+    #[schemars(with = "NonZeroUsize")]
     pub concurrency: Option<NonZeroUsize>,
 }
 
@@ -70,16 +85,24 @@ fn sync_concurrency<'de, D: serde::Deserializer<'de>>(
 
 /// A program to run in every new checkout from this host. A misspelled `namespace`
 /// must not widen the hook to the whole host, so unknown keys are errors.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "hook", transform = native::object)]
 pub struct Hook {
+    /// Real host of origin, not a forge or SSH alias.
+    #[schemars(extend("pattern" = "^[^/@]+$"))]
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// Limit the hook to this owner or group path and everything below it.
+    #[schemars(extend("pattern" = "^[^/]+(/[^/]+)*$"))]
     pub namespace: Option<String>,
+    /// Program and its arguments, run without a shell in the new checkout.
+    #[schemars(length(min = 1))]
     pub run: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "namespace", transform = native::object)]
 pub struct Namespace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -87,7 +110,8 @@ pub struct Namespace {
     pub worktrees: Option<Worktrees>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "forge", transform = native::object)]
 pub struct Forge {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -96,19 +120,27 @@ pub struct Forge {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaces: BTreeMap<String, Namespace>,
     #[serde(rename = "type")]
+    /// gitea needs Gitea 28 or newer and its CLI gt. codeberg is reserved for future use.
+    #[schemars(extend("enum" = ["github", "gitlab", "git", "azure-devops", "gitea", "codeberg"]))]
     pub kind: String,
     pub host: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Explicit SSH host aliases for this forge.
+    #[schemars(extend("items" = {"type":"string","pattern":"^[a-zA-Z0-9._][a-zA-Z0-9._-]*$"}))]
     pub aliases: Vec<String>,
     /// Overrides the global root for this forge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<PathBuf>,
     pub dir: String,
     #[serde(rename = "webBase", skip_serializing_if = "Option::is_none")]
+    /// HTTPS base URL for opening a plain Git forge in a browser.
+    #[schemars(extend("format" = "uri", "pattern" = "^https://"))]
     pub web_base: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("enum" = ["ssh", "https"]))]
     pub protocol: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
     pub mirror: bool,
 }
 pub fn parse_web_base(value: &str) -> Result<url::Url> {
@@ -177,14 +209,18 @@ impl Forge {
         )
     }
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
+#[schemars(title = "forgemap configuration", transform = native::schema)]
 pub struct Config {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("propertyNames" = {"pattern":"^[a-zA-Z0-9._-]+$"}))]
     pub profiles: BTreeMap<String, Profile>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// Exact Git key and value pairs authorized in the user-level config.
     pub allow_unsafe_keys: Profile,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Programs to run in new checkouts in this order. Only the user-level file can authorize them.
     pub hooks: Vec<Hook>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktrees: Option<Worktrees>,
@@ -192,10 +228,13 @@ pub struct Config {
     pub sync: Option<SyncConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrations: Option<Integrations>,
+    /// Base directory for cloned repositories.
     pub root: PathBuf,
+    /// Forge alias used for unqualified slugs.
     pub default_forge: String,
     pub forges: IndexMap<String, Forge>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("enum" = ["ssh", "https"]))]
     pub protocol: Option<String>,
 }
 impl Default for Config {
@@ -520,30 +559,25 @@ pub fn check_placement(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn discover(dir: &Path) -> Result<Option<PathBuf>> {
-    let mut found = vec![];
-    for ext in [
-        "ts", "mts", "cts", "js", "mjs", "cjs", "json", "yaml", "yml",
-    ] {
-        let p = dir.join(format!("forgemap.config.{ext}"));
-        if p.is_file() {
-            found.push(p);
-        }
+type Files = Loader<Config>;
+
+fn selection_error(error: zunder::output::Diagnostic) -> anyhow::Error {
+    if error.code == "config.ambiguous" {
+        return anyhow::anyhow!("Multiple config files. {error}");
     }
-    ensure!(
-        found.len() <= 1,
-        "Multiple config files in {}: {}",
-        dir.display(),
-        found
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    Ok(found.pop())
+    error.into()
 }
+
+pub fn discover(dir: &Path) -> Result<Option<PathBuf>> {
+    let found = Files::find_in(dir).map_err(selection_error)?;
+    migration::idle(dir)?;
+    Ok(found)
+}
+
 pub fn read(path: &Path, text: &str) -> Result<Value> {
     match path.extension().and_then(|v| v.to_str()) {
+        Some("toml") => toml::from_str(text)
+            .map_err(|_| anyhow::anyhow!("Invalid TOML configuration in {}", path.display())),
         Some("json") => Ok(serde_json::from_str(text)?),
         Some("yaml" | "yml") => Ok(serde_saphyr::from_str(text)?),
         _ => bail!(
@@ -567,52 +601,68 @@ impl Loaded {
         )
     }
 
-    fn find(explicit: Option<&Path>, start: &Path) -> Result<(Option<PathBuf>, &'static str)> {
+    fn find(explicit: Option<&Path>, start: &Path) -> Result<Option<(Source, PathBuf)>> {
+        // Imports walk up from their source directory. Relative user selections
+        // are always resolved in the caller's directory.
         let cwd = env::current_dir()?;
-        let (file, source) = if let Some(p) = explicit {
-            (Some(platform::native(cwd.join(p))), "flag")
-        } else if let Some(p) = env::var_os("FORGEMAP_CONFIG") {
-            (Some(platform::native(cwd.join(p))), "env")
-        } else {
-            let mut found = None;
-            for d in start.ancestors() {
-                found = discover(d)?;
-                if found.is_some() {
-                    break;
-                }
-            }
-            if found.is_some() {
-                (found, "walk-up")
-            } else {
-                let p = match global_dir() {
-                    Ok(dir) => discover(&dir)?,
-                    Err(_) => None,
-                };
-                let s = if p.is_some() { "global" } else { "default" };
-                (p, s)
-            }
+        let path = explicit.map(|p| cwd.join(p));
+        let files = Files::new(start).with_env(|key| match key {
+            "FORGEMAP_CONFIG" => env::var_os(key).map(|p| cwd.join(p).into_os_string()),
+            "XDG_CONFIG_HOME" => config_home().ok().map(PathBuf::into_os_string),
+            _ => None,
+        });
+        let Some((source, file)) = files.discover(path.as_deref()).map_err(selection_error)? else {
+            return Ok(None);
         };
-        if let Some(dir) = file.as_deref().and_then(Path::parent) {
+        let file = platform::native(file);
+        // Keep rejecting two-file states even for an explicit selection.
+        if let Some(dir) = file.parent() {
             discover(dir)?;
         }
-        Ok((file, source))
+        Ok(Some((source, file)))
     }
 
     pub fn load_path_from(explicit: Option<&Path>, start: &Path) -> Result<Self> {
-        let (file, source) = Self::find(explicit, start)?;
-        let dir = match file.as_deref().and_then(Path::parent) {
-            Some(dir) => dir.to_owned(),
-            None => env::current_dir()?,
+        let Some((source, file)) = Self::find(explicit, start)? else {
+            return Ok(Self {
+                cfg: Config::default(),
+                file: None,
+                dir: env::current_dir()?,
+                source: "default",
+            });
         };
-        let mut cfg = Config::default();
-        if let Some(p) = &file {
-            cfg = serde_json::from_value(read(
-                p,
-                &fs::read_to_string(p).with_context(|| p.display().to_string())?,
-            )?)?;
-            if cfg.forges.is_empty() {
-                cfg.forges = Config::default().forges;
+        ensure!(
+            fs::metadata(&file)
+                .with_context(|| file.display().to_string())?
+                .is_file(),
+            "Cannot read configuration {}",
+            file.display()
+        );
+        let text = fs::read_to_string(&file).with_context(|| file.display().to_string())?;
+        Self::from_document(&file, source, &read(&file, &text)?)
+    }
+
+    fn from_document(path: &Path, origin: Source, document: &Value) -> Result<Self> {
+        let dir = path.parent().context("missing parent")?.to_owned();
+        let file = Some(path.to_owned());
+        let source = match origin {
+            Source::Flag => "flag",
+            Source::Environment => "env",
+            Source::Xdg => "global",
+            Source::Ancestor | Source::AboveRoot => "walk-up",
+            Source::Default => "default",
+        };
+        let mut cfg = match Files::from_document(document, origin, path) {
+            Ok(loaded) => loaded.value,
+            Err(error) => {
+                // Keep forgemap's field-specific guidance on invalid legacy files.
+                let config = Config::deserialize(document)?;
+                config.validate_forges()?;
+                return Err(error.into());
             }
+        };
+        if cfg.forges.is_empty() {
+            cfg.forges = Config::default().forges;
         }
         cfg.validate_forges()?;
         // Configs with only the global root could always overlap. `validate` reports those.
@@ -736,7 +786,10 @@ fn yaml_patch(map: &yaml_edit::Mapping, before: &Value, after: &Value) -> Result
     Ok(())
 }
 pub fn write_changes(path: &Path, original: &str, before: &Value, after: &Value) -> Result<()> {
-    let next = if path.extension().is_some_and(|s| s == "json") {
+    let _lock = migration::edit_lock(path.parent().context("Missing parent")?)?;
+    let next = if path.extension().is_some_and(|s| s == "toml") {
+        native::patch(original, before, after)?
+    } else if path.extension().is_some_and(|s| s == "json") {
         format!("{}\n", serde_json::to_string_pretty(after)?)
     } else {
         let file = yaml_edit::YamlFile::from_str(original)?;
@@ -776,16 +829,19 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         (p.clone(), true)
     } else {
         // Not loaded, because an edit can repair a config that does not load.
-        match Loaded::find(explicit.as_deref(), &env::current_dir()?)?.0 {
-            Some(p) => (p, false),
+        match Loaded::find(explicit.as_deref(), &env::current_dir()?)? {
+            Some((_, p)) => (p, false),
             None if action == "add" => (env::current_dir()?.join("forgemap.config.yaml"), true),
             None => bail!("No config file found. Run forgemap config init."),
         }
     };
     let (text, before) = if creating {
         ensure!(
-            matches!(p.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")),
-            "New configs use YAML"
+            matches!(
+                p.extension().and_then(|s| s.to_str()),
+                Some("toml" | "yml" | "yaml")
+            ),
+            "New configs use YAML or TOML"
         );
         (String::new(), json!({"root":".","forges":{}}))
     } else {
@@ -794,7 +850,8 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         (text, before)
     };
     let mut after = before.clone();
-    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let tty = (crate::output::input_allowed() && std::io::stdin().is_terminal())
+        && std::io::stderr().is_terminal();
     let key = match strarg(a, "key") {
         Some(v) => v.to_string(),
         None if tty => dialoguer::Input::with_theme(&*color::theme())
@@ -926,9 +983,15 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         json!({"configFile":p.to_str(),"forge":key,"applied":true}),
     )
 }
-pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Result<()> {
+pub fn save_derived(
+    cfg: &Config,
+    dir: &Path,
+    force: bool,
+    augment: bool,
+    toml: bool,
+) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let target = dir.join("forgemap.config.yaml");
+    let target = dir.join(native::name(toml));
     if let Some(p) = discover(dir)? {
         if augment && !force {
             let text = fs::read_to_string(&p)?;
@@ -978,12 +1041,25 @@ pub fn save_derived(cfg: &Config, dir: &Path, force: bool, augment: bool) -> Res
 fn write_new(cfg: &Config, target: &Path, force: bool) -> Result<()> {
     let dir = target.parent().context("missing parent")?;
     fs::create_dir_all(dir)?;
+    let _lock = migration::edit_lock(dir)?;
+    if let Some(other) = discover(dir)? {
+        ensure!(
+            force && other == target,
+            "Config already exists at {}",
+            other.display()
+        );
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(
-        tmp,
-        "# yaml-language-server: $schema=https://github.com/kirchDev/forgemap/releases/latest/download/forgemap.schema.json"
-    )?;
-    write!(tmp, "{}", serde_saphyr::to_string(cfg)?)?;
+    if target.extension().is_some_and(|ext| ext == "toml") {
+        write!(tmp, "{}", native::render(&serde_json::to_value(cfg)?)?)?;
+    } else {
+        writeln!(
+            tmp,
+            "# yaml-language-server: $schema=https://github.com/kirchDev/forgemap/releases/latest/download/forgemap.schema.json"
+        )?;
+        write!(tmp, "{}", serde_saphyr::to_string(cfg)?)?;
+    }
+    tmp.as_file().sync_all()?;
     if force {
         tmp.persist(target)?
     } else {
@@ -999,10 +1075,11 @@ pub fn command(a: &ArgMatches) -> Result<()> {
                 .get_one::<PathBuf>("out")
                 .map(PathBuf::as_path)
                 .unwrap_or(Path::new("."));
-            save_derived(&Config::default(), dir, flag(a, "force"), false)?;
+            let toml = flag(a, "toml");
+            save_derived(&Config::default(), dir, flag(a, "force"), false, toml)?;
             crate::output::result(
                 a,
-                json!({"configFile": dir.join("forgemap.config.yaml").to_str()}),
+                json!({"configFile": dir.join(native::name(toml)).to_str()}),
             )
         }
         "show" => {
@@ -1012,12 +1089,11 @@ pub fn command(a: &ArgMatches) -> Result<()> {
                 json!({"configFile":ctx.file.as_deref().and_then(Path::to_str),"cwd":ctx.dir.to_str(),"config":ctx.cfg}),
             )
         }
-        "migrate" => {
+        "migrate" => migration::run(a),
+        "validate" => {
             let loaded = Loaded::load(a)?;
-            ensure!(loaded.file.is_some(), "No config file found to migrate");
-            bail!(
-                "Migration requires an existing TS or JS config. Use forgemap v0.14.0 config migrate before upgrading."
-            )
+            let path = loaded.file.context("No config file found to validate")?;
+            crate::output::result(a, json!({"valid":true,"configFile":path.to_str()}))
         }
         _ => unreachable!(),
     }

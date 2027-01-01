@@ -23,9 +23,10 @@ fn commands(text: &str) -> BTreeSet<&str> {
         assert!(out.status.success(), "unknown command in `{code}`");
         let help = String::from_utf8(out.stdout).unwrap();
         for option in words.iter().filter(|word| word.starts_with("--")) {
+            // Clap appends an ellipsis to repeatable switches such as --json.
             assert!(
                 help.split(|c: char| c.is_whitespace() || c == ',')
-                    .any(|word| word == *option),
+                    .any(|word| word.strip_suffix("...").unwrap_or(word) == *option),
                 "unknown option {option} in `{code}`"
             );
         }

@@ -708,7 +708,7 @@ fn confirm(a: &ArgMatches, prompt: &str) -> Result<bool> {
     if flag(a, "yes") {
         return Ok(true);
     }
-    if !std::io::stdin().is_terminal() {
+    if !(crate::output::input_allowed() && std::io::stdin().is_terminal()) {
         Mark::Info.say("Aborted — nothing deleted.");
         return Ok(false);
     }

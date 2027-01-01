@@ -388,8 +388,8 @@ pub fn line(
     line
 }
 
-pub fn list_format(a: &ArgMatches) -> Result<&str> {
-    let format = match strarg(a, "format").unwrap_or("auto") {
+pub fn list_format() -> Result<&'static str> {
+    let format = match crate::output::format().unwrap_or("auto") {
         "auto" if std::io::stdout().is_terminal() => "pretty",
         "auto" => "path",
         format => format,
@@ -402,7 +402,7 @@ pub fn list_format(a: &ArgMatches) -> Result<&str> {
 }
 
 pub fn list(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let format = list_format(a)?;
+    let format = list_format()?;
     if flag(a, "gone") {
         return crate::gone::list(ctx, a, format);
     }

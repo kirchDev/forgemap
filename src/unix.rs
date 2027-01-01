@@ -5,17 +5,14 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
-            process::{CommandExt, ExitStatusExt},
-        },
+    io,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
+        process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Output, Stdio},
+    process::{Command, ExitStatus},
 };
 
 pub const NO_HOME: &str = "HOME is unset or not an absolute path";
@@ -142,101 +139,11 @@ pub fn signal(status: &ExitStatus) -> Option<i32> {
     status.signal()
 }
 
-/// Read what is in a pipe now, without waiting for more. Returns the number of bytes.
-fn read_available(pipe: &mut (impl Read + AsRawFd), into: &mut Vec<u8>) -> io::Result<usize> {
-    let mut ready: libc::c_int = 0;
-    if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut ready) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    pipe.take(ready as u64).read_to_end(into)
-}
-
-/// Collect everything a program writes until it exits. A background process can
-/// hold the pipes open and keep writing, so the end of the streams is not awaited.
-/// A program that writes more than `limit` bytes to stdout is ended.
-/// Files would not do: a program that opens /dev/stdout truncates them.
-pub fn collect(command: &mut Command, limit: usize) -> io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let mut polled = [out.as_raw_fd(), err.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    loop {
-        // Checked before reading: what the program wrote is in the pipes by then.
-        let status = if polled.iter().all(|p| p.fd < 0) {
-            Some(child.wait()?)
-        } else {
-            child.try_wait()?
-        };
-        let read = [
-            read_available(&mut out, &mut stdout)?,
-            read_available(&mut err, &mut stderr)?,
-        ];
-        let status = if status.is_none() && stdout.len() > limit {
-            child.kill()?;
-            Some(child.wait()?)
-        } else {
-            status
-        };
-        if let Some(status) = status {
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        for (p, read) in polled.iter_mut().zip(read) {
-            // poll skips negative descriptors. A closed pipe would always be ready.
-            if read == 0 && p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                p.fd = -1;
-            }
-            p.revents = 0;
-        }
-        // The timeout notices an exit while a background process holds the pipes.
-        if unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as libc::nfds_t, 10) } == -1 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-}
-
-/// A program that can be ended together with everything it started.
-pub struct Group(pub Child);
-
-impl Group {
-    pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        command.process_group(0).spawn().map(Self)
-    }
-
-    /// For a server without a terminal. A forgemap process that should end with the server
-    /// calls `end_with`.
-    pub fn spawn_hidden(command: &mut Command, _end_with_server: bool) -> io::Result<Self> {
-        Self::spawn(command)
-    }
-
-    pub fn kill(mut self) -> io::Result<()> {
-        // The unreaped child owns this group, including any ssh/credential helper.
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-        }
-        self.0.wait()?;
-        Ok(())
-    }
-}
+pub use zunder_platform::collect;
 
 /// End this process and everything it started once its parent is gone.
 pub fn end_with(parent: u32) {
-    // Only in a group of its own, as `Group` makes one.
+    // Only in a group of its own, as `OwnedChild` makes one.
     if unsafe { libc::getpgrp() } != std::process::id() as i32 {
         return;
     }
@@ -311,15 +218,7 @@ fn exposed(meta: &Metadata) -> bool {
     meta.permissions().mode() & 0o022 != 0
 }
 
-/// Whether other users can change an open file.
-pub fn file_exposed(file: &File) -> io::Result<bool> {
-    Ok(exposed(&file.metadata()?))
-}
-
-/// Whether other users can change a directory.
-pub fn dir_exposed(path: &Path) -> io::Result<bool> {
-    Ok(exposed(&path.metadata()?))
-}
+pub use zunder_platform::access::{dir_exposed, file_exposed};
 
 /// Whether this user owns the open file and no other user can change it.
 pub fn is_own_file(file: &File) -> io::Result<bool> {
@@ -352,16 +251,14 @@ pub fn restrict_dir(path: &Path) -> io::Result<()> {
 pub fn private_dir(path: &Path) -> Result<PathBuf> {
     let dir = path.canonicalize()?;
     for (depth, ancestor) in dir.ancestors().enumerate() {
-        let meta = ancestor.metadata()?;
-        let sticky = depth > 0 && meta.mode() & 0o1000 != 0;
-        // SAFETY: geteuid has no preconditions.
-        if (meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() })
-            || (meta.mode() & 0o022 != 0 && !sticky)
-        {
-            bail!(
-                "Directory {} is writable by other users",
-                ancestor.display()
-            );
+        if let Err(error) = zunder_platform::access::directory(ancestor, depth == 0) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                bail!(
+                    "Directory {} is writable by other users",
+                    ancestor.display()
+                );
+            }
+            return Err(error.into());
         }
     }
     Ok(dir)

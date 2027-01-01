@@ -24,7 +24,7 @@ the collection.
 - **[Getting started](/getting-started/installation)**: install forgemap, write a
   config, and clone a first repository into the layout. The layout page explains the
   paths forgemap manages and the slugs that name them.
-- **[Configuration](/configuration/config-file)**: one YAML or JSON file describes the
+- **[Configuration](/configuration/config-file)**: one TOML, YAML or JSON file describes the
   root, the forges and their directories. These pages cover the file, each kind of
   forge, Git identity profiles, hooks, and the check that confirms the setup.
 - **[Repositories](/repositories/clone)**: a slug identifies a repository consistently

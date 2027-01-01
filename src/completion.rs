@@ -84,9 +84,11 @@ fn decorate(cmd: Command, parent: &str) -> Command {
                 "codeberg",
             ],
             (_, "import", "type") => &["forgemap"],
-            (_, "list", "format") => &["auto", "pretty", "path", "slug", "json", "yaml"],
-            ("config", "migrate", "format") => &["yaml", "json"],
-            (_, "status" | "import", "format") => &["pretty", "json", "yaml"],
+            (_, "list", "zunder.format") => &["auto", "pretty", "path", "slug", "json", "yaml"],
+            ("config", "migrate", "zunder.format") => &["yaml", "json"],
+            (_, "status" | "import", "zunder.format") => &["pretty", "json", "yaml"],
+            (_, _, "zunder.format") => &["json", "yaml"],
+            (_, _, "zunder.schema") => &["v1", "legacy"],
             _ => &[],
         };
         if !fixed.is_empty() {

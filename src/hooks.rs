@@ -174,11 +174,11 @@ fn read() -> Result<Config> {
     };
     if !matches!(
         path.extension().and_then(|ext| ext.to_str()),
-        Some("json" | "yaml" | "yml")
+        Some("toml" | "json" | "yaml" | "yml")
     ) {
         let path = printable(&path.to_string_lossy());
         Mark::Warning.say(format!(
-            "No hooks are used. {path} is not a YAML or JSON config"
+            "No hooks are used. {path} is not a YAML or JSON config or a TOML file"
         ));
         return Ok(Config::default());
     }
