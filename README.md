@@ -66,3 +66,5 @@ The [`/f/orgemap` wordmark](docs/_assets/brand/wordmark.svg) is set in Geist Bol
 ## 📄 License
 
 [MIT](LICENSE) © [Titus Kirch](https://github.com/TitusKirch/) / [IT-Dienstleistungen Titus Kirch](https://kirch.dev)
+
+This line belongs to a measurement and is never merged.
