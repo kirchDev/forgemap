@@ -298,6 +298,39 @@ class WindowsTests(unittest.TestCase):
                 self.assertEqual(Path(name + ".attempts").read_text().count("x"), 3)
                 self.assertFalse(Path(name, "file").exists() or Path(name + ".env").exists())
 
+    def test_the_key_of_the_crate_sources_follows_the_crates_and_rust(self):
+        lock = Path("Cargo.lock").read_text(encoding="utf-8")
+        release = re.sub('(?<=name = "forgemap"\nversion = ").*(?=")', "99.0.0", lock)
+        other_crate = lock.replace('checksum = "', 'checksum = "0', 1)
+        self.assertEqual(len({lock, release, other_crate}), 3)
+
+        def key(content, rust="1.100.1"):
+            with tempfile.TemporaryDirectory() as td, contextlib.chdir(td):
+                if content is not None:
+                    Path("Cargo.lock").write_text(content, encoding="utf-8")
+                Path("rust-toolchain.toml").write_text(rust, encoding="utf-8")
+                Path("output").touch()
+                step = workflow_step("Name the crate sources", CARGO_HOME=f"{td}/cargo", GITHUB_OUTPUT=f"{td}/output")
+                self.assertEqual(step.returncode, 0, step.stderr)
+                self.assertTrue(Path("cargo/registry/src").is_dir())
+                return Path("output").read_text(encoding="utf-8")
+
+        self.assertRegex(key(lock), r"\Akey=windows-crate-sources-[0-9a-f]{64}\n\Z")
+        self.assertEqual(key(release), key(lock))
+        self.assertEqual(len({key(lock), key(other_crate), key(lock, "1.101.0")}), 3)
+        for content in (None, "", 'version = 4\n\n[[package]]\nname = "forgemap"\n'):
+            self.assertEqual(key(content), "", "nothing may be restored or saved without a key")
+
+    def test_a_failed_restore_leaves_only_the_crates_of_the_other_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            index = Path(td, "registry/src/index.crates.io-1")
+            for file in ("aws-lc-sys-0.1.0/.cargo-ok", "url-2.5.0/.cargo-ok", "windows-sys-0.61.2/src/lib.rs"):
+                (index / file).parent.mkdir(parents=True)
+                (index / file).touch()
+            step = workflow_step("Drop what a failed restore left", CARGO_HOME=td)
+            self.assertEqual(step.returncode, 0, step.stderr)
+            self.assertEqual({crate.name for crate in index.iterdir()}, {"aws-lc-sys-0.1.0", "windows-sys-0.61.2"})
+
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}
         for listing in ("", "renamed: test\n", "one: test\nnew: test\n", "one: test\none: test\n"):

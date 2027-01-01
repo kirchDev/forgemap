@@ -14,8 +14,8 @@ from test_site import applies, evaluate
 from test_site_push import IDENTITY, ROOT, git, push, release, step
 
 RELEASE, SITE = ((ROOT / ".github/workflows" / name).read_text(encoding="utf-8") for name in ("release.yml", "site.yml"))
-SELECT, CHECK, REPEAT = ("Select this build", "Check that the generated site is still current",
-                         "Check that nothing has changed since that build")
+SELECT, CHECK, DOWNLOAD, REPEAT = ("Select this build", "Check that the generated site is still current",
+                                   "Check the downloaded site", "Check that nothing has changed since that build")
 # A repetition starts with one of these jobs of a release and runs those after it.
 JOBS = "site-build", "site", "publish"
 
@@ -108,13 +108,14 @@ class EarlyBuild(unittest.TestCase):
         publish = SITE.partition("\n  publish:\n")[2]
         self.assertTrue(applies(publish, run | {"github.event_name": "push", "github.ref": "refs/heads/main"}))
         self.assertIn(run["needs.build.outputs.artifact"], run["artifacts"])
+        self.on_a_runner(DOWNLOAD, ARTIFACT=run["needs.build.outputs.artifact"])
         if applies(publish.partition(f"- name: {REPEAT}\n")[2], run):
             self.on_a_runner(REPEAT, ARTIFACT=run["needs.build.outputs.artifact"])
         return run
 
     def test_an_unchanged_release_publishes_the_prepared_site(self):
         artifact = self.early_build()
-        self.assertRegex(artifact, r"^site-[0-9a-f]{40}-early-1$")
+        self.assertRegex(artifact, r"^site-[0-9a-f]{40}-early-1-[0-9a-f]{40}$")
         self.assertEqual(self.on_a_runner(SELECT, ARTIFACT=artifact, REFRESH="true"), {"prepared": self.main})
 
     def test_any_change_builds_the_site_again(self):
@@ -183,7 +184,8 @@ class EarlyBuild(unittest.TestCase):
 
         def online(job):
             try:
-                return self.attempt(2, first, job)["needs.build.outputs.artifact"]
+                # Without the digest of the files, which are the same in all of them.
+                return self.attempt(2, first, job)["needs.build.outputs.artifact"].rpartition("-")[0]
             except subprocess.CalledProcessError:
                 return ""
 

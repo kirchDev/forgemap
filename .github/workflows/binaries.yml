@@ -65,12 +65,12 @@ jobs:
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - name: Install Rust while the cache arrives
-        if: runner.os == 'Windows'
+        if: runner.os != 'Linux'
         id: rust
         background: true
-        run: python scripts/ci/windows-rust.py --install
+        run: python3 scripts/ci/background-rust.py --install
       - name: Install the pinned toolchain and target
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: bash
         run: rustup target add "$TARGET"
       # A release only reads what earlier runs on main saved. A raised version
@@ -84,7 +84,7 @@ jobs:
           cache-bin: false
           shared-key: native-ci-${{ env.TARGET }}
           save-if: ${{ inputs.tag == '' }}
-          cmd-format: ${{ runner.os == 'Windows' && 'python scripts/ci/windows-rust.py {0}' || '{0}' }}
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
       - wait: rust
       # build.rs takes a release version from the tag of the same commit. These
       # builds start before that tag exists, so set it in this checkout only.
@@ -97,6 +97,8 @@ jobs:
         shell: bash
         run: |
           set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
           # Compile forgemap itself here, whatever a cache holds.
           cargo clean --release --locked --target "$TARGET" -p forgemap
           cargo build --release --locked --target "$TARGET"

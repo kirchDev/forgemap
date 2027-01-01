@@ -8,6 +8,7 @@ on:
     branches: [dev, main]
     paths:
       - .cargo/**
+      - .github/actions/**
       - .github/workflows/binaries.yml
       - .github/workflows/ci.yml
       - .nvmrc
@@ -51,59 +52,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      jobs: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
+      jobs: ${{ steps.plan.outputs.jobs }}
       windows: ${{ steps.shards.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - &plan
-        uses: kirchDev/workflows/.github/actions/ci-plan@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+      - uses: ./.github/actions/plan
         id: plan
         with:
-          mode: select
-          jobs: >-
-            {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
-            "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
-            "site":"node","delivery":"rust"}
-          include: '{"site":["docs/","apps/www/"]}'
-          # Keep the Windows compiler cache on push. The workers, release
-          # contract tests and report do not populate a shared cache.
-          events: >-
-            {"coverage-report":["pull_request"],"site":["pull_request"],
-            "windows":["pull_request"],"delivery":["pull_request"]}
+          report-unaffected: true
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
         run: python3 scripts/ci/windows-plan.py
-      - uses: kirchDev/workflows/.github/actions/plan-shards@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+      - uses: kirchDev/workflows/.github/actions/plan-shards@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: shards
         with:
           tests: ${{ steps.inventory.outputs.tests }}
           timings: ${{ steps.inventory.outputs.timings }}
           shards: 36
-      # Only on main, a version bump starts the real release builds. The
-      # independent Node check still runs. Keep normal planning for all PRs
-      # and fall back to the full warmup when either version is unreadable.
-      - &warmup
-        name: Leave the compiler runners to a new release
-        id: warmup
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          JOBS: ${{ steps.plan.outputs.jobs }}
-        run: |
-          set -euo pipefail
-          version='.version | strings | select(length > 0)'
-          if before=$(git show HEAD^1:package.json | jq -er "$version") &&
-             after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
-            jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
-          fi
       - name: Show the required jobs
         env:
-          JOBS: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
+          JOBS: ${{ steps.plan.outputs.jobs }}
         run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
 
   # Node / Gate is independently required by branch protection. The Rust
@@ -111,7 +84,7 @@ jobs:
   # It saves no pnpm store, because a download is as fast as restoring one.
   node:
     name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
     with:
       gate-script: check:meta
       runner: ubuntu-24.04
@@ -121,7 +94,7 @@ jobs:
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
     cache-mode: write
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
     with:
       locked: true
       cargo-deny: false
@@ -129,6 +102,8 @@ jobs:
       gate: false
       # One suite takes about as long as Clippy and all other tests together.
       test-split: collection_workflows
+      # A newer Rust in the runner image must not start these jobs cold.
+      cache-pinned-toolchain-only: true
 
   cargo:
     name: Cargo (${{ matrix.task }})
@@ -149,6 +124,7 @@ jobs:
         with:
           cache-bin: false
           shared-key: cargo-${{ matrix.task }}
+          cmd-format: bash scripts/ci/pinned-rust.sh {0}
       - name: Check all Cargo targets
         if: matrix.task == 'typecheck'
         run: cargo check --locked --all-targets
@@ -196,35 +172,77 @@ jobs:
           # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
           # only the -sys crate can change that alias. Use the runner's work volume.
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
-      - *plan
-      - *warmup
+      - uses: ./.github/actions/plan
+        id: plan
       - name: Install Rust while the cache arrives
         id: rust
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         background: true
-        run: python scripts/ci/windows-rust.py --install
+        run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        id: crates
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: &crate-sources |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
-          cmd-format: python scripts/ci/windows-rust.py {0}
-      - wait: rust
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows-build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         env:
           CARGO_TERM_VERBOSE: 'true'
         run: python scripts/ci/windows-run.py --prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: upload
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).windows
+        if: fromJSON(steps.plan.outputs.jobs).windows
         with:
           name: windows-fixtures-${{ github.run_attempt }}
           path: dist/windows-fixtures.tar
           if-no-files-found: error
           retention-days: 7
           compression-level: 1
+      # Only a push to dev or main, where no groups wait for it.
+      - name: Save the crate sources
+        if: github.event_name == 'push' && steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *crate-sources
+          key: ${{ steps.crates.outputs.key }}
 
   windows:
     name: Windows fixtures (${{ matrix.shard }})
@@ -273,13 +291,13 @@ jobs:
       - name: Install Rust while the cache arrives
         id: rust
         background: true
-        run: python scripts/ci/windows-rust.py --install
+        run: python scripts/ci/background-rust.py --install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           shared-key: windows-${{ matrix.task }}
           save-if: ${{ matrix.task != 'tests' }}
-          cmd-format: python scripts/ci/windows-rust.py {0}
+          cmd-format: python scripts/ci/background-rust.py {0}
       - wait: rust
       - name: Clippy on Windows
         if: matrix.task == 'clippy'
@@ -319,10 +337,10 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - *plan
-      - *warmup
+      - uses: ./.github/actions/plan
+        id: plan
       - name: Install cargo-llvm-cov 0.9.3
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -332,19 +350,20 @@ jobs:
           tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
           echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
       - run: rustup component add llvm-tools-preview
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
         with:
           cache-bin: false
           shared-key: coverage-0.9.3
           workspaces: . -> target/llvm-cov-target
+          cmd-format: bash scripts/ci/pinned-rust.sh {0}
       # The script needs no packages, so the Node of the runner image is enough.
       - run: node --run test:coverage
         id: measure
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage
+        if: fromJSON(steps.plan.outputs.jobs).coverage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(steps.warmup.outputs.jobs || steps.plan.outputs.jobs).coverage-report
+        if: fromJSON(steps.plan.outputs.jobs).coverage-report
         with:
           name: coverage-${{ github.run_attempt }}
           path: coverage/lcov.info
@@ -359,17 +378,18 @@ jobs:
       contents: read
       pull-requests: write
       checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
     with:
       artifact: coverage-${{ needs.coverage.outputs.attempt }}
       reports: lcov.info
       runner: ubuntu-24.04
       gate: false
 
+  # A change to the docs waits longest for these builds, so they do not wait for
+  # the plan. Each part takes the same decision itself.
   site:
     name: Site
-    needs: plan
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).site
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     cache-mode: write
     uses: ./.github/workflows/site.yml
 
@@ -421,7 +441,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
-      - uses: kirchDev/workflows/.github/actions/ci-gate@25067a45218395c2ba5627155640ac89df5e03ff # v0.31.0
+      - uses: kirchDev/workflows/.github/actions/ci-gate@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
         with:
           needs: ${{ toJSON(needs) }}
       # The Windows build starts before the plan and takes its own decision. The
@@ -437,4 +457,10 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).coverage != (needs.coverage.outputs.measured == 'success')
         run: |
           echo "::error::The plan and the coverage job disagree about the measurement."
+          exit 1
+      # The same holds for the website. Each of its parts must have its pages.
+      - name: Hold the website to the plan
+        if: fromJSON(needs.plan.outputs.jobs).site && needs.site.outputs.generated == ''
+        run: |
+          echo "::error::The plan asked for the website, but at least one part did not build it."
           exit 1

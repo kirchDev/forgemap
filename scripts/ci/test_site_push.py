@@ -99,6 +99,7 @@ class Pushes(unittest.TestCase):
         git("remote", "add", "origin", ".")
         Path(".git/info/exclude").write_text("/requests\n/scripts\n", encoding="utf-8")
         Path("scripts").symlink_to(ROOT / "scripts")
+        Path("apps/www/.output/public").mkdir(parents=True)
         self.first = push({**release("0.28.0"), "README.md": "forgemap 0.28.0\n", "docs/index.md": "forgemap 0.28.0\n"})
 
     def test_the_merge_of_a_release_pr_leaves_the_site_to_its_release(self):

@@ -15,7 +15,7 @@ WORKFLOW = Path(".github/workflows/site.yml")
 
 def evaluate(expression, context):
     """Evaluate an expression as GitHub does, down to the operand that decides. A missing value is empty."""
-    expression = re.sub(r"\bcancelled\(\)|\b(?:github|inputs|needs|steps)\.[\w.-]+",
+    expression = re.sub(r"\bcancelled\(\)|\b(?:github|inputs|matrix|needs|steps)\.[\w.-]+",
                         lambda name: repr(context.get(name[0], "")), " ".join(expression.split()))
     expression = re.sub(r"!(?!=)", "not ", expression.replace("&&", "and").replace("||", "or"))
     return eval(expression, {"endsWith": str.endswith})

@@ -1,0 +1,62 @@
+name: Plan the jobs
+description: >-
+  Pick the jobs that a change needs. The plan job of ci.yml uses this, and so does each job
+  that starts before it. The checkout must hold the parents of the commit.
+inputs:
+  report-unaffected:
+    description: Also log which of these jobs the change cannot affect. They still run.
+    default: 'false'
+outputs:
+  jobs:
+    description: JSON object with one boolean per job.
+    value: ${{ steps.warmup.outputs.jobs || steps.plan.outputs.jobs }}
+runs:
+  using: composite
+  steps:
+    - uses: kirchDev/workflows/.github/actions/ci-plan@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+      id: plan
+      with:
+        mode: select
+        jobs: >-
+          {"node":"always","rust":"rust","cargo":"rust","windows":"rust","windows-build":"rust",
+          "windows-extra":"rust","binaries":"rust","coverage":"rust","coverage-report":"rust",
+          "site":"node","delivery":"rust"}
+        include: '{"site":["docs/","apps/www/"]}'
+        # Paths that cannot change the result of a job: its commands pass without them
+        # and never open them. This only logs the jobs that it could skip, see
+        # docs/6.contributing/1.development.md. A job that starts to read one of these
+        # paths has to lose its group here. Paths that often change together share a
+        # group, because a change that touches two of them names no job.
+        exclude: >-
+          ${{ inputs.report-unaffected == 'true' && format(
+          '{{"rust":[{0},{1},{2},{3}],"cargo":[{0},{1},{2},{3}],"windows":[{0},{1},{2},{3}],
+          "windows-build":[{0},{1},{2},{3}],"windows-extra":[{0},{1},{2},{3}],
+          "binaries":[{0},{1},{3}],"coverage":[{0},{1},{2}],"coverage-report":[{0},{1},{2}],
+          "site":[{1},{2},{4}],"delivery":[{0},{2},{3},{4}]}}',
+          '"AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
+          "forgemap.schema.json",".github/workflows/site.yml"',
+          '"scripts/release/",".github/workflows/release.yml"',
+          '".github/workflows/binaries.yml"',
+          '"package.json","pnpm-lock.yaml"',
+          '"Cargo.lock","Cargo.toml","skills/","src/","tests/"') || '' }}
+        # Keep the Windows compiler cache on push. The workers, release
+        # contract tests and report do not populate a shared cache.
+        events: >-
+          {"coverage-report":["pull_request"],"site":["pull_request"],
+          "windows":["pull_request"],"delivery":["pull_request"]}
+    # Only on main, a version bump starts the real release builds. The
+    # independent Node check still runs. Keep normal planning for all PRs
+    # and fall back to the full warmup when either version is unreadable.
+    - name: Leave the compiler runners to a new release
+      id: warmup
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        JOBS: ${{ steps.plan.outputs.jobs }}
+      run: |
+        set -euo pipefail
+        version='.version | strings | select(length > 0)'
+        if before=$(git show HEAD^1:package.json | jq -er "$version") &&
+           after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
+          jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
+        fi
