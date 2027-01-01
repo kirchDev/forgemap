@@ -1,4 +1,5 @@
 {
+  // This line belongs to a second cold measurement and is never merged.
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "forgemap-www",
   "compatibility_date": "2026-09-02",

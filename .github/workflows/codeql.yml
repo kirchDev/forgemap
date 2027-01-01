@@ -6,7 +6,7 @@ on:
   push:
     branches: [main, feat/rust]
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, lab/10wh2-kalt-alt, lab/10wh2-kalt-neu]
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '34 23 * * 0'
