@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -96,5 +97,11 @@ def upgrade(source, target, system, manifest):
                 summary.write(evidence)
 
 
-if __name__ == "__main__":
+def main():
+    # Windows Actions captures stdout through a pipe that can default to cp1252.
+    sys.stdout.reconfigure(encoding="utf-8")
     upgrade(os.environ["SOURCE"], os.environ["TAG"], os.environ["PLATFORM"], os.environ["MANIFEST_SHA"])
+
+
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,7 @@ import assets
 import common
 import homebrew
 import registry
+import upgrade
 from common import ARCHIVES, FILES, RELEASE, SIGNED, TARGETS, sha256
 
 MINISIGN = Path(__file__).resolve().with_name("minisign.sh")
@@ -75,6 +76,58 @@ class Fixture(unittest.TestCase):
             (RELEASE / name).write_text(name)
         (RELEASE / "SHA256SUMS").write_bytes(assets.checksums())
         os.environ["MANIFEST_SHA"] = sha256(RELEASE / "SHA256SUMS")
+
+
+class UpgradeTests(Fixture):
+    def test_windows_logs_and_summary_survive_a_legacy_output_encoding(self):
+        source, target = "v0.28.1", "v" + VERSION
+        os.environ.update(SOURCE=source, PLATFORM="win32-x64", GITHUB_STEP_SUMMARY="summary")
+        previous = Path("previous.tar.gz")
+        make_tar(previous, [("forgemap.exe", b"old")])
+        latest = (RELEASE / ARCHIVES["win32-x64"]).read_bytes()
+        sums = (RELEASE / "SHA256SUMS").read_bytes()
+        new = b"win32-x64"
+
+        def client(cmd, *, cwd, **kwargs):
+            exe, *args = cmd
+            if args == ["--version"]:
+                version = VERSION if exe.read_bytes() == new else source[1:]
+                output = f"forgemap {version}"
+            elif args == ["path", "team/sample"]:
+                output = str(cwd / "plain/team/sample")
+            elif args == ["self-update", "--print"]:
+                output = "forgemap self-update"
+            else:
+                self.assertEqual(args, ["self-update", "--yes"])
+                exe.write_bytes(new)
+                output = f"forgemap {source} → {target}"
+            return subprocess.CompletedProcess(cmd, 0, output, "")
+
+        output = io.BytesIO()
+        with (
+            io.TextIOWrapper(output, encoding="cp1252") as stream,
+            contextlib.redirect_stdout(stream),
+            patch("platform.system", return_value="Windows"),
+            patch("platform.machine", return_value="AMD64"),
+            patch.dict(upgrade.CLIENTS, {(source, "win32-x64"): sha256(previous)}),
+            patch.object(upgrade, "get", side_effect=[
+                previous.read_bytes(), sums, latest, json.dumps({"tag_name": target}),
+                previous.read_bytes(), sums + b"changed",
+            ]),
+            patch("subprocess.run", side_effect=client) as run,
+        ):
+            upgrade.main()
+            stream.flush()
+            log = output.getvalue().decode("utf-8")
+            run.reset_mock()
+            with self.assertRaisesRegex(ValueError, "Unexpected bytes.*SHA256SUMS"):
+                upgrade.main()
+            run.assert_not_called()
+        summary = Path("summary").read_text(encoding="utf-8")
+        self.assertIn(f"forgemap {source} → {target}", log)
+        self.assertIn(f"Installed {VERSION}", summary)
+        self.assertIn(hashlib.sha256(new).hexdigest(), summary)
+        self.assertIn(summary, log)
 
 
 class NativeTests(Fixture):
