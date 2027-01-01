@@ -22,6 +22,7 @@ on:
     branches: [main, dev, lab/10wh2-kombi]
     types: [opened, synchronize, reopened, ready_for_review]
 
+# Lab: this line only makes the plan pick every job.
 # Every ready PR gets a check, including a README edit. Production has its own queue.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
