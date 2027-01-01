@@ -7,7 +7,7 @@ from pathlib import Path
 
 STAND, KARTEN = "702deaaa6d199fdc921186c820a35fc6b5cf8061", "52bde70786ed2c75dbb79b434a2099e55858eec7"
 DUXT = os.environ["DUXT"]  # ein Commit aus kirchDev/duxt oder eine veroeffentlichte Version
-VERSION = re.fullmatch(r"\d+\.\d+\.\d+", DUXT) is not None  # eine Version kommt ueber die Lockfile von npm, genau wie spaeter in der PR
+VERSION = re.fullmatch(r"\d+\.\d+\.\d+(-[\w.-]+)?", DUXT) is not None  # eine Version kommt ueber die Lockfile von npm, genau wie spaeter in der PR
 HIER = Path(__file__).resolve().parent
 TEMP = Path(os.environ["RUNNER_TEMP"])
 PAKET, SAETZE = TEMP / "paket/duxt.tar", {"alt": TEMP / "satz-alt", "neu": TEMP / "satz-neu"}

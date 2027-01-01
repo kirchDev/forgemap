@@ -92,6 +92,9 @@ if (isMainThread) {
   const v = {};
   for (const x of alle) v[x.max ?? '-'] = (v[x.max ?? '-'] ?? 0) + 1;
   console.log('Karten je groesstem Unterschied', v);
+  // Der Reviewer erlaubt bis zu 3 von 255 je Farbkanal, sonst keine Abweichung.
+  if (!alle.length || fehlt.length || mass.length || alpha > 0 || max > 3)
+    process.exitCode = 1;
 } else {
   const { A, B, t } = workerData,
     aus = [];

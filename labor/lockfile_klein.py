@@ -8,7 +8,7 @@ ordner, neu = Path(sys.argv[1]), sys.argv[2]; P, L = ordner / "package.json", or
 alt = re.search(r"  '@kirchdev/duxt@(\d+\.\d+\.\d+)':\n", lock)[1]
 def npm(v): return json.load(urllib.request.urlopen(f"https://registry.npmjs.org/@kirchdev/duxt/{v}", timeout=20))
 a, b = npm(alt), npm(neu)
-for feld in ("dependencies", "peerDependencies", "peerDependenciesMeta", "optionalDependencies", "engines", "bin", "os", "cpu"):
+for feld in ("dependencies", "peerDependencies", "peerDependenciesMeta", "optionalDependencies", "bundleDependencies", "engines", "bin", "os", "cpu", "libc", "deprecated"):
     if a.get(feld) != b.get(feld): sys.exit(f"{feld} von {alt} und {neu} sind verschieden, bitte pnpm rechnen lassen: {a.get(feld)} | {b.get(feld)}")
 for text, von, zu, zahl in (("p", f'"@kirchdev/duxt": "^{alt}"', f'"@kirchdev/duxt": "^{neu}"', 1), ("l", f"        specifier: ^{alt}\n        version: {alt}(", f"        specifier: ^{neu}\n        version: {neu}(", 1),
                             ("l", f"  '@kirchdev/duxt@{alt}':\n    resolution: {{integrity: {a['dist']['integrity']}}}", f"  '@kirchdev/duxt@{neu}':\n    resolution: {{integrity: {b['dist']['integrity']}}}", 1), ("l", f"  '@kirchdev/duxt@{alt}(", f"  '@kirchdev/duxt@{neu}(", 1)):

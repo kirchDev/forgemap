@@ -32,3 +32,4 @@ if __name__ == "__main__":
         if isinstance(x, str) and isinstance(y, str): i = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y))); print(f"  Beispiel {f} in {n}: …{x[max(0, i - 60):i + 80]}… | …{y[max(0, i - 60):i + 80]}…")
         else: print(f"  Beispiel {f} in {n}: {str([v for v in x if v not in y])[:200] if isinstance(x, list) else x} | {str([v for v in y if v not in x])[:200] if isinstance(y, list) else y}")
     andere = sorted(x for x in a & b if not x.endswith((".html", ".png"))); un = [x for x in andere if (A / x).read_bytes() != (B / x).read_bytes()]; print(f"{len(andere)} andere Dateien, {len(un)} verschieden:", collections.Counter(re.sub(r"[^/]+$", "", x)[:40] + Path(x).suffix for x in un).most_common(8))
+    sys.exit(not seiten or bool(a ^ b) or bool(z) or (A / "_redirects").read_bytes() != (B / "_redirects").read_bytes())
