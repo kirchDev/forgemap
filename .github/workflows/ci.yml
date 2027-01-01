@@ -10,45 +10,12 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
-  plan:
-    name: Plan checks
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      jobs: ${{ steps.plan.outputs.jobs }}
-      windows: ${{ steps.shards.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Inventory the long Windows suites
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: inventory
-        run: python3 scripts/ci/windows-plan.py
-      - uses: kirchDev/workflows/.github/actions/plan-shards@96160be15e53d7f5866de236a9b82db12abc6e9a
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: shards
-        with:
-          tests: ${{ steps.inventory.outputs.tests }}
-          timings: ${{ steps.inventory.outputs.timings }}
-          shards: 36
-      - name: Show the required jobs
-        env:
-          JOBS: ${{ steps.plan.outputs.jobs }}
-        run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
-  windows-build:
-    name: Build Windows fixtures
+  first:
+    name: First (${{ matrix.runner }}, ${{ matrix.arm }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     cache-mode: read
     runs-on: windows-2025
     timeout-minutes: 20
-    outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Check out the revision
         shell: bash
@@ -71,7 +38,7 @@ jobs:
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
       - name: Mark the start
         shell: bash
-        run: touch "$RUNNER_TEMP/round-start"
+        run: touch "$RUNNER_TEMP/round-start"; echo "LAB ${{ matrix.arm }} ${{ matrix.runner }} start"
       - uses: ./.github/actions/plan
         id: plan
       - name: Install Rust while the cache arrives
@@ -81,7 +48,7 @@ jobs:
         run: python scripts/ci/background-rust.py --install
       - name: Name the crate sources
         id: crates
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
+        if: matrix.arm == 'B' && fromJSON(steps.plan.outputs.jobs).windows-build
         shell: bash
         run: |
           # Unlike the whole file, the checksums stay the same in a release. Without
@@ -128,10 +95,10 @@ jobs:
         id: upload
         if: fromJSON(steps.plan.outputs.jobs).windows
         with:
-          name: windows-fixtures-${{ github.run_attempt }}
+          name: lab-first-${{ matrix.runner }}
           path: dist/windows-fixtures.tar
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
           compression-level: 1
       - name: Save the crate sources
         if: github.event_name == 'push' && steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
@@ -146,9 +113,77 @@ jobs:
         run: |-
           cd "$CARGO_HOME/registry/src"
           marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
-          echo "LAB unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks)"
+          echo "LAB ${{ matrix.arm }} ${{ matrix.runner }} unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks)"
       - name: Compare the crates with Cargo.lock
         run: python scripts/ci/lab-crates.py
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: 1
+            arm: A
+          - runner: 2
+            arm: A
+          - runner: 3
+            arm: B
+          - runner: 4
+            arm: B
+          - runner: 5
+            arm: B
+          - runner: 6
+            arm: A
+          - runner: 7
+            arm: A
+          - runner: 8
+            arm: B
+          - runner: 9
+            arm: A
+          - runner: 10
+            arm: A
+          - runner: 11
+            arm: B
+          - runner: 12
+            arm: B
+          - runner: 13
+            arm: B
+          - runner: 14
+            arm: A
+          - runner: 15
+            arm: A
+          - runner: 16
+            arm: B
+          - runner: 17
+            arm: B
+          - runner: 18
+            arm: A
+          - runner: 19
+            arm: B
+          - runner: 20
+            arm: A
+          - runner: 21
+            arm: A
+          - runner: 22
+            arm: B
+          - runner: 23
+            arm: B
+          - runner: 24
+            arm: A
+          - runner: 25
+            arm: B
+          - runner: 26
+            arm: B
+          - runner: 27
+            arm: A
+          - runner: 28
+            arm: A
+          - runner: 29
+            arm: B
+          - runner: 30
+            arm: B
+          - runner: 31
+            arm: A
+          - runner: 32
+            arm: A
 'on':
   push:
     branches:
