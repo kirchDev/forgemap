@@ -1,0 +1,29 @@
+name: Plan CI
+description: Select CI jobs from the checked-out pull request merge candidate.
+inputs:
+  jobs:
+    description: JSON map from job IDs to profiles or arrays of profiles.
+    required: true
+  include:
+    description: JSON map from job IDs to extra paths. End a directory with a slash.
+    default: '{}'
+  # The runner logs every default. Without one, callers that omit these inputs
+  # keep their logs unchanged.
+  exclude:
+    description: JSON map from job IDs to paths that cannot affect them. Only affects proposed unless exclude-bases applies.
+  exclude-bases:
+    description: JSON array of literal base branch names. In select mode, apply exclusions to pull requests targeting those branches.
+  events:
+    description: JSON map from event-specific job IDs to allowed CI event names.
+    default: '{}'
+  mode:
+    description: shadow runs everything and reports the selection. select applies it.
+    default: shadow
+outputs:
+  jobs:
+    description: JSON object with one boolean per job, including jobs that can skip.
+  proposed:
+    description: JSON object showing the selection even in shadow mode, without the jobs that exclude rules out.
+runs:
+  using: node24
+  main: index.mjs
