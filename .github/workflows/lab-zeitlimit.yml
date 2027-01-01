@@ -1,0 +1,182 @@
+name: Lab time limit
+'on':
+  push:
+    branches:
+    - lab/10wh2-zeitlimit
+permissions:
+  contents: read
+cache-mode: read
+jobs:
+  build:
+    name: Build (${{ matrix.source }})
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        source: ${{ fromJSON( github.event_name != 'pull_request' && '["releases"]' || github.base_ref != 'dev' && '["checkout","releases"]' || '["checkout","releases 1/4","releases 2/4","releases 3/4","releases 4/4"]' ) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.publish.outputs.commit || steps.source.outputs.prepared }}
+      artifact: ${{ steps.publish.outputs.artifact || inputs.artifact }}
+      attempt: ${{ github.run_attempt }}
+      generated: ${{ steps.check.outcome == 'success' && 'yes' || '' }}
+      missing: ${{ steps.check.outcome != 'success' && matrix.source || '' }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      id: checkout
+      with:
+        ref: ${{ github.ref == 'refs/heads/main' && 'main' || '' }}
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: ./.github/actions/plan
+      if: github.event_name == 'pull_request'
+      id: plan
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      if: github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site
+      with:
+        node-version-file: .nvmrc
+        package-manager-cache: false
+    - name: Identify the card renderer
+      if: github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site
+      id: cards
+      run: |
+        set -euo pipefail
+        node=$(node --version)
+        files=$(git ls-files -s apps/www ':!apps/www/sources/parts.ts' ':!apps/www/sources/releases/nuxt.config.ts')
+        newest=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname:lstrip=2)' 'refs/tags/v*')
+        echo "prefix=cards-v2-$RUNNER_OS-$RUNNER_ARCH-$node-$(sha256sum <<< "$files" | cut -c1-40)-" >> "$GITHUB_OUTPUT"
+        echo "line=${newest%.*}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      if: github.ref == 'refs/heads/dev'
+      id: stored
+      with:
+        path: apps/www/node_modules/.cache/nuxt-seo/og-image
+        key: ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+        restore-keys: ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+        lookup-only: true
+    - name: Select this build
+      if: steps.stored.outputs.cache-matched-key == '' && (github.event_name != 'pull_request' || fromJSON(steps.plan.outputs.jobs).site)
+      id: source
+      env:
+        ARTIFACT: ${{ inputs.artifact }}
+        BEFORE: ${{ github.event.before }}
+        COMMIT: ${{ steps.checkout.outputs.commit }}
+        GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+        REFRESH: ${{ inputs.after-release || inputs.build-for != '' }}
+      run: |
+        set -euo pipefail
+        test -n "$COMMIT"
+        if [[ -n "$ARTIFACT" && "$ARTIFACT" == "site-$(bash scripts/ci/site-state.sh origin)-"* ]]; then
+          echo "prepared=$COMMIT" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+          if [[ "$COMMIT" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded push $GITHUB_SHA"
+            exit 0
+          fi
+          # release.yml looks for the same version and PR. In any doubt, this run publishes.
+          if [[ "$GITHUB_REF" == refs/heads/main ]] && bash scripts/ci/release-changes.sh "$BEFORE" "$GITHUB_SHA" &&
+            python3 -B scripts/release/common.py check-raised-version &&
+            gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" | jq -e 'any(.[];
+              .merged_at and .merge_commit_sha == env.GITHUB_SHA and .base.ref == "main" and
+              .head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == "bumpthis/release/main")'; then
+            echo "Leaving the site to the release of $GITHUB_SHA"
+            exit 0
+          fi
+        fi
+        echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+    - name: Install dependencies
+      if: steps.source.outputs.commit != ''
+      working-directory: apps/www
+      run: |
+        corepack enable pnpm
+        pnpm install --frozen-lockfile
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      if: steps.source.outputs.commit != ''
+      id: restored
+      with:
+        path: apps/www/node_modules/.cache/nuxt-seo/og-image
+        key: ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-
+        restore-keys: |
+          ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-
+          ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+    - name: Generate the pages
+      if: steps.source.outputs.commit != ''
+      id: generate
+      working-directory: apps/www
+      env:
+        DOCS_SOURCE: ${{ matrix.source }}
+        DUXT_PRERENDER_WORKERS: 2
+        FORGEMAP_OG_CACHE: 'true'
+        LINE: ${{ steps.cards.outputs.line }}
+        LAB_BLOCK: /getting-started/installation
+      run: |
+        set -euo pipefail
+        cards=node_modules/.cache/nuxt-seo/og-image
+        if [[ -d "$cards" ]] && ! (cd "$cards" && sha256sum -- *.png | cmp -s - .checksums); then
+          echo "::warning::Discarding an incomplete image cache"
+          mv "$cards" "$RUNNER_TEMP/invalid-og-cache"
+        fi
+        pnpm generate
+        if compgen -G "$cards/*.png" > /dev/null; then
+          (cd "$cards" && sha256sum -- *.png > .checksums)
+          echo "cards=$LINE-$(sha256sum < "$cards/.checksums" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        fi
+      timeout-minutes: 3
+    - name: Check the generated pages
+      if: steps.source.outputs.commit != ''
+      id: check
+      env:
+        DOCS_SOURCE: ${{ matrix.source }}
+      run: python3 scripts/ci/site-check.py "$DOCS_SOURCE"
+    - if: steps.generate.outputs.cards != '' && !endsWith(steps.restored.outputs.cache-matched-key, steps.generate.outputs.cards) && (github.event_name != 'pull_request' || steps.restored.outputs.cache-matched-key == '')
+      id: lab-save
+      run: |
+        echo "::error::Here the real job runs actions/cache/save."
+        exit 1
+    - name: Check that the generated site is still current
+      id: publish
+      if: github.ref == 'refs/heads/main' && steps.source.outputs.commit != ''
+      env:
+        COMMIT: ${{ steps.source.outputs.commit }}
+        REFRESH: ${{ inputs.after-release }}
+        TAG: ${{ inputs.build-for }}
+      run: |
+        set -euo pipefail
+        state=$(bash scripts/ci/site-state.sh .)
+        if [[ -n "$TAG" ]]; then
+          if [[ "$state" != "$(bash scripts/ci/site-state.sh origin)" ]] ||
+             ! grep -q "^/${TAG//./[.]} " apps/www/.output/public/_redirects; then
+            echo "::warning::This site is not what $TAG will show. Its release builds the site again."
+            exit 0
+          fi
+        elif [[ "$GITHUB_EVENT_NAME" == push && "$REFRESH" != true ]]; then
+          git fetch --quiet --no-tags origin main
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$COMMIT" ]] &&
+            ! bash scripts/ci/release-changes.sh FETCH_HEAD^1 FETCH_HEAD; then
+            echo "A newer push superseded $COMMIT during generation"
+            exit 0
+          fi
+        fi
+        digest=$(bash scripts/ci/site-digest.sh apps/www/.output/public)
+        echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+        echo "artifact=site-$state-${TAG:+early-}$GITHUB_RUN_ATTEMPT-$digest" >> "$GITHUB_OUTPUT"
+    - if: steps.publish.outputs.commit != ''
+      id: lab-upload
+      run: |
+        echo "::error::Here the real job runs actions/upload-artifact."
+        exit 1
+    - name: Show what GitHub made of it
+      if: always()
+      env:
+        STEPS: ${{ toJSON(steps) }}
+        JOB: ${{ job.status }}
+        GENERATED: ${{ steps.check.outcome == 'success' && 'yes' || '' }}
+        MISSING: ${{ steps.check.outcome != 'success' && matrix.source || '' }}
+      run: |
+        echo "LAB job=$JOB generated='$GENERATED' missing='$MISSING'"
+        jq -r 'to_entries[] | "LAB step \(.key) outcome=\(.value.outcome) conclusion=\(.value.conclusion)"' <<< "$STEPS"
+        pgrep -af "nuxt|pnpm" | sed "s/^/LAB still running: /" || true
+        echo "LAB processes of the build left: $(pgrep -fc "nuxt|pnpm" || true)"
