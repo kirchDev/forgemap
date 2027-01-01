@@ -6,7 +6,7 @@ permissions:
   contents: read
 cache-mode: read
 env:
-  DUXT: 4a9bc76497fb4b912bcf138786db44fa6cbbe47a
+  DUXT: 0.32.0
 jobs:
   package:
     name: Package

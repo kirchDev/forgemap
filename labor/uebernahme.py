@@ -22,7 +22,7 @@ def packen():
     """Legt das Paket einmal fuer alle Jobs an, mit genau den Dateien, die duxt veroeffentlicht."""
     quelle = TEMP / "duxt"
     if VERSION:
-        sh("npm", "pack", f"@kirchdev/duxt@{DUXT}", "--pack-destination", str(TEMP))
+        sh("npm", "pack", "--silent", f"@kirchdev/duxt@{DUXT}", "--pack-destination", str(TEMP))
         print("INTEGRITAET sha512-" + base64.b64encode(hashlib.sha512(next(TEMP.glob("kirchdev-duxt-*.tgz")).read_bytes()).digest()).decode(), flush=True)
         quelle.mkdir()
         sh("tar", "-xzf", str(next(TEMP.glob("kirchdev-duxt-*.tgz"))), "-C", str(quelle), "--strip-components=1")
