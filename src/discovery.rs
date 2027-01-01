@@ -157,7 +157,8 @@ pub fn select(ctx: &Loaded, args: &ArgMatches) -> Result<(Vec<String>, bool)> {
             forge.kind
         );
     }
-    let tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let tty =
+        (crate::output::input_allowed() && io::stdin().is_terminal()) && io::stderr().is_terminal();
     let all = flag(args, "all");
     if all {
         ensure!(

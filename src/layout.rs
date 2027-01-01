@@ -625,7 +625,9 @@ pub fn pick(ctx: &Loaded, repos: &[Repo]) -> Result<Repo> {
     match repos {
         [] => Err(no_match(ctx)?),
         [one] => Ok(one.clone()),
-        many if std::io::stderr().is_terminal() && std::io::stdin().is_terminal() => {
+        many if std::io::stderr().is_terminal()
+            && (crate::output::input_allowed() && std::io::stdin().is_terminal()) =>
+        {
             let names: Vec<_> = many.iter().map(|r| printable(&r.qualified())).collect();
             let i = dialoguer::Select::with_theme(&*color::theme())
                 .with_prompt("Select a repository")

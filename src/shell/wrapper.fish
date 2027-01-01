@@ -6,7 +6,7 @@ function FORGEMAP_WRAPPER --description "forgemap with checkout navigation"
     switch "$option"
       case --
         break
-      case --format '--format=*'
+      case --json --format '--format=*'
         command forgemap $argv
         return $status
     end

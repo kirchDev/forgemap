@@ -3,37 +3,27 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env,
-    ffi::{OsStr, OsString, c_void},
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read},
+    io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::AsRawHandle,
         process::CommandExt,
     },
     path::{Component, Path, PathBuf, Prefix},
-    process::{Child, Command, ExitStatus, Output, Stdio},
-    ptr::{null, null_mut},
+    process::{Command, ExitStatus, Output},
+    ptr::null_mut,
     time::Duration,
 };
 use windows_sys::Win32::{
-    Foundation::{
-        ERROR_BROKEN_PIPE, GENERIC_ALL, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, LocalFree,
-        SetHandleInformation,
-    },
-    Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
-        DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    },
+    Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation},
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_DELETE_CHILD,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-        FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
-        READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        BY_HANDLE_FILE_INFORMATION, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO,
+        FILE_WRITE_ATTRIBUTES, FileStandardInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, MoveFileExW,
     },
     System::{
         Com::CoTaskMemFree,
@@ -41,21 +31,9 @@ use windows_sys::Win32::{
             ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE,
             STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
         },
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        },
         IO::DeviceIoControl,
         Ioctl::FSCTL_SET_REPARSE_POINT,
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
-        },
-        Pipes::PeekNamedPipe,
-        Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
-            OpenProcessToken, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-        },
+        Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
     },
     UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
@@ -381,68 +359,9 @@ pub fn signal(_status: &ExitStatus) -> Option<i32> {
     None
 }
 
-/// Read what is in a pipe now, without waiting for more.
-fn read_available(pipe: &mut (impl Read + AsRawHandle), into: &mut Vec<u8>) -> io::Result<()> {
-    let mut ready = 0;
-    // SAFETY: the handle is open, and only the number of available bytes is written.
-    let peeked = unsafe {
-        PeekNamedPipe(
-            pipe.as_raw_handle(),
-            null_mut(),
-            0,
-            null_mut(),
-            &mut ready,
-            null_mut(),
-        )
-    };
-    if peeked == 0 {
-        let error = io::Error::last_os_error();
-        // Every writer is gone and the pipe is empty.
-        if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    pipe.take(ready.into()).read_to_end(into)?;
-    Ok(())
-}
-
-/// Collect everything a program writes until it exits. A background process can
-/// hold the pipes open and keep writing, so the end of the streams is not awaited.
-/// A program that writes more than `limit` bytes to stdout is ended.
 pub fn collect(command: &mut Command, limit: usize) -> io::Result<Output> {
     keep_streams();
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    loop {
-        // Checked before reading: what the program wrote is in the pipes by then.
-        let status = child.try_wait()?;
-        let before = stdout.len() + stderr.len();
-        read_available(&mut out, &mut stdout)?;
-        read_available(&mut err, &mut stderr)?;
-        let status = if status.is_none() && stdout.len() > limit {
-            child.kill()?;
-            Some(child.wait()?)
-        } else {
-            status
-        };
-        if let Some(status) = status {
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        if stdout.len() + stderr.len() == before {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
+    zunder_platform::collect(command, limit)
 }
 
 fn check(result: i32) -> io::Result<()> {
@@ -453,101 +372,7 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
-/// Take ownership of a handle that a system call returned.
-fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
-    // Some calls fail with a null handle, others with -1.
-    if handle.is_null() || handle as isize == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the call returned a new handle that nothing else closes.
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-}
-
-/// Start the threads of a process that was created suspended.
-fn resume(process: u32) -> io::Result<()> {
-    // SAFETY: the snapshot and each thread stay open while they are used, and the entry
-    // carries its size.
-    unsafe {
-        let threads = owned(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0))?;
-        let mut entry = THREADENTRY32 {
-            dwSize: size_of::<THREADENTRY32>() as u32,
-            ..Default::default()
-        };
-        let mut resumed = false;
-        let mut more = Thread32First(threads.as_raw_handle(), &mut entry);
-        while more != 0 {
-            if entry.th32OwnerProcessID == process {
-                let thread = owned(OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID))?;
-                if ResumeThread(thread.as_raw_handle()) == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                resumed = true;
-            }
-            more = Thread32Next(threads.as_raw_handle(), &mut entry);
-        }
-        if resumed {
-            Ok(())
-        } else {
-            Err(io::Error::other("The new process has no thread"))
-        }
-    }
-}
-
-/// A program that can be ended together with everything it started.
-pub struct Group(pub Child, OwnedHandle);
-
-impl Group {
-    pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::start(command, 0, false)
-    }
-
-    /// For a server without a console: no window opens, and the programs do not keep the
-    /// streams of the server open.
-    pub fn spawn_hidden(command: &mut Command, end_with_server: bool) -> io::Result<Self> {
-        keep_streams();
-        Self::start(command, CREATE_NO_WINDOW, end_with_server)
-    }
-
-    fn start(command: &mut Command, flags: u32, end_with_server: bool) -> io::Result<Self> {
-        // SAFETY: both arguments are optional.
-        let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
-        if end_with_server {
-            // Windows closes the only handle of the job when this process ends.
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: the job is open, and the structure has the size that is passed.
-            check(unsafe {
-                SetInformationJobObject(
-                    job.as_raw_handle(),
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of_val(&limits) as u32,
-                )
-            })?;
-        }
-        // Suspended, so that it cannot start another program before it is in the job.
-        let mut child = command.creation_flags(CREATE_SUSPENDED | flags).spawn()?;
-        // SAFETY: both handles are open.
-        let started =
-            check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) })
-                .and_then(|()| resume(child.id()));
-        if let Err(error) = started {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        Ok(Self(child, job))
-    }
-
-    pub fn kill(mut self) -> io::Result<()> {
-        // SAFETY: the job is open. It holds the child, including any ssh/credential helper.
-        check(unsafe { TerminateJobObject(self.1.as_raw_handle(), 1) })?;
-        self.0.wait()?;
-        Ok(())
-    }
-}
-
-/// The job of `Group::spawn_hidden` already ends this process.
+/// The parent owns a kill-on-close Windows job through zunder-platform.
 pub fn end_with(_parent: u32) {}
 
 /// Let a program outlive this process and its console.
@@ -620,138 +445,6 @@ pub fn plain_options(options: &mut OpenOptions) {
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
 }
 
-/// Every right that changes a file or directory, what is in it, or who may do so.
-const CHANGE: u32 = FILE_WRITE_DATA
-    | FILE_APPEND_DATA
-    | FILE_WRITE_EA
-    | FILE_WRITE_ATTRIBUTES
-    | REPLACE
-    | GENERIC_WRITE;
-/// The rights that remove or replace an existing entry of a directory.
-const REPLACE: u32 = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
-
-/// A security identifier in its text form.
-///
-/// # Safety
-/// `sid` must point to a valid security identifier.
-unsafe fn sid_text(sid: PSID) -> io::Result<String> {
-    let mut text = null_mut();
-    // SAFETY: the caller passes a valid identifier. The text ends with a null character
-    // and is freed once.
-    unsafe {
-        check(ConvertSidToStringSidW(sid, &mut text))?;
-        let length = (0..).take_while(|&i| *text.add(i) != 0).count();
-        let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
-        LocalFree(text.cast());
-        Ok(result)
-    }
-}
-
-/// The user this process runs as.
-fn user() -> io::Result<String> {
-    // SAFETY: the buffer is aligned for the structure and its size is passed along. The
-    // identifier in it points into the same buffer.
-    unsafe {
-        let mut token = null_mut();
-        check(OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_QUERY,
-            &mut token,
-        ))?;
-        let token = owned(token)?;
-        let mut buffer = [0u64; 32];
-        let mut length = 0;
-        check(GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            size_of_val(&buffer) as u32,
-            &mut length,
-        ))?;
-        sid_text((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)
-    }
-}
-
-/// Like root on Unix, these can change every file anyway: the system, the
-/// administrators and the Windows installer.
-const ADMINISTRATORS: [&str; 3] = [
-    "S-1-5-18",
-    "S-1-5-32-544",
-    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-];
-/// Stand-ins for the owner in an access list. The owner is checked separately.
-const OWNER: [&str; 2] = ["S-1-3-0", "S-1-3-4"];
-
-struct Descriptor(PSECURITY_DESCRIPTOR);
-impl Drop for Descriptor {
-    fn drop(&mut self) {
-        // SAFETY: GetSecurityInfo allocated it, and nothing else frees it.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
-/// Whether someone besides this user and the administrators owns the file, or has one
-/// of `rights` to it. `inherited` includes what new entries of a directory will allow.
-/// An entry of an unknown kind counts as access.
-fn others_have(file: &File, rights: u32, inherited: bool) -> io::Result<bool> {
-    let user = user()?;
-    let trusted = |sid: &str| sid == user || ADMINISTRATORS.contains(&sid);
-    let mut owner: PSID = null_mut();
-    let mut list: *mut ACL = null_mut();
-    let mut descriptor = null_mut();
-    // SAFETY: the handle is open. The owner and the list point into the descriptor, which
-    // lives until the end of this function.
-    let code = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut list,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if code != 0 {
-        return Err(io::Error::from_raw_os_error(code as i32));
-    }
-    let _descriptor = Descriptor(descriptor);
-    // Without a list, everyone has every right. File systems without owners end here too.
-    // SAFETY: the owner is valid if it is not null.
-    if owner.is_null() || list.is_null() || !trusted(&unsafe { sid_text(owner) }?) {
-        return Ok(true);
-    }
-    // SAFETY: the list is valid.
-    for index in 0..u32::from(unsafe { (*list).AceCount }) {
-        let mut entry: *mut c_void = null_mut();
-        // SAFETY: the index is within the list. Each entry starts with a header, and its
-        // type says which structure follows.
-        unsafe {
-            check(GetAce(list, index, &mut entry))?;
-            let header = *entry.cast::<ACE_HEADER>();
-            match header.AceType {
-                // Entries that only deny something.
-                1 | 6 | 10 | 12 => continue,
-                // ACCESS_ALLOWED_ACE_TYPE
-                0 => {}
-                _ => return Ok(true),
-            }
-            if !inherited && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
-                continue;
-            }
-            let allowed = entry.cast::<ACCESS_ALLOWED_ACE>();
-            if (*allowed).Mask & rights != 0 {
-                let sid = sid_text((&raw mut (*allowed).SidStart).cast())?;
-                if !trusted(&sid) && !OWNER.contains(&&*sid) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn open_dir(path: &Path, access: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(access)
@@ -759,15 +452,7 @@ fn open_dir(path: &Path, access: u32) -> io::Result<File> {
         .open(path)
 }
 
-/// Whether other users can change an open file.
-pub fn file_exposed(file: &File) -> io::Result<bool> {
-    others_have(file, CHANGE, true)
-}
-
-/// Whether other users can change a directory or the files that will be created in it.
-pub fn dir_exposed(path: &Path) -> io::Result<bool> {
-    others_have(&open_dir(path, READ_CONTROL)?, CHANGE, true)
-}
+pub use zunder_platform::access::{dir_exposed, file_exposed};
 
 /// Whether this user owns the open file and no other user can change it.
 pub fn is_own_file(file: &File) -> io::Result<bool> {
@@ -795,17 +480,14 @@ pub fn restrict_dir(_path: &Path) -> io::Result<()> {
 pub fn private_dir(path: &Path) -> Result<PathBuf> {
     let dir = canonicalize(path)?;
     for (depth, ancestor) in dir.ancestors().enumerate() {
-        // Everyone may create folders on a drive. That does not touch the existing ones.
-        let exposed = if depth == 0 {
-            dir_exposed(ancestor)
-        } else {
-            open_dir(ancestor, READ_CONTROL).and_then(|dir| others_have(&dir, REPLACE, false))
-        };
-        if exposed.with_context(|| format!("Cannot check access to {}", ancestor.display()))? {
-            bail!(
-                "Directory {} is writable by other users",
-                ancestor.display()
-            );
+        if let Err(error) = zunder_platform::access::directory(ancestor, depth == 0) {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                bail!(
+                    "Directory {} is writable by other users",
+                    ancestor.display()
+                );
+            }
+            return Err(error.into());
         }
     }
     Ok(dir)

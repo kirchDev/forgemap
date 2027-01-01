@@ -72,31 +72,7 @@ impl Version {
 /// manager's argument and in the cache, where `latest`, a path or an npm
 /// alias such as `npm:other@1.0.0` must never arrive.
 pub fn release_version(text: &str) -> Option<&str> {
-    let numeric = |id: &str| {
-        !id.is_empty()
-            && id.bytes().all(|b| b.is_ascii_digit())
-            && (id == "0" || !id.starts_with('0'))
-            && id.parse::<u64>().is_ok()
-    };
-    let (core, pre) = match text.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (text, None),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 || !parts.iter().all(|p| numeric(p)) {
-        return None;
-    }
-    if let Some(pre) = pre {
-        let valid = |id: &str| {
-            !id.is_empty()
-                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && (!id.bytes().all(|b| b.is_ascii_digit()) || numeric(id))
-        };
-        if !pre.split('.').all(valid) {
-            return None;
-        }
-    }
-    Some(text)
+    text.parse::<zunder::update::Version>().ok().map(|_| text)
 }
 
 fn compare_pre(a: &[String], b: &[String]) -> Ordering {

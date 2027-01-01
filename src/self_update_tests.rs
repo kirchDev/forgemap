@@ -45,16 +45,26 @@ fn installed_cli() {
     let Ok(args) = std::env::var(ARGS_VAR) else {
         return;
     };
-    let matches = crate::cli::command().get_matches_from(
+    if let Some((crate::update_check::WORKER, ticket)) = args.split_once(' ') {
+        crate::update_check::refresh(ticket);
+        return;
+    }
+    let _ = crate::cli::app(|matches, globals| {
+        crate::output::configure(&matches, globals);
+        let code = crate::self_update::run(matches.subcommand().unwrap().1).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            1
+        });
+        std::process::exit(code);
+    })
+    .run_from(
         ["forgemap", "self-update"]
             .into_iter()
             .chain(args.split(' ')),
+        std::io::stdout(),
+        std::io::stderr(),
     );
-    let code = crate::self_update::run(matches.subcommand().unwrap().1).unwrap_or_else(|e| {
-        eprintln!("{e:#}");
-        1
-    });
-    std::process::exit(code);
+    panic!("invalid self-update fixture arguments");
 }
 
 enum Reply {
@@ -477,6 +487,13 @@ fn a_valid_release_replaces_the_standalone_binary() {
     let output = fixture.run("--yes", &server, &release.key);
 
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("verified install.sh"));
+    assert!(
+        !fixture
+            .binary
+            .with_file_name(format!(".{PROGRAM}.receipt"))
+            .exists()
+    );
     assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
     #[cfg(unix)]
     assert_eq!(fs::metadata(&fixture.binary).unwrap().mode() & 0o777, 0o755);
@@ -501,6 +518,103 @@ fn a_valid_release_replaces_the_standalone_binary() {
         assert!(fs::read(&old).unwrap() == original);
         assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
     }
+}
+
+#[test]
+fn a_background_refresh_consumes_one_fresh_claim_even_if_offline() {
+    let fixture = Fixture::standalone();
+    fixture.dir(".cache/forgemap");
+    let dir = fixture.root.join(".cache/forgemap");
+    let marker = dir.join("update-check.attempt");
+    let cache = dir.join("update-check.json");
+    let release = Release::new();
+    let (server, requests) = serve(release.publish());
+    let refresh = |server: &str, ticket: &str| {
+        let args = format!("{} {ticket}", crate::update_check::WORKER);
+        let output = fixture.run(&args, server, &release.key);
+        assert!(output.status.success(), "{}", stderr(&output));
+    };
+
+    fs::write(&marker, "expired").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&marker)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(60))
+        .unwrap();
+    refresh(&server, "expired");
+    fs::write(&marker, "new").unwrap();
+    refresh(&server, "old");
+    assert!(requests.lock().unwrap().paths.is_empty());
+    assert!(!cache.exists());
+    assert_eq!(fs::read(&marker).unwrap(), b"new");
+
+    refresh(&server, "new");
+    refresh(&server, "new");
+    assert_eq!(requests.lock().unwrap().paths, ["/releases/latest"]);
+    let saved = fs::read(&cache).unwrap();
+    let data: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(data["source"], "github");
+    assert_eq!(data["latest"], LATEST);
+
+    let (offline, attempts) = serve(HashMap::from([(
+        "/releases/latest".into(),
+        Reply::Status(503),
+    )]));
+    fs::write(&marker, "offline").unwrap();
+    refresh(&offline, "offline");
+    refresh(&offline, "offline");
+    assert_eq!(attempts.lock().unwrap().paths, ["/releases/latest"]);
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    assert!(fs::read(&marker).unwrap().is_empty());
+}
+
+#[test]
+fn competing_updates_fail_before_lookup() {
+    let fixture = Fixture::standalone();
+    let dir = fixture.binary.parent().unwrap();
+    let lock = platform::lock_target(dir).unwrap();
+    lock.lock().unwrap();
+    let release = Release::new();
+    let (server, requests) = serve(release.publish());
+    let output = fixture.run("--yes", &server, &release.key);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("Another update is in progress"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(requests.lock().unwrap().paths.is_empty());
+    drop(lock);
+    fixture.assert_untouched("busy");
+}
+
+#[test]
+fn an_untrusted_receipt_cannot_fall_back_to_the_legacy_directory() {
+    let fixture = Fixture::standalone();
+    let receipt = fixture.binary.with_file_name(format!(".{PROGRAM}.receipt"));
+    fs::write(&receipt, b"stale").unwrap();
+    let release = Release::new();
+    let (server, requests) = serve(release.publish());
+    let output = fixture.run("--yes", &server, &release.key);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(requests.lock().unwrap().paths.is_empty());
+    assert_eq!(fs::read(&receipt).unwrap(), b"stale");
+    fs::remove_file(receipt).unwrap();
+    fixture.assert_untouched("conflicting receipt");
+}
+
+#[test]
+fn manager_ownership_conflicts_with_a_standalone_record() {
+    let fixture = Fixture::new(".cargo/bin/forgemap");
+    let receipt = fixture.binary.with_file_name(format!(".{PROGRAM}.receipt"));
+    fs::write(&receipt, b"record").unwrap();
+    let release = Release::new();
+    let (server, _) = serve(release.publish());
+    let found = report(&fixture.run("--json", &server, &release.key));
+    assert_eq!(found["install"]["kind"], "cargo");
+    assert!(found["blocked"].as_str().unwrap().contains("Conflicting"));
+    assert_eq!(fs::read(&receipt).unwrap(), b"record");
 }
 
 #[test]

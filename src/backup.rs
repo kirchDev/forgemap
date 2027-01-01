@@ -281,7 +281,9 @@ pub fn restore(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
         .collect();
     let yes = flag(a, "yes");
     ensure!(
-        yes || missing.is_empty() || (io::stdin().is_terminal() && io::stderr().is_terminal()),
+        yes || missing.is_empty()
+            || ((crate::output::input_allowed() && io::stdin().is_terminal())
+                && io::stderr().is_terminal()),
         "Refusing to clone without --yes: nobody to confirm."
     );
     let confirmed = discovery::choose(&missing, &HashSet::new(), true, yes)?;

@@ -34,7 +34,7 @@ runs:
           "binaries":[{0},{1},{3}],"coverage":[{0},{1},{2}],"coverage-report":[{0},{1},{2}],
           "site":[{1},{2},{4}],"delivery":[{0},{2},{3},{4}]}}',
           '"AGENTS.md","CONTRIBUTING.md","README.md","apps/www/","docs/",
-          "forgemap.schema.json",".github/workflows/site.yml"',
+          ".github/workflows/site.yml"',
           '"scripts/release/",".github/workflows/release.yml"',
           '".github/workflows/binaries.yml"',
           '"package.json","pnpm-lock.yaml"',
