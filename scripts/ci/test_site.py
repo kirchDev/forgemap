@@ -54,6 +54,20 @@ class ReleaseLines(unittest.TestCase):
             self.assertEqual(sources(event), ["releases"])
 
 
+class TimeLimit(unittest.TestCase):
+    def test_a_page_that_never_ends_stops_the_build_before_its_job(self):
+        """A step at its limit fails like any other. A job at its limit would have held a pull request for 30 minutes."""
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        job = re.search(r"\n    timeout-minutes: \$\{\{ (.+?) \}\}\n", workflow)[1]
+        step = re.search(r"- name: Generate the pages\n(?: {8}.*\n)+", workflow)[0]
+        self.assertRegex(step, r"(?m)^ {8}timeout-minutes: \d+$")
+        limit = int(re.search(r"(?m)^ {8}timeout-minutes: (\d+)$", step)[1])
+        slowest = 235  # seconds, for the whole site in December 2026
+        self.assertGreaterEqual(60 * limit, 2 * slowest)
+        for release in "", "v1.2.3":
+            self.assertLess(limit, evaluate(job, {"inputs.build-for": release}) - 1, "The other steps need a minute")
+
+
 class CardCache(unittest.TestCase):
     """A stored social card must look like the one that a build would draw."""
 

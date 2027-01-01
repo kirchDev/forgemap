@@ -44,13 +44,24 @@ def check():
         sys.exit(f"Only the pinned {version}-{HOST} may build, but {path} is active:\n{compiler}")
 
 
+def rustup(*command):
+    """Replace a connection after ten silent seconds, but only in the first of two tries.
+
+    Otherwise a connection that never opens holds rustup until the system gives up, and macOS
+    takes 75 seconds for that. The second try has the patience of the job or of rustup itself.
+    """
+    hasty = {**os.environ, "RUSTUP_DOWNLOAD_TIMEOUT": "10"}
+    if subprocess.run(["rustup", *command], env=hasty).returncode:
+        subprocess.run(["rustup", *command], check=True)
+
+
 def install():
     try:
         pinned()
-        subprocess.run(["rustup", "toolchain", "install", "--no-self-update"], check=True)
+        rustup("toolchain", "install", "--no-self-update")
         target = os.environ.get("TARGET", HOST)
         if target != HOST:
-            subprocess.run(["rustup", "target", "add", target], check=True)
+            rustup("target", "add", target)
     finally:
         READY.touch()
     check()
