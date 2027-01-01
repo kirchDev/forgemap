@@ -187,6 +187,8 @@ jobs:
         working-directory: apps/www
         env:
           DOCS_SOURCE: ${{ matrix.source }}
+          # Without this, duxt renders the pages with a single thread.
+          DUXT_PRERENDER_WORKERS: 2
           FORGEMAP_OG_CACHE: 'true'
           LINE: ${{ steps.cards.outputs.line }}
         run: |
