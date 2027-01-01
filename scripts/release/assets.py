@@ -249,5 +249,3 @@ if __name__ == "__main__":
         "attest": lambda: parallel(ARCHIVES.values(), verify_attestation),
         "publish": publish,
     }[sys.argv[1]]()
-
-# lab
