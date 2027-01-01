@@ -1,8 +1,8 @@
 """uebernahme.py paket | satz | gleich | haengt | klein N | teil N | voll N   Labor fuer den Wechsel auf das neue duxt. Liest Caches nur, veroeffentlicht nichts.
 
 A = heutiger Stand mit duxt 0.31.0. B = derselbe Stand mit dem neuen duxt und zwei Render-Threads. Jeder Bau beginnt ohne Zwischenstaende, wie in der CI.
-haengt = B mit einer Seite, die auf etwas wartet, das nie kommt. Der Bau muss von selbst rot enden und die Seite nennen."""
-import base64, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
+haengt = B mit einer Seite, die auf etwas wartet, das nie kommt. Der Bau muss 60 bis 180 s nach ihrem Beginn von selbst rot enden und sie nennen."""
+import base64, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 
 STAND = "334d5b0a1ecbf69ad4e06832f1693e455bab1784"  # dev
@@ -12,6 +12,7 @@ HIER = Path(__file__).resolve().parent
 TEMP = Path(os.environ["RUNNER_TEMP"])
 PAKET, SAETZE = TEMP / "paket/duxt.tar", {"alt": TEMP / "satz-alt", "neu": TEMP / "satz-neu"}
 CACHE = Path("apps/www/node_modules/.cache/nuxt-seo/og-image")
+HOECHSTENS = 180  # Sekunden vom Beginn der haengenden Seite bis zum Ende des Baus. Der Patch zaehlt gut 60 s ab der letzten Arbeit des Threads.
 
 
 def sh(*befehl, **mehr):
@@ -113,17 +114,25 @@ elif aufgabe == "haengt":
     neu, seite = einrichten("neu", STAND, True), "/getting-started/installation"
     shutil.copy(HIER / "lab-block.server.ts", neu / "apps/www/app/plugins")
     shutil.copytree(SAETZE["neu"], neu / CACHE)
-    start, zeilen = time.monotonic(), []
-    kind = subprocess.Popen(["pnpm", "generate"], cwd=neu / "apps/www", text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    start, beginn, gemeldet, wecker = time.monotonic(), None, None, None
+    kind = subprocess.Popen(["pnpm", "generate"], cwd=neu / "apps/www", text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
                             env={**os.environ, "DOCS_SOURCE": "checkout", "FORGEMAP_OG_CACHE": "true", "DUXT_PRERENDER_WORKERS": "2", "LAB_BLOCK": seite})
     for z in kind.stdout:
-        zeilen.append((time.monotonic() - start, z.rstrip()))
-        print(f"{zeilen[-1][0]:6.1f} {z}", end="", flush=True)
+        jetzt = time.monotonic() - start
+        print(f"{jetzt:6.1f} {z}", end="", flush=True)
+        if z.startswith("LAB ") and z.rstrip().endswith(f"{seite} starts"):
+            beginn = jetzt
+            # Endet der Bau nicht von selbst, beendet ihn dieser Wecker. Der Code ist dann negativ und der Job rot.
+            wecker = threading.Timer(HOECHSTENS, lambda: os.killpg(kind.pid, signal.SIGKILL))
+            wecker.start()
+        if f"it waited for something that never came) while it rendered {seite}" in z:
+            gemeldet = gemeldet or jetzt
     ende = kind.wait()
-    beginn = next((t for t, z in zeilen if z.startswith("LAB ") and z.endswith(f"{seite} starts")), None)
-    gemeldet = next((t for t, z in zeilen if f"it waited for something that never came) while it rendered {seite}" in z), None)
-    print("HAENGT", json.dumps({"code": ende, "beginn": beginn, "gemeldet": gemeldet, "dauer": time.monotonic() - start}), flush=True)
-    sys.exit(not (ende and beginn and gemeldet and gemeldet - beginn > 60))
+    if wecker:
+        wecker.cancel()
+    gruen = ende > 0 and None not in (beginn, gemeldet) and 60 < gemeldet - beginn < HOECHSTENS
+    print("HAENGT", json.dumps({"code": ende, "beginn": beginn, "gemeldet": gemeldet, "dauer": time.monotonic() - start, "gruen": gruen}), flush=True)
+    sys.exit(not gruen)
 else:
     nummer = int(sys.argv[2])
     quelle = {"klein": "checkout", "teil": f"releases {nummer % 4 + 1}/4", "voll": "releases"}[aufgabe]

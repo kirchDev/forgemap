@@ -2,7 +2,8 @@
 
 ORDNER enthaelt je Job ein Protokoll mit ERGEBNIS-Zeilen. Die Ausgabe enthaelt alle Werte als CSV. Aus dieser CSV laesst sich dieselbe Auswertung wiederholen.
 A = heute mit duxt 0.31.0, B = neues duxt und zwei Threads. Jede Variante baut je Runner zweimal, in gespiegelter Folge. Ein Paar ist das Mittel je Runner.
-p90 = Wert auf Rang ceil(0,9 n). Rot bei fehlenden oder doppelten Bauten, bei einer roten Seitenpruefung und bei falscher Kartenzahl."""
+p90 = Wert auf Rang ceil(0,9 n). Rot bei fehlenden oder doppelten Bauten, bei einer roten Seitenpruefung und bei falscher Kartenzahl.
+Aus einem ORDNER kommt dazu die Negativkontrolle `haengt`. Sie zaehlt nicht als Bau und muss genau einmal gruen sein."""
 import csv, io, json, math, re, statistics, sys
 from collections import Counter
 from pathlib import Path
@@ -58,7 +59,11 @@ for z in zeilen:
     if z["aufgabe"] in ("satz", "gleich"):
         print(f"{z['aufgabe']} {z['variante']}, {z['quelle']}: {z['sekunden']} s, {z['karten_vorher']} Karten vorher, {z['karten_neu']} neu, {z['routen']} Seiten")
 if Path(sys.argv[1]).is_dir():
-    for text in (p.read_text(encoding="utf-8", errors="replace") for p in sorted(Path(sys.argv[1]).rglob("*")) if p.is_file()):
+    texte = [p.read_text(encoding="utf-8", errors="replace") for p in sorted(Path(sys.argv[1]).rglob("*")) if p.is_file()]
+    haengt = [json.loads(z) for text in texte for z in re.findall(r"HAENGT (\{.*\})", text)]
+    if [h["gruen"] for h in haengt] != [True]:
+        fehler.append(f"haengt: genau ein gruenes Ergebnis erwartet, gefunden {haengt}")
+    for text in texte:
         for z in re.findall(r"(?:PAKET|INTEGRITAET|DUXT im Baum|HAENGT) .*", text):
             print(z)
         if "SEITEN alt gegen neu" in text:
