@@ -5,8 +5,9 @@ none       nichts
 offline    der Server fuer Rust ist nicht erreichbar
 cut        jeder Download des Compilers bricht nach 3 MB ab
 cut-once   nur der erste bricht ab
+cut-target jeder Download des zusaetzlichen Ziels bricht ab, der Compiler selbst kommt an
 killed     rustup wird mitten in der Installation hart beendet
-other-pin  im Job ist ein anderes Rust aktiv als das gepinnte
+other-pin  im Job ist ein anderes Rust aktiv als das gepinnte (1.99.0; im ersten Lauf stable, das im Mac-Image aber selbst 1.100.1 ist)
 inexact    rust-toolchain.toml nennt keine genaue Version"""
 import os, re, subprocess, sys, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +19,7 @@ gekuerzt = set()
 
 
 class Spiegel(BaseHTTPRequestHandler):
-    immer = True
+    immer = True; anfang = "rustc-"
 
     def do_GET(self):
         kopf = {k: v for k, v in self.headers.items() if k.lower() == "range"}
@@ -32,7 +33,7 @@ class Spiegel(BaseHTTPRequestHandler):
                 if antwort.headers[name]: self.send_header(name, antwort.headers[name])
             self.end_headers()
             datei = self.path.rsplit("/", 1)[-1]
-            kaputt = datei.startswith("rustc-") and (self.immer or datei not in gekuerzt)
+            kaputt = datei.startswith(self.anfang) and (self.immer or datei not in gekuerzt)
             rest = 3_000_000 if kaputt else float("inf")
             while rest > 0 and (block := antwort.read(int(min(65536, rest)))):
                 self.wfile.write(block); rest -= len(block)
@@ -54,10 +55,10 @@ def neben(*argumente):
 def main(fall):
     print("LAB case", fall, flush=True)
     if fall == "offline": umgebung("RUSTUP_DIST_SERVER", "http://127.0.0.1:9")
-    elif fall in ("cut", "cut-once"):
+    elif fall in ("cut", "cut-once", "cut-target"):
         neben("--mirror", fall); time.sleep(1); umgebung("RUSTUP_DIST_SERVER", f"http://127.0.0.1:{PORT}")
     elif fall == "killed": neben("--kill")
-    elif fall == "other-pin": umgebung("RUSTUP_TOOLCHAIN", "stable")
+    elif fall == "other-pin": umgebung("RUSTUP_TOOLCHAIN", "1.99.0")
     elif fall == "inexact":
         datei = Path("rust-toolchain.toml"); text = datei.read_text(); neu = re.sub(r'channel = "(\d+\.\d+)\.\d+"', r'channel = "\1"', text)
         assert neu != text; datei.write_text(neu); print("LAB", neu)
@@ -79,6 +80,6 @@ def toeten():
 
 if __name__ == "__main__":
     if sys.argv[1] == "--mirror":
-        Spiegel.immer = sys.argv[2] == "cut"; ThreadingHTTPServer(("127.0.0.1", PORT), Spiegel).serve_forever()
+        Spiegel.immer = sys.argv[2] != "cut-once"; Spiegel.anfang = "rust-std-1.100.1-x86_64-apple-darwin" if sys.argv[2] == "cut-target" else "rustc-"; ThreadingHTTPServer(("127.0.0.1", PORT), Spiegel).serve_forever()
     elif sys.argv[1] == "--kill": toeten()
     else: main(sys.argv[1])
