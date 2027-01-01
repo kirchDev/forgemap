@@ -185,13 +185,48 @@ jobs:
         if: fromJSON(steps.plan.outputs.jobs).windows-build
         background: true
         run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        id: crates
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: &crate-sources |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: fromJSON(steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
           cmd-format: python scripts/ci/background-rust.py {0}
-      - wait: rust
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
       - name: Compile the CLI, integration tests and fixture launcher once
         id: build
         if: fromJSON(steps.plan.outputs.jobs).windows-build
@@ -207,6 +242,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 1
+      # Only a push to dev or main, where no groups wait for it.
+      - name: Save the crate sources
+        if: github.event_name == 'push' && steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *crate-sources
+          key: ${{ steps.crates.outputs.key }}
 
   windows:
     name: Windows fixtures (${{ matrix.shard }})
