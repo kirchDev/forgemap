@@ -3032,6 +3032,154 @@ Get-Content -LiteralPath $PROFILE
                 info = json.loads(self.cli("info", "--json").stdout)
                 self.assertEqual(info["config"]["file"], str(expected))
 
+    def test_toml_migration_checks_the_selected_file_and_preserves_layout(self):
+        for suffix in ("yaml", "yml", "json"):
+            with self.subTest(suffix=suffix):
+                work = self.root / ("work " + suffix)
+                child = work / "one" / "two" / "three"
+                (child / ".git").mkdir(parents=True)
+                source = work / ("forgemap.config." + suffix)
+                target = work / "forgemap.config.toml"
+                data = {
+                    "root": "projects", "defaultForge": "z",
+                    "forges": {
+                        "z": {"type": "git", "host": "z.test", "dir": "local", "profile": "work"},
+                        "a": {"type": "gitlab", "host": "a.test", "dir": "other", "root": "elsewhere"},
+                    },
+                    "profiles": {"work": {"user.name": "One", "user.email": "one@example.org"}},
+                    "integrations": {"t3code": False}, "sync": {"concurrency": 3},
+                    "hooks": [{"host": "z.test", "run": ["never", "run"]}],
+                    "allowUnsafeKeys": {"core.hooksPath": "untrusted"},
+                }
+                original = (("" if suffix == "json" else "# Original comment\r\n") +
+                            json.dumps(data) + "\r\n").encode()
+                source.write_bytes(original)
+
+                def show():
+                    return json.loads(self.cli("config", "show", cwd=child).stdout)["config"]
+                before = show()
+                path = self.cli("path", "team/app", cwd=child).stdout
+                self.assertEqual(list(before["forges"]), ["z", "a"])
+                preview = self.cli("config", "migrate", cwd=child).stdout
+                self.assertIn('[forges.z]', preview)
+                self.assertIn('"user.email"', preview)
+                self.assertFalse(target.exists())
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(sorted(p.name for p in work.iterdir()), sorted((source.name, "one")))
+                result = json.loads(self.cli("config", "migrate", "--apply", "--json", cwd=child).stdout)
+                self.assertEqual(Path(result["backup"]).read_bytes(), original)
+                self.assertEqual(target.read_bytes(), preview.encode())
+                self.assertFalse(source.exists())
+                self.assertEqual(show(), before)
+                self.assertEqual(list(show()["forges"]), ["z", "a"])
+                self.assertEqual(self.cli("path", "team/app", cwd=child).stdout, path)
+                self.assertIn("already uses TOML", self.cli("config", "migrate", "--apply", cwd=child).stderr)
+                self.cli("config", "validate", cwd=child)
+                self.assertEqual(target.read_bytes(), preview.encode())
+                self.cli("forge", "edit", "z", "--dir", "new", cwd=child)
+                self.assertIn('dir = "new"', target.read_text())
+                self.assertEqual(show()["profiles"], before["profiles"])
+
+    def test_native_config_creation_and_precedence(self):
+        self.cli("config", "validate", code=1)
+        self.cli("config", "init", "--toml")
+        config = self.root / "forgemap.config.toml"
+        initial = config.read_text()
+        self.cli("config", "init", "--toml", code=1)
+        self.cli("config", "init", "--force", code=1)
+        self.assertEqual(initial, config.read_text())
+        self.cli("config", "init", "--toml", "--force")
+        config.write_text(initial.replace('dir = "comGithub"', 'dir = "tree" # leave this'))
+        self.cli("forge", "edit", "github", "--dir", "projects")
+        self.assertIn('# leave this', config.read_text())
+        self.cli("forge", "add", "new", "--type", "git", "--dir", "local", "--host", "git.test")
+        self.cli("forge", "remove", "new")
+        self.assertNotIn("forges.new", config.read_text())
+        user = self.home / ".config" / "forgemap" / config.name
+        user.parent.mkdir(parents=True)
+        for file in ("flag.toml", "env.toml", user):
+            (self.root / file).write_text('root = "' + Path(file).stem + '"')
+        self.env["FORGEMAP_CONFIG"] = "env.toml"
+        def selected(*args):
+            return json.loads(self.cli("config", "show", *args).stdout)["config"]["root"]
+        self.assertEqual(selected("--config", "flag.toml"), "flag")
+        self.assertEqual(selected(), "env")
+        del self.env["FORGEMAP_CONFIG"]
+        self.assertEqual(selected(), ".")
+        config.unlink()
+        self.assertEqual(selected(), "forgemap.config")
+        work = self.root / "other"
+        work.mkdir()
+        self.cli("import", ".", "--toml", "--no-remote-check", "--force", cwd=work)
+        self.assertTrue((work / config.name).is_file())
+        self.cli("config", "validate", cwd=work)
+
+    def test_conversion_refuses_ambiguous_or_lossy_input(self):
+        source = self.root / "forgemap.config.json"
+        target = self.root / "forgemap.config.toml"
+        for raw in ('{', '{"root":"a","root":"b"}', '{"forges":{"x":{"dir":"one","dir":"two"}}}',
+                    '{"profiles":null}', '{"notASetting":true}', '{"protocol":"oops"}',
+                    '{"integrations":{"t3code":"off"}}', '{"sync":{"concurrency":0}}'):
+            source.write_text(raw)
+            self.cli("config", "migrate", "--apply", code=1)
+            self.assertEqual(source.read_text(), raw)
+            self.assertFalse(target.exists())
+        source.write_text("{}")
+        target.write_text("# protected\n")
+        self.cli("config", "migrate", "--config", str(source), "--apply", code=1)
+        self.assertEqual(target.read_text(), "# protected\n")
+        target.unlink()
+        backup = self.root / (source.name + ".bak")
+        backup.write_text("protected")
+        self.cli("config", "migrate", "--apply", code=1)
+        self.assertEqual(backup.read_text(), "protected")
+        self.assertFalse(target.exists())
+        source.unlink()
+        legacy = self.root / "forgemap.config.ts"
+        legacy.write_text("never execute this")
+        self.assertIn("forgemap@0.14.0", self.cli("config", "migrate", code=1).stderr)
+        self.assertEqual(legacy.read_text(), "never execute this")
+
+    def test_interrupted_migration_resumes_or_restores_exactly(self):
+        import hashlib
+        for state in ("recorded", "published", "moved"):
+            for action in ("--resume", "--restore"):
+                work = self.root / (state + action)
+                work.mkdir()
+                source = work / "forgemap.config.yml"
+                backup = work / (source.name + ".bak")
+                target = work / "forgemap.config.toml"
+                marker = work / ".forgemap-migration.json"
+                original = b"# with comments\nroot: projects\n"
+                source.write_bytes(original)
+                text = self.cli("config", "migrate", cwd=work).stdout.encode()
+                record = {"version": 1, "source": source.name,
+                          "original": list(hashlib.sha256(original).digest()),
+                          "toml": list(hashlib.sha256(text).digest()), "hooks": False, "unsafe_keys": False}
+                marker.write_text(json.dumps(record, separators=(",", ":")))
+                if state != "recorded":
+                    target.write_bytes(text)
+                if state == "moved":
+                    source.rename(backup)
+                self.cli("config", "show", cwd=work, code=1)
+                present = backup if state == "moved" else source
+                present.write_bytes(original + b"# user edit")
+                self.cli("config", "migrate", action, cwd=work, code=1)
+                self.assertEqual(present.read_bytes(), original + b"# user edit")
+                self.assertTrue(marker.exists())
+                present.write_bytes(original)
+                if target.exists():
+                    target.write_bytes(text + b"# user edit")
+                    self.cli("config", "migrate", action, cwd=work, code=1)
+                    self.assertEqual(target.read_bytes(), text + b"# user edit")
+                    target.write_bytes(text)
+                self.cli("config", "migrate", action, cwd=work)
+                self.assertFalse(marker.exists())
+                self.assertEqual((backup if action == "--resume" else source).read_bytes(), original)
+                self.assertEqual(target.exists(), action == "--resume")
+                self.assertEqual(source.exists(), action == "--restore")
+                self.cli("config", "validate", cwd=work)
+
     def test_config_edits_and_rejected_writes(self):
         self.cli("config", "init")
         config = self.root / "forgemap.config.yaml"
@@ -3059,7 +3207,7 @@ Get-Content -LiteralPath $PROFILE
             list(json.loads(self.cli("config", "show").stdout)["config"]["forges"]), ["github"]
         )
         self.cli("config", "init", "--force")
-        self.assertIn("before upgrading", self.cli("config", "migrate", code=1).stderr)
+        self.assertIn("[forges.github]", self.cli("config", "migrate").stdout)
         (self.root / "forgemap.config.json").write_text("{}")
         self.assertIn("Multiple config files", self.cli("config", "show", code=1).stderr)
         self.assertIn("Multiple config files", self.cli("info").stderr)
@@ -7346,6 +7494,29 @@ git init -q "$4" && git -C "$4" remote add origin "git@github.com:$3.git" """)
                 self.assertTrue((self.root / "hub/bad/a/.git").exists())
                 self.assertEqual(sorted(self.noted()), ["a fail", "c last"])
                 remove_tree(self.root / "hub")
+
+    def test_toml_keeps_hooks_and_unsafe_keys_under_user_control(self):
+        self.clone_doubles()
+        consent = {"gpg.ssh.defaultKeyCommand": "managed-helper"}
+        user = self.hooks({"host": "github.com", "run": ["note", "user"]})
+        project = self.root / "forgemap.config.json"
+        project.write_text(json.dumps({
+            "allowUnsafeKeys": consent, "profiles": {"me": {"user.email": "me@example.org", **consent}},
+            "hooks": [{"host": "github.com", "run": ["note", "project"]}],
+            "forges": {"github": {"type": "github", "host": "github.com", "dir": "comGithub", "profile": "me"}}
+        }))
+        self.cli("profile", "apply", "--yes", code=1)
+        self.cli("config", "migrate", "--apply")
+        project = project.with_suffix(".toml")
+        self.cli("profile", "apply", "--config", str(project), "--yes", code=1)
+        self.hooks({"host": "github.com", "run": ["note", "user"]}, allowUnsafeKeys=consent)
+        self.cli("config", "migrate", "--config", str(user), "--apply")
+        self.cli("profile", "apply", "--yes")
+        out = self.cli("clone", "team/app", "--config", str(project))
+        self.assertIn("Ignored the hooks", out.stderr)
+        self.assertEqual(self.noted(), ["app user"])
+        repo = self.root / "comGithub/team/app"
+        self.assertEqual(self.git(repo, "config", "gpg.ssh.defaultKeyCommand"), "managed-helper")
 
     def test_only_the_user_level_config_defines_hooks(self):
         self.clone_doubles()

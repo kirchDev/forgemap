@@ -2,109 +2,153 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "forgemap configuration",
   "type": "object",
-  "additionalProperties": false,
   "properties": {
-    "$schema": { "type": "string" },
-    "root": {
-      "type": "string",
-      "description": "Base directory for cloned repositories."
-    },
-    "defaultForge": {
-      "type": "string",
-      "description": "Forge alias used for unqualified slugs."
-    },
-    "protocol": { "$ref": "#/$defs/protocol" },
-    "worktrees": { "$ref": "#/$defs/worktrees" },
-    "integrations": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "t3code": {
-          "enum": ["auto", true, false],
-          "default": "auto",
-          "description": "Register checkouts with local T3 Code and try to remove empty projects on delete and cleanup. Use true to warn when unavailable or false to disable all T3 calls."
-        }
-      }
-    },
-    "sync": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "concurrency": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Default number of parallel sync workers (default: 4)."
-        }
-      }
-    },
     "profiles": {
       "type": "object",
-      "propertyNames": { "pattern": "^[a-zA-Z0-9._-]+$" },
-      "additionalProperties": { "$ref": "#/$defs/profile" }
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        }
+      },
+      "propertyNames": {
+        "pattern": "^[a-zA-Z0-9._-]+$"
+      }
     },
     "allowUnsafeKeys": {
-      "$ref": "#/$defs/profile",
-      "description": "Exact Git key and value pairs authorized in the user-level forgemap config."
+      "description": "Exact Git key and value pairs authorized in the user-level config.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
     },
     "hooks": {
+      "description": "Programs to run in new checkouts in this order. Only the user-level file can authorize them.",
       "type": "array",
-      "items": { "$ref": "#/$defs/hook" },
-      "description": "Programs to run in new checkouts, in this order. Only read from the user-level forgemap config."
+      "items": {
+        "$ref": "#/$defs/Hook"
+      }
+    },
+    "worktrees": {
+      "$ref": "#/$defs/Worktrees"
+    },
+    "sync": {
+      "$ref": "#/$defs/SyncConfig"
+    },
+    "integrations": {
+      "$ref": "#/$defs/Integrations"
+    },
+    "root": {
+      "description": "Base directory for cloned repositories.",
+      "type": "string",
+      "default": "."
+    },
+    "defaultForge": {
+      "description": "Forge alias used for unqualified slugs.",
+      "type": "string",
+      "default": "github"
     },
     "forges": {
       "type": "object",
-      "additionalProperties": { "$ref": "#/$defs/forge" }
-    }
-  },
-  "$defs": {
-    "profile": {
-      "type": "object",
-      "additionalProperties": { "type": "string" }
-    },
-    "protocol": { "enum": ["ssh", "https"] },
-    "worktrees": {
-      "type": "object",
-      "required": ["dir"],
-      "additionalProperties": false,
-      "properties": { "dir": { "type": "string", "minLength": 1 } }
-    },
-    "hook": {
-      "type": "object",
-      "required": ["host", "run"],
-      "additionalProperties": false,
-      "properties": {
-        "host": {
-          "type": "string",
-          "pattern": "^[^/@]+$",
-          "description": "Real host of origin, not a forge or SSH alias."
-        },
-        "namespace": {
-          "type": "string",
-          "pattern": "^[^/]+(/[^/]+)*$",
-          "description": "Limit the hook to this owner or group path and everything below it."
-        },
-        "run": {
-          "type": "array",
-          "items": { "type": "string" },
-          "minItems": 1,
-          "description": "Program and its arguments, run without a shell in the new checkout."
+      "additionalProperties": {
+        "$ref": "#/$defs/Forge"
+      },
+      "default": {
+        "github": {
+          "type": "github",
+          "host": "github.com",
+          "dir": "comGithub"
         }
       }
     },
-    "namespace": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "worktrees": { "$ref": "#/$defs/worktrees" },
-        "profile": { "type": "string" }
-      }
+    "protocol": {
+      "type": "string",
+      "enum": ["ssh", "https"]
     },
-    "forge": {
+    "$schema": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Hook": {
+      "description": "A program to run in every new checkout from this host. A misspelled `namespace`\nmust not widen the hook to the whole host, so unknown keys are errors.",
       "type": "object",
-      "required": ["type", "host", "dir"],
-      "additionalProperties": false,
       "properties": {
+        "host": {
+          "description": "Real host of origin, not a forge or SSH alias.",
+          "type": "string",
+          "pattern": "^[^/@]+$"
+        },
+        "namespace": {
+          "description": "Limit the hook to this owner or group path and everything below it.",
+          "type": "string",
+          "pattern": "^[^/]+(/[^/]+)*$"
+        },
+        "run": {
+          "description": "Program and its arguments, run without a shell in the new checkout.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": ["host", "run"]
+    },
+    "Worktrees": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["dir"],
+      "additionalProperties": false
+    },
+    "SyncConfig": {
+      "type": "object",
+      "properties": {
+        "concurrency": {
+          "description": "Default number of parallel sync workers (default: 4).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "Integrations": {
+      "type": "object",
+      "properties": {
+        "t3code": {
+          "description": "Register checkouts with local T3 Code. Use true to warn when unavailable or false to disable all T3 calls.",
+          "enum": ["auto", true, false],
+          "default": "auto"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Forge": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "worktrees": {
+          "$ref": "#/$defs/Worktrees"
+        },
+        "namespaces": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Namespace"
+          }
+        },
         "type": {
+          "description": "gitea needs Gitea 28 or newer and its CLI gt. codeberg is reserved for future use.",
+          "type": "string",
           "enum": [
             "github",
             "gitlab",
@@ -112,38 +156,55 @@
             "azure-devops",
             "gitea",
             "codeberg"
-          ],
-          "description": "gitea needs Gitea 28 or newer and its CLI gt. codeberg is reserved: use git for Codeberg, Forgejo and older Gitea servers."
+          ]
         },
-        "host": { "type": "string" },
-        "webBase": {
-          "type": "string",
-          "format": "uri",
-          "pattern": "^https://",
-          "description": "HTTPS base URL for opening a plain Git forge in a browser."
+        "host": {
+          "type": "string"
         },
         "aliases": {
+          "description": "Explicit SSH host aliases for this forge.",
           "type": "array",
           "items": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9._][a-zA-Z0-9._-]*$"
-          },
-          "description": "Explicit SSH host aliases for this forge."
+          }
         },
         "root": {
+          "description": "Overrides the global root for this forge.",
+          "type": "string"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "webBase": {
+          "description": "HTTPS base URL for opening a plain Git forge in a browser.",
           "type": "string",
-          "description": "Base directory for this forge. Overrides the global root."
+          "format": "uri",
+          "pattern": "^https://"
         },
-        "dir": { "type": "string" },
-        "profile": { "type": "string" },
-        "worktrees": { "$ref": "#/$defs/worktrees" },
-        "namespaces": {
-          "type": "object",
-          "additionalProperties": { "$ref": "#/$defs/namespace" }
+        "protocol": {
+          "type": "string",
+          "enum": ["ssh", "https"]
         },
-        "protocol": { "$ref": "#/$defs/protocol" },
-        "mirror": { "type": "boolean", "default": false }
-      }
+        "mirror": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": ["type", "host", "dir"],
+      "additionalProperties": false
+    },
+    "Namespace": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "worktrees": {
+          "$ref": "#/$defs/Worktrees"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

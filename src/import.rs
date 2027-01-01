@@ -418,7 +418,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         if out != root {
             cfg.root = root;
         }
-        config::save_derived(&cfg, &out, flag(a, "force"), true)?;
+        config::save_derived(&cfg, &out, flag(a, "force"), true, flag(a, "toml"))?;
     }
     let paths = repos.iter().map(|repo| {
         moved

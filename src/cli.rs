@@ -548,6 +548,8 @@ enum Operation {
     )]
     #[command(after_help = "Output format: pretty (default), json, or yaml")]
     Import {
+        #[arg(long, help = "Use TOML when creating a config")]
+        toml: bool,
         #[arg(
             value_name = "path",
             help = "Directory laid out as <server>/<owner>/<repo>"
@@ -1063,15 +1065,38 @@ enum ConfigCommand {
     Init {
         #[arg(
             long,
+            help = "Create forgemap.config.toml instead of the legacy YAML file"
+        )]
+        toml: bool,
+        #[arg(
+            long,
             value_name = "out",
             help = "Directory to write forgemap.config.yaml into"
         )]
         out: Option<PathBuf>,
-        #[arg(long, help = "Overwrite if forgemap.config.yaml already exists")]
+        #[arg(long, help = "Overwrite the selected config if it already exists")]
         force: bool,
     },
-    #[command(about = "Show how to migrate a trusted TS or JS config with forgemap v0.14.0")]
+    #[command(about = "Validate a selected config without changing it")]
+    Validate {
+        #[command(flatten)]
+        config_path: ConfigPath,
+    },
+    #[command(about = "Preview YAML or JSON as TOML, or show TS/JS migration guidance")]
     Migrate {
+        #[arg(long, conflicts_with_all = ["resume", "restore"], help = "Write TOML and move the original to a backup")]
+        apply: bool,
+        #[arg(
+            long,
+            conflicts_with = "restore",
+            help = "Finish a recorded, interrupted switch"
+        )]
+        resume: bool,
+        #[arg(
+            long,
+            help = "Restore the exact original from a recorded, interrupted switch"
+        )]
+        restore: bool,
         #[arg(long, value_name = "config", help = "Path to the config to migrate")]
         config: Option<PathBuf>,
     },
@@ -1171,6 +1196,7 @@ pub fn app<'a>(handler: impl FnOnce(ArgMatches, &Globals) -> Outcome + 'a) -> Ap
         "unfreeze",
         "validate",
         "config init",
+        "config validate",
         "config migrate",
         "config show",
         "forge add",
