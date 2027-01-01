@@ -184,9 +184,13 @@ jobs:
       - name: Generate the pages
         if: steps.source.outputs.commit != ''
         id: generate
+        # The slowest build took 4 minutes. A page that never ends must not hold the job.
+        timeout-minutes: 8
         working-directory: apps/www
         env:
           DOCS_SOURCE: ${{ matrix.source }}
+          # Without this, duxt renders the pages with a single thread.
+          DUXT_PRERENDER_WORKERS: 2
           FORGEMAP_OG_CACHE: 'true'
           LINE: ${{ steps.cards.outputs.line }}
         run: |
