@@ -1,13 +1,7 @@
 name: CI
-'on':
-  pull_request:
-    branches:
-      - lab/10wh2-kombi
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 cache-mode: read
@@ -16,127 +10,45 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
-  pairs:
-    name: Pairs (${{ matrix.runner }}, ${{ join(matrix.order, '') }})
-    if: ${{ !github.event.pull_request.draft }}
+  plan:
+    name: Plan checks
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      windows: ${{ steps.shards.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/plan
+        id: plan
+      - name: Inventory the long Windows suites
+        if: fromJSON(steps.plan.outputs.jobs).windows
+        id: inventory
+        run: python3 scripts/ci/windows-plan.py
+      - uses: kirchDev/workflows/.github/actions/plan-shards@96160be15e53d7f5866de236a9b82db12abc6e9a
+        if: fromJSON(steps.plan.outputs.jobs).windows
+        id: shards
+        with:
+          tests: ${{ steps.inventory.outputs.tests }}
+          timings: ${{ steps.inventory.outputs.timings }}
+          shards: 36
+      - name: Show the required jobs
+        env:
+          JOBS: ${{ steps.plan.outputs.jobs }}
+        run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
+  windows-build:
+    name: Build Windows fixtures
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    cache-mode: read
     runs-on: windows-2025
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: 1
-            order:
-              - A
-              - A
-              - B
-              - B
-              - A
-          - runner: 2
-            order:
-              - A
-              - B
-              - A
-              - A
-              - B
-          - runner: 3
-            order:
-              - B
-              - A
-              - B
-              - B
-              - A
-          - runner: 4
-            order:
-              - B
-              - B
-              - A
-              - A
-              - B
-          - runner: 5
-            order:
-              - A
-              - A
-              - B
-              - B
-              - A
-          - runner: 6
-            order:
-              - A
-              - B
-              - A
-              - A
-              - B
-          - runner: 7
-            order:
-              - B
-              - A
-              - B
-              - B
-              - A
-          - runner: 8
-            order:
-              - B
-              - B
-              - A
-              - A
-              - B
-          - runner: 9
-            order:
-              - A
-              - A
-              - B
-              - B
-              - A
-          - runner: 10
-            order:
-              - A
-              - B
-              - A
-              - A
-              - B
-          - runner: 11
-            order:
-              - B
-              - A
-              - B
-              - B
-              - A
-          - runner: 12
-            order:
-              - B
-              - B
-              - A
-              - A
-              - B
-          - runner: 13
-            order:
-              - A
-              - A
-              - B
-              - B
-              - A
-          - runner: 14
-            order:
-              - A
-              - B
-              - A
-              - A
-              - B
-          - runner: 15
-            order:
-              - B
-              - A
-              - B
-              - B
-              - A
-          - runner: 16
-            order:
-              - B
-              - B
-              - A
-              - A
-              - B
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Check out the revision
         shell: bash
@@ -157,24 +69,19 @@ jobs:
           # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
           # only the -sys crate can change that alias. Use the runner's work volume.
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
-      - name: Round 1, start clean
+      - name: Mark the start
         shell: bash
-        env:
-          V: ${{ matrix.order[0] }}
-          R: '1'
-        run: |-
-          rustup toolchain uninstall 1.100.1
-          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
-          sync
-          sleep 2
-          touch "$RUNNER_TEMP/round-start"
-          echo "LAB $V $R start"
-      - name: Round 1, Install Rust while the cache arrives
-        id: rust1
+        run: touch "$RUNNER_TEMP/round-start"
+      - uses: ./.github/actions/plan
+        id: plan
+      - name: Install Rust while the cache arrives
+        id: rust
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         background: true
         run: python scripts/ci/background-rust.py --install
-      - name: Round 1, Name the crate sources
-        id: crates1
+      - name: Name the crate sources
+        id: crates
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         shell: bash
         run: |
           # Unlike the whole file, the checksums stay the same in a release. Without
@@ -186,357 +93,87 @@ jobs:
           # Both restores unpack into this directory at the same time. When both
           # have to create it, one of them can fail.
           mkdir -p "$CARGO_HOME/registry/src"
-        if: matrix.order[0] == 'B'
-      - name: Round 1, Restore the crate sources while the cache arrives
-        id: sources1
-        if: steps.crates1.outputs.key
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
         background: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}\cargo\registry\src\*\*
             !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
-          key: ${{ steps.crates1.outputs.key }}
+          key: ${{ steps.crates.outputs.key }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         with:
           cache-bin: false
           shared-key: windows-tests
           cmd-format: python scripts/ci/background-rust.py {0}
       - wait:
-          - rust1
-          - sources1
-      - name: Round 1, Drop what a failed restore left
-        if: steps.crates1.outputs.key && steps.sources1.outputs.cache-hit != 'true'
+          - rust
+          - sources
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
         shell: bash
         run: |
           # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
           find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
-      - name: Round 1, Compile the CLI, integration tests and fixture launcher once
-        id: build1
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
+        if: fromJSON(steps.plan.outputs.jobs).windows-build
         env:
           CARGO_TERM_VERBOSE: 'true'
         run: python scripts/ci/windows-run.py --prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: upload1
+        id: upload
+        if: fromJSON(steps.plan.outputs.jobs).windows
         with:
-          name: lab-${{ matrix.runner }}-1
+          name: windows-fixtures-${{ github.run_attempt }}
           path: dist/windows-fixtures.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
           compression-level: 1
-      - name: Round 1, count
-        shell: bash
-        env:
-          V: ${{ matrix.order[0] }}
-          R: '1'
-        run: |-
-          cd "$CARGO_HOME/registry/src"
-          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
-          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
-      - name: Round 2, start clean
-        shell: bash
-        env:
-          V: ${{ matrix.order[1] }}
-          R: '2'
-        run: |-
-          rustup toolchain uninstall 1.100.1
-          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
-          sync
-          sleep 2
-          touch "$RUNNER_TEMP/round-start"
-          echo "LAB $V $R start"
-      - name: Round 2, Install Rust while the cache arrives
-        id: rust2
-        background: true
-        run: python scripts/ci/background-rust.py --install
-      - name: Round 2, Name the crate sources
-        id: crates2
-        shell: bash
-        run: |
-          # Unlike the whole file, the checksums stay the same in a release. Without
-          # them there is no key, and the steps below neither restore nor save.
-          if crates=$(grep '^checksum = ' Cargo.lock); then
-            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
-            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
-          fi
-          # Both restores unpack into this directory at the same time. When both
-          # have to create it, one of them can fail.
-          mkdir -p "$CARGO_HOME/registry/src"
-        if: matrix.order[1] == 'B'
-      - name: Round 2, Restore the crate sources while the cache arrives
-        id: sources2
-        if: steps.crates2.outputs.key
-        background: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: Save the crate sources
+        if: github.event_name == 'push' && steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}\cargo\registry\src\*\*
             !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
-          key: ${{ steps.crates2.outputs.key }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          cache-bin: false
-          shared-key: windows-tests
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait:
-          - rust2
-          - sources2
-      - name: Round 2, Drop what a failed restore left
-        if: steps.crates2.outputs.key && steps.sources2.outputs.cache-hit != 'true'
+          key: ${{ steps.crates.outputs.key }}
+      - name: Count
         shell: bash
-        run: |
-          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
-          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
-      - name: Round 2, Compile the CLI, integration tests and fixture launcher once
-        id: build2
-        env:
-          CARGO_TERM_VERBOSE: 'true'
-        run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: upload2
-        with:
-          name: lab-${{ matrix.runner }}-2
-          path: dist/windows-fixtures.tar
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 1
-      - name: Round 2, count
-        shell: bash
-        env:
-          V: ${{ matrix.order[1] }}
-          R: '2'
         run: |-
           cd "$CARGO_HOME/registry/src"
           marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
-          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
-      - name: Round 3, start clean
-        shell: bash
-        env:
-          V: ${{ matrix.order[2] }}
-          R: '3'
-        run: |-
-          rustup toolchain uninstall 1.100.1
-          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
-          sync
-          sleep 2
-          touch "$RUNNER_TEMP/round-start"
-          echo "LAB $V $R start"
-      - name: Round 3, Install Rust while the cache arrives
-        id: rust3
-        background: true
-        run: python scripts/ci/background-rust.py --install
-      - name: Round 3, Name the crate sources
-        id: crates3
-        shell: bash
-        run: |
-          # Unlike the whole file, the checksums stay the same in a release. Without
-          # them there is no key, and the steps below neither restore nor save.
-          if crates=$(grep '^checksum = ' Cargo.lock); then
-            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
-            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
-          fi
-          # Both restores unpack into this directory at the same time. When both
-          # have to create it, one of them can fail.
-          mkdir -p "$CARGO_HOME/registry/src"
-        if: matrix.order[2] == 'B'
-      - name: Round 3, Restore the crate sources while the cache arrives
-        id: sources3
-        if: steps.crates3.outputs.key
-        background: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}\cargo\registry\src\*\*
-            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
-          key: ${{ steps.crates3.outputs.key }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          cache-bin: false
-          shared-key: windows-tests
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait:
-          - rust3
-          - sources3
-      - name: Round 3, Drop what a failed restore left
-        if: steps.crates3.outputs.key && steps.sources3.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
-          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
-      - name: Round 3, Compile the CLI, integration tests and fixture launcher once
-        id: build3
-        env:
-          CARGO_TERM_VERBOSE: 'true'
-        run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: upload3
-        with:
-          name: lab-${{ matrix.runner }}-3
-          path: dist/windows-fixtures.tar
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 1
-      - name: Round 3, count
-        shell: bash
-        env:
-          V: ${{ matrix.order[2] }}
-          R: '3'
-        run: |-
-          cd "$CARGO_HOME/registry/src"
-          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
-          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
-      - name: Round 4, start clean
-        shell: bash
-        env:
-          V: ${{ matrix.order[3] }}
-          R: '4'
-        run: |-
-          rustup toolchain uninstall 1.100.1
-          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
-          sync
-          sleep 2
-          touch "$RUNNER_TEMP/round-start"
-          echo "LAB $V $R start"
-      - name: Round 4, Install Rust while the cache arrives
-        id: rust4
-        background: true
-        run: python scripts/ci/background-rust.py --install
-      - name: Round 4, Name the crate sources
-        id: crates4
-        shell: bash
-        run: |
-          # Unlike the whole file, the checksums stay the same in a release. Without
-          # them there is no key, and the steps below neither restore nor save.
-          if crates=$(grep '^checksum = ' Cargo.lock); then
-            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
-            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
-          fi
-          # Both restores unpack into this directory at the same time. When both
-          # have to create it, one of them can fail.
-          mkdir -p "$CARGO_HOME/registry/src"
-        if: matrix.order[3] == 'B'
-      - name: Round 4, Restore the crate sources while the cache arrives
-        id: sources4
-        if: steps.crates4.outputs.key
-        background: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}\cargo\registry\src\*\*
-            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
-          key: ${{ steps.crates4.outputs.key }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          cache-bin: false
-          shared-key: windows-tests
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait:
-          - rust4
-          - sources4
-      - name: Round 4, Drop what a failed restore left
-        if: steps.crates4.outputs.key && steps.sources4.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
-          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
-      - name: Round 4, Compile the CLI, integration tests and fixture launcher once
-        id: build4
-        env:
-          CARGO_TERM_VERBOSE: 'true'
-        run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: upload4
-        with:
-          name: lab-${{ matrix.runner }}-4
-          path: dist/windows-fixtures.tar
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 1
-      - name: Round 4, count
-        shell: bash
-        env:
-          V: ${{ matrix.order[3] }}
-          R: '4'
-        run: |-
-          cd "$CARGO_HOME/registry/src"
-          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
-          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
-      - name: Round 5, start clean
-        shell: bash
-        env:
-          V: ${{ matrix.order[4] }}
-          R: '5'
-        run: |-
-          rustup toolchain uninstall 1.100.1
-          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
-          sync
-          sleep 2
-          touch "$RUNNER_TEMP/round-start"
-          echo "LAB $V $R start"
-      - name: Round 5, Install Rust while the cache arrives
-        id: rust5
-        background: true
-        run: python scripts/ci/background-rust.py --install
-      - name: Round 5, Name the crate sources
-        id: crates5
-        shell: bash
-        run: |
-          # Unlike the whole file, the checksums stay the same in a release. Without
-          # them there is no key, and the steps below neither restore nor save.
-          if crates=$(grep '^checksum = ' Cargo.lock); then
-            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
-            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
-          fi
-          # Both restores unpack into this directory at the same time. When both
-          # have to create it, one of them can fail.
-          mkdir -p "$CARGO_HOME/registry/src"
-        if: matrix.order[4] == 'B'
-      - name: Round 5, Restore the crate sources while the cache arrives
-        id: sources5
-        if: steps.crates5.outputs.key
-        background: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}\cargo\registry\src\*\*
-            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
-          key: ${{ steps.crates5.outputs.key }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          cache-bin: false
-          shared-key: windows-tests
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait:
-          - rust5
-          - sources5
-      - name: Round 5, Drop what a failed restore left
-        if: steps.crates5.outputs.key && steps.sources5.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
-          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
-      - name: Round 5, Compile the CLI, integration tests and fixture launcher once
-        id: build5
-        env:
-          CARGO_TERM_VERBOSE: 'true'
-        run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        id: upload5
-        with:
-          name: lab-${{ matrix.runner }}-5
-          path: dist/windows-fixtures.tar
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 1
-      - name: Round 5, count
-        shell: bash
-        env:
-          V: ${{ matrix.order[4] }}
-          R: '5'
-        run: |-
-          cd "$CARGO_HOME/registry/src"
-          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
-          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
-      - name: Compare the restored crates with Cargo.lock
-        if: matrix.order[4] == 'B'
+          echo "LAB unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks)"
+      - name: Compare the crates with Cargo.lock
         run: python scripts/ci/lab-crates.py
+'on':
+  push:
+    branches:
+      - dev
+      - main
+      - lab/10wh2-kombi
+    paths:
+      - .cargo/**
+      - .github/actions/**
+      - .github/workflows/binaries.yml
+      - .github/workflows/ci.yml
+      - .nvmrc
+      - Cargo.lock
+      - Cargo.toml
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - rust-toolchain.toml
+  pull_request:
+    branches:
+      - main
+      - dev
+      - lab/10wh2-kombi
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
