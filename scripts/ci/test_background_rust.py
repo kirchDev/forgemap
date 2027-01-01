@@ -146,8 +146,8 @@ class BackgroundRustTests(unittest.TestCase):
         self.rustc(COMPILERS["macOS"])
         for wanted, broken, expected, code in (("aarch64-apple-darwin", "none", [toolchain], 0),
                                                ("x86_64-apple-darwin", "none", [toolchain, target], 0),
-                                               ("x86_64-apple-darwin", toolchain, [toolchain], 1),
-                                               ("x86_64-apple-darwin", target, [toolchain, target], 1)):
+                                               ("x86_64-apple-darwin", toolchain, [toolchain] * 3, 1),
+                                               ("x86_64-apple-darwin", target, [toolchain, *[target] * 3], 1)):
             with self.subTest(wanted, broken=broken):
                 self.env["TARGET"] = wanted
                 asked.write_text("")
@@ -159,6 +159,18 @@ class BackgroundRustTests(unittest.TestCase):
                 self.assertEqual(self.result("--install")[2], code)
                 self.assertEqual(asked.read_text().splitlines(), expected)
                 self.assertTrue(self.ready.exists())
+
+    def test_only_the_first_try_has_the_short_time_limit(self):
+        tries = self.directory / "tries"
+        self.env |= {"RUNNER_OS": "macOS", "CARGO_HOME": "kept"}
+        self.rustc(COMPILERS["macOS"])
+        for broken, limits, code in ((0, ["10"], 0), (1, ["10", "none"], 0), (2, ["10", "none", "none"], 0), (3, ["10", "none", "none"], 1)):
+            with self.subTest(broken=broken):
+                tries.write_text("")
+                self.tool("rustup", f"""echo "${{RUSTUP_DOWNLOAD_TIMEOUT:-none}} $CARGO_HOME" >> "{tries}"
+                    [ $(wc -l < "{tries}") -gt {broken} ]""")
+                self.assertEqual(self.result("--install")[2], code)
+                self.assertEqual(tries.read_text().splitlines(), [f"{limit} kept" for limit in limits])
 
     def test_any_other_command_waits_for_the_installation_and_keeps_its_result(self):
         self.env["RUNNER_OS"] = "macOS"
