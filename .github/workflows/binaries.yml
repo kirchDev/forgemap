@@ -97,6 +97,8 @@ jobs:
         shell: bash
         run: |
           set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
           # Compile forgemap itself here, whatever a cache holds.
           cargo clean --release --locked --target "$TARGET" -p forgemap
           cargo build --release --locked --target "$TARGET"

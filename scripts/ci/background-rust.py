@@ -1,11 +1,13 @@
 """Install the pinned Rust on Windows or macOS and meanwhile answer what rust-cache asks for its key.
 
---install runs in the background. Everything else is a command of rust-cache. Its key
-follows from the pin alone, whatever other toolchains the runner image contains.
+--install runs in the background. --check also works on Linux and fails unless the pinned
+Rust is the active one. Everything else is a command of rust-cache. Its key follows from
+the pin alone, whatever other toolchains the runner image contains.
 """
 
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -14,7 +16,8 @@ import tomllib
 from pathlib import Path
 
 READY = Path(os.environ["RUNNER_TEMP"], "rust-ready")
-HOST = {"Windows": "x86_64-pc-windows-msvc", "macOS": "aarch64-apple-darwin"}[os.environ["RUNNER_OS"]]
+HOST = {"Windows": "x86_64-pc-windows-msvc", "macOS": "aarch64-apple-darwin",
+        "Linux": f"{platform.machine()}-unknown-linux-gnu"}[os.environ["RUNNER_OS"]]
 
 
 def pinned():
@@ -25,27 +28,32 @@ def pinned():
     return version
 
 
-def compiler(*question):
-    return subprocess.run(["rustc", *question], stdout=subprocess.PIPE, text=True, check=True).stdout
+def rustc(*question):
+    return subprocess.run(["rustc", *question], stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+
+def check():
+    """The `stable` of a runner image can be the same compiler under another name.
+
+    It builds the same code. But macOS programs get an ID that depends on the path of the
+    compiler, and a release has to be reproducible. So the name has to be right as well.
+    """
+    version, compiler, path = pinned(), rustc("-vV"), rustc("--print", "sysroot")
+    if (not {f"release: {version}", f"host: {HOST}"} <= set(compiler.splitlines())
+            or Path(path).name != f"{version}-{HOST}"):
+        sys.exit(f"Only the pinned {version}-{HOST} may build, but {path} is active:\n{compiler}")
 
 
 def install():
     try:
-        version = pinned()
+        pinned()
         subprocess.run(["rustup", "toolchain", "install", "--no-self-update"], check=True)
         target = os.environ.get("TARGET", HOST)
         if target != HOST:
             subprocess.run(["rustup", "target", "add", target], check=True)
     finally:
         READY.touch()
-    actual = compiler("-vV")
-    if not {f"release: {version}", f"host: {HOST}"} <= set(actual.splitlines()):
-        sys.exit(f"The cache key names {version} for {HOST}, but this compiler is active:\n{actual}")
-    # The `stable` of a runner image can be the same compiler under another name.
-    # Its path alone changes the program, so only the pinned toolchain may build it.
-    toolchain = Path(compiler("--print", "sysroot").strip())
-    if toolchain.name != f"{version}-{HOST}":
-        sys.exit(f"The pinned {version}-{HOST} is not active, but {toolchain}")
+    check()
 
 
 def answer(command):
@@ -68,4 +76,9 @@ def answer(command):
 
 
 if __name__ == "__main__":
-    install() if sys.argv[1:] == ["--install"] else answer(sys.argv[1:])
+    if sys.argv[1:] == ["--install"]:
+        install()
+    elif sys.argv[1:] == ["--check"]:
+        check()
+    else:
+        answer(sys.argv[1:])
