@@ -59,7 +59,7 @@ pub struct Integrations {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[schemars(transform = native::object)]
+#[schemars(rename = "worktrees", transform = native::object)]
 pub struct Worktrees {
     #[schemars(extend("minLength" = 1))]
     pub dir: PathBuf,
@@ -87,7 +87,7 @@ fn sync_concurrency<'de, D: serde::Deserializer<'de>>(
 /// must not widen the hook to the whole host, so unknown keys are errors.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = native::object)]
+#[schemars(rename = "hook", transform = native::object)]
 pub struct Hook {
     /// Real host of origin, not a forge or SSH alias.
     #[schemars(extend("pattern" = "^[^/@]+$"))]
@@ -102,7 +102,7 @@ pub struct Hook {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[schemars(transform = native::object)]
+#[schemars(rename = "namespace", transform = native::object)]
 pub struct Namespace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -111,7 +111,7 @@ pub struct Namespace {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[schemars(transform = native::object)]
+#[schemars(rename = "forge", transform = native::object)]
 pub struct Forge {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,

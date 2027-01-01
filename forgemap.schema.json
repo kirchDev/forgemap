@@ -26,11 +26,11 @@
       "description": "Programs to run in new checkouts in this order. Only the user-level file can authorize them.",
       "type": "array",
       "items": {
-        "$ref": "#/$defs/Hook"
+        "$ref": "#/$defs/hook"
       }
     },
     "worktrees": {
-      "$ref": "#/$defs/Worktrees"
+      "$ref": "#/$defs/worktrees"
     },
     "sync": {
       "$ref": "#/$defs/SyncConfig"
@@ -51,7 +51,7 @@
     "forges": {
       "type": "object",
       "additionalProperties": {
-        "$ref": "#/$defs/Forge"
+        "$ref": "#/$defs/forge"
       },
       "default": {
         "github": {
@@ -71,7 +71,17 @@
   },
   "additionalProperties": false,
   "$defs": {
-    "Hook": {
+    "profile": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "protocol": {
+      "type": "string",
+      "enum": ["ssh", "https"]
+    },
+    "hook": {
       "description": "A program to run in every new checkout from this host. A misspelled `namespace`\nmust not widen the hook to the whole host, so unknown keys are errors.",
       "type": "object",
       "properties": {
@@ -97,7 +107,7 @@
       "additionalProperties": false,
       "required": ["host", "run"]
     },
-    "Worktrees": {
+    "worktrees": {
       "type": "object",
       "properties": {
         "dir": {
@@ -131,19 +141,19 @@
       },
       "additionalProperties": false
     },
-    "Forge": {
+    "forge": {
       "type": "object",
       "properties": {
         "profile": {
           "type": "string"
         },
         "worktrees": {
-          "$ref": "#/$defs/Worktrees"
+          "$ref": "#/$defs/worktrees"
         },
         "namespaces": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/Namespace"
+            "$ref": "#/$defs/namespace"
           }
         },
         "type": {
@@ -194,14 +204,14 @@
       "required": ["type", "host", "dir"],
       "additionalProperties": false
     },
-    "Namespace": {
+    "namespace": {
       "type": "object",
       "properties": {
         "profile": {
           "type": "string"
         },
         "worktrees": {
-          "$ref": "#/$defs/Worktrees"
+          "$ref": "#/$defs/worktrees"
         }
       },
       "additionalProperties": false

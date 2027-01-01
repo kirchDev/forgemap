@@ -9,6 +9,8 @@ repository = "https://github.com/kirchDev/forgemap"
 include = [
   "/src/*.rs",
   "/src/shell/*",
+  "/examples/config-schema.rs",
+  "/forgemap.schema.json",
   "/benches/*.rs",
   "/build.rs",
   "/Cargo.lock",
@@ -43,7 +45,7 @@ toml_edit = { version = "0.25", features = ["serde"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 url = "2"
 yaml-edit = "0.3.6"
-zunder = { version = "=0.1.3", features = ["completion", "update"] }
+zunder = { version = "=0.1.3", features = ["shell", "update"] }
 zunder-config = { version = "=0.1.1", features = ["schema"] }
 zunder-mcp = "=0.1.2"
 zunder-platform = "=0.1.1"

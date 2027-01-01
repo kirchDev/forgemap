@@ -110,6 +110,14 @@ pub(super) fn object(schema: &mut Schema) {
 
 pub(super) fn schema(schema: &mut Schema) {
     object(schema);
+    // Keep published fragment links for the two inlined aliases. The other
+    // named definitions, including the site's forge list, come from derive.
+    let properties = &schema.as_value()["properties"];
+    let aliases = json!({
+        "profile": properties["profiles"]["additionalProperties"],
+        "protocol": properties["protocol"],
+    });
+    schema.insert("$defs".into(), aliases);
     schema
         .as_object_mut()
         .unwrap()
@@ -172,6 +180,20 @@ fn patch_table(
 fn the_published_schema_matches_the_loader() {
     let published: Value = serde_json::from_str(include_str!("../forgemap.schema.json")).unwrap();
     let schema = zunder_config::schema::<Config>();
+    for name in [
+        "profile",
+        "protocol",
+        "forge",
+        "worktrees",
+        "namespace",
+        "hook",
+    ] {
+        assert!(
+            published["$defs"][name].is_object(),
+            "missing #/$defs/{name}"
+        );
+    }
+    assert!(published["$defs"]["forge"]["properties"]["type"]["enum"].is_array());
     assert_eq!(
         &published,
         schema.as_value(),
