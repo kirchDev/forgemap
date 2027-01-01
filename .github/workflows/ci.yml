@@ -122,7 +122,7 @@ jobs:
           persist-credentials: false
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py cargo garbage
+        run: python3 scripts/ci/lab-disturb.py cargo control
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -177,7 +177,7 @@ jobs:
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
       - name: Disturb the listed files
         shell: bash
-        run: python scripts/ci/lab-disturb.py windows-build garbage
+        run: python scripts/ci/lab-disturb.py windows-build control
       - uses: ./.github/actions/plan
         id: plan
       - name: Install Rust while the cache arrives
@@ -296,7 +296,7 @@ jobs:
       - *windows-checkout
       - name: Disturb the listed files
         shell: bash
-        run: python scripts/ci/lab-disturb.py windows-extra garbage
+        run: python scripts/ci/lab-disturb.py windows-extra control
       - name: Install Rust while the cache arrives
         id: rust
         background: true
@@ -348,7 +348,7 @@ jobs:
           persist-credentials: false
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py coverage garbage
+        run: python3 scripts/ci/lab-disturb.py coverage control
       - uses: ./.github/actions/plan
         id: plan
       - name: Install cargo-llvm-cov 0.9.3
@@ -417,7 +417,7 @@ jobs:
           persist-credentials: false
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py delivery garbage
+        run: python3 scripts/ci/lab-disturb.py delivery control
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24

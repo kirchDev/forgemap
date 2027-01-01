@@ -86,7 +86,7 @@ jobs:
           persist-credentials: false
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py site garbage
+        run: python3 scripts/ci/lab-disturb.py site control
 
       # CI does not let a pull request wait for its plan, so each part decides itself.
       # Without a need for the website, it does nothing after this step.

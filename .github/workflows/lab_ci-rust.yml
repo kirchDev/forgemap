@@ -185,7 +185,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Disturb the listed files
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py rust garbage
+        run: python3 scripts/ci/lab-disturb.py rust control
 
       # Linux only: macOS and Windows runners carry what a crate normally links
       # against, while a Linux image is minimal by design.

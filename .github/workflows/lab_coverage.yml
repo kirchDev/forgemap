@@ -69,7 +69,7 @@ jobs:
       - name: Disturb the listed files
         if: inputs.artifact-pattern == ''
         shell: bash
-        run: python3 scripts/ci/lab-disturb.py coverage-report garbage
+        run: python3 scripts/ci/lab-disturb.py coverage-report control
 
       # The reports come from whichever job produced them — this body never
       # runs a test suite itself, so it stays free of every stack it serves.
