@@ -1933,7 +1933,7 @@ fn checkout_summary(line: &mut Vec<String>, s: &Value) {
 }
 
 pub fn statuses(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
-    let format = strarg(a, "format").unwrap_or("pretty");
+    let format = crate::output::format().unwrap_or("pretty");
     ensure!(
         matches!(format, "pretty" | "json" | "yaml"),
         "Invalid status format"

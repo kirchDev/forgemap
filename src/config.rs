@@ -794,7 +794,8 @@ pub fn edit(action: &str, a: &ArgMatches) -> Result<()> {
         (text, before)
     };
     let mut after = before.clone();
-    let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let tty = (crate::output::input_allowed() && std::io::stdin().is_terminal())
+        && std::io::stderr().is_terminal();
     let key = match strarg(a, "key") {
         Some(v) => v.to_string(),
         None if tty => dialoguer::Input::with_theme(&*color::theme())

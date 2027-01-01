@@ -725,6 +725,25 @@ exec /usr/bin/git "$@"
             {"path": str(repo)},
         )
 
+    def test_json_schema_selection_uses_canonical_commands(self):
+        (self.root / "forgemap.config.json").write_text("{}")
+        self.repo("comGithub/team/project")
+        raw = self.cli("ls", "--format", "json").stdout
+        self.assertEqual(self.cli("--output-schema", "legacy", "list", "--json").stdout, raw)
+        result = self.cli("--format=json", "ls", "--output-schema=v1", "--no-input")
+        self.assertEqual(json.loads(result.stdout), {
+            "schemaVersion": 1, "command": "list", "ok": True, "data": {"items": json.loads(raw)}
+        })
+        doc = json.loads(self.cli("config", "--json", "show", "--output-schema", "v1").stdout)
+        self.assertEqual(doc["command"], "config show")
+        self.assertEqual(doc["data"], json.loads(self.cli("config", "show").stdout))
+        failure = self.cli("path", "--cloned", "team/missing", "--json", "--output-schema=v1", code=1)
+        self.assertFalse(json.loads(failure.stdout)["ok"])
+        self.assertEqual(failure.stderr, "")
+        for argv in [("--quiet", "list", "--verbose"), ("--json", "list", "--format=yaml"),
+                     ("path", "team/project", "--format", "slug"), ("list", "--output-schema=other")]:
+            self.assertEqual(self.cli(*argv, code=2).stdout, "")
+
     def test_agent_checkout_reports(self):
         config = self.root / "forgemap.config.json"
         config.write_text("{}")

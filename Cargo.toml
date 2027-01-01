@@ -42,6 +42,9 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 url = "2"
 yaml-edit = "0.3.6"
+zunder = { version = "=0.1.2", features = ["update"] }
+zunder-mcp = "=0.1.1"
+zunder-platform = "=0.1.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

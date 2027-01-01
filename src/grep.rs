@@ -230,14 +230,12 @@ fn search(a: &ArgMatches) -> Result<bool> {
 }
 
 /// The exit code of grep: 0 for a match, 1 for none, 2 for any failure.
-pub fn run(a: &ArgMatches) -> i32 {
-    match search(a) {
-        // The scan has already named the forge it could not read.
-        Ok(_) if layout::incomplete() => 2,
-        Ok(found) => i32::from(!found),
-        Err(e) => {
-            Mark::Error.labelled("error:", format!("{e:#}"));
-            2
-        }
-    }
+pub fn run(a: &ArgMatches) -> Result<i32> {
+    let found = search(a)?;
+    // The scan has already named the forge it could not read.
+    Ok(if layout::incomplete() {
+        2
+    } else {
+        i32::from(!found)
+    })
 }

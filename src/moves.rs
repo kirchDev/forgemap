@@ -264,7 +264,7 @@ pub fn confirm(a: &ArgMatches) -> Result<bool> {
         return Ok(true);
     }
     ensure!(
-        io::stdin().is_terminal(),
+        (crate::output::input_allowed() && io::stdin().is_terminal()),
         "Refusing to move without --yes: nobody to confirm."
     );
     Ok(dialoguer::Confirm::with_theme(&*color::theme())

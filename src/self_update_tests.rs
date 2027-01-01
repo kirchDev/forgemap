@@ -45,16 +45,22 @@ fn installed_cli() {
     let Ok(args) = std::env::var(ARGS_VAR) else {
         return;
     };
-    let matches = crate::cli::command().get_matches_from(
+    let _ = crate::cli::app(|matches, globals| {
+        crate::output::configure(&matches, globals);
+        let code = crate::self_update::run(matches.subcommand().unwrap().1).unwrap_or_else(|e| {
+            eprintln!("{e:#}");
+            1
+        });
+        std::process::exit(code);
+    })
+    .run_from(
         ["forgemap", "self-update"]
             .into_iter()
             .chain(args.split(' ')),
+        std::io::stdout(),
+        std::io::stderr(),
     );
-    let code = crate::self_update::run(matches.subcommand().unwrap().1).unwrap_or_else(|e| {
-        eprintln!("{e:#}");
-        1
-    });
-    std::process::exit(code);
+    panic!("invalid self-update fixture arguments");
 }
 
 enum Reply {

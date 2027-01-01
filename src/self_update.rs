@@ -42,7 +42,7 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     let dev = install.kind == Kind::Linked;
     // Capture the running install before network access or prompting. A concurrent
     // updater may move a new version into the same path while this process waits.
-    let report = args.get_flag("json") || crate::output::structured(args);
+    let report = crate::output::structured(args);
     let applying = !report && !args.get_flag("check");
     let before = if applying && install.kind == Kind::Curl && blocker.is_none() {
         Some(identity(&install.binary)?)
@@ -118,7 +118,8 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     let yes = args.get_flag("yes");
     if !yes {
         ensure!(
-            std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            (crate::output::input_allowed() && std::io::stdin().is_terminal())
+                && std::io::stderr().is_terminal(),
             "Refusing to update without --yes: nobody to confirm."
         );
         if source == "npm" {

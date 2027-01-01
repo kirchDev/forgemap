@@ -141,7 +141,9 @@ impl Mark {
 
     /// Print a message to stderr that starts with a fixed word.
     pub fn labelled(self, label: &str, text: impl Display) {
-        eprintln!("{}", self.line(stderr(), label, text));
+        if !crate::output::quiet() || matches!(self, Self::Error | Self::Warning) {
+            eprintln!("{}", self.line(stderr(), label, text));
+        }
     }
 
     /// A message for stderr.

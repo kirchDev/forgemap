@@ -173,7 +173,7 @@ pub fn run(a: &ArgMatches) -> Result<()> {
         strarg(a, "type").is_none_or(|v| v == "forgemap"),
         "Unknown import type"
     );
-    let format = strarg(a, "format").unwrap_or("pretty");
+    let format = crate::output::format().unwrap_or("pretty");
     ensure!(
         matches!(format, "json" | "yaml" | "pretty"),
         "Invalid format"

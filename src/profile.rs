@@ -381,7 +381,7 @@ fn apply(ctx: &Loaded, a: &ArgMatches) -> Result<()> {
             quote(value)?
         )?;
         flag(a, "yes")
-            || (std::io::stdin().is_terminal()
+            || ((crate::output::input_allowed() && std::io::stdin().is_terminal())
                 && std::io::stderr().is_terminal()
                 && dialoguer::Confirm::with_theme(&*color::theme())
                     .with_prompt("Add this include to your global Git configuration?")

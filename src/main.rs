@@ -41,18 +41,14 @@ const VERSION: &str = env!("FORGEMAP_VERSION");
 #[cfg(test)]
 const VERSION: &str = "1.0.0";
 use anyhow::{Result, bail};
+use clap::{ArgMatches, ColorChoice};
 use color::Mark;
 use config::{Loaded, flag, strarg};
-fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
-    let m = cli::command()
-        .try_get_matches_from(&args)
-        .unwrap_or_else(|error| color::exit(&error, &args));
-    color::choose(strarg(&m, "color"));
+use std::process::ExitCode;
+use zunder::{Globals, Outcome};
+
+fn dispatch(m: &ArgMatches) -> Result<()> {
     let (cmd, a) = m.subcommand().unwrap();
-    if let Ok(Some(parent)) = a.try_get_one("parent") {
-        platform::end_with(*parent);
-    }
     match cmd {
         "profile" => profile::run(&Loaded::load(a)?, a),
         "forge" => {
@@ -73,11 +69,6 @@ fn run() -> Result<()> {
         "tag" | "freeze" | "unfreeze" => tags::run(&profile::load(a)?, cmd, a),
         "stats" => stats::run(&profile::load(a)?, a),
         "exec" => exec::exec(&profile::load(a)?, a),
-        "grep" => {
-            let code = grep::run(a);
-            update_check::after_run();
-            std::process::exit(code)
-        }
         "sync" => git::sync(&profile::load(a)?, a),
         "validate" => inspect::validate(&Loaded::load(a)?, a),
         "info" => inspect::info(a),
@@ -100,7 +91,6 @@ fn run() -> Result<()> {
         "worktree" => worktrees::run(&profile::load(a)?, a),
         "open" => open::run(&profile::load(a)?, a),
         "completion" | "shell-init" => shell::run(cmd, a),
-        "self-update" => std::process::exit(self_update::run(a)?),
         "mcp" => mcp::run(a),
         "list" => projects::list(&profile::load(a)?, a),
         "path" if flag(a, "cloned") => output::path(
@@ -119,7 +109,44 @@ fn run() -> Result<()> {
         _ => bail!("Unknown command"),
     }
 }
-fn main() {
+fn run(matches: ArgMatches, globals: &Globals) -> Outcome {
+    color::choose(match globals.color {
+        ColorChoice::Always => Some("always"),
+        ColorChoice::Never => Some("never"),
+        ColorChoice::Auto => None,
+    });
+    output::configure(&matches, globals);
+    let (name, args) = matches.subcommand().unwrap();
+    if let Ok(Some(parent)) = args.try_get_one("parent") {
+        platform::end_with(*parent);
+    }
+    let result = match name {
+        "self-update" => self_update::run(args),
+        "grep" => grep::run(args),
+        _ => dispatch(&matches).map(|()| i32::from(layout::incomplete())),
+    };
+    if name != "self-update" {
+        update_check::after_run();
+    }
+    let code = match result {
+        Ok(code) => code,
+        Err(err) => {
+            if !output::diagnostic(&err) {
+                Mark::Error.labelled("error:", format!("{err:#}"));
+            }
+            if name == "grep" { 2 } else { 1 }
+        }
+    };
+    match code {
+        0 => Outcome::Success(String::new()),
+        1 => Outcome::Finding(String::new()),
+        2 => Outcome::Error(String::new()),
+        // A package manager's own exit code belongs to its caller.
+        code => std::process::exit(code),
+    }
+}
+
+fn main() -> ExitCode {
     clap_complete::CompleteEnv::with_factory(completion::command)
         .var(shell::COMPLETE_ENV)
         .complete();
@@ -128,15 +155,9 @@ fn main() {
         if let Some(ticket) = args.next().and_then(|s| s.into_string().ok()) {
             update_check::refresh(&ticket);
         }
-        return;
+        return ExitCode::SUCCESS;
     }
-    let result = run();
-    update_check::after_run();
-    if let Err(err) = result {
-        Mark::Error.labelled("error:", format!("{err:#}"));
-        std::process::exit(1)
-    }
-    if layout::incomplete() {
-        std::process::exit(1)
-    }
+    cli::app(run)
+        .on_parse_error(|error| color::exit(&error, &std::env::args_os().collect::<Vec<_>>()))
+        .run()
 }
