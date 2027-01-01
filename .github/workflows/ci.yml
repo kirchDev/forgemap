@@ -1,157 +1,144 @@
-# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: CI
-
-on:
-  # A promotion cannot count on dev's caches. Warm each base branch only
-  # when a toolchain, dependency or cache recipe changes.
-  push:
-    branches: [dev, main, lab/10wh2-kombi]
-    paths:
-      - .cargo/**
-      - .github/actions/**
-      - .github/workflows/binaries.yml
-      - .github/workflows/ci.yml
-      - .nvmrc
-      - Cargo.lock
-      - Cargo.toml
-      - package.json
-      - pnpm-lock.yaml
-      - pnpm-workspace.yaml
-      - rust-toolchain.toml
+'on':
   pull_request:
-    branches: [main, dev, lab/10wh2-kombi]
-    types: [opened, synchronize, reopened, ready_for_review]
-
-# Every ready PR gets a check, including a README edit. Production has its own queue.
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+    branches:
+      - lab/10wh2-kombi
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
 permissions:
   contents: read
-
-# Every branch and the release builds read what main saves, so only the jobs
-# that fill those caches may write them. See scripts/ci/test_caches.py.
 cache-mode: read
-
-# Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
 env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
-
 jobs:
-  plan:
-    name: Plan checks
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Since version 20261214.36 the 26.04 image behind ubuntu-latest starts 4 s
-    # later than this one, on AWS 15 s, and each link of the chain waits for it.
-    # Go back when a newer image starts within 3 s on Azure and AWS, at the latest
-    # before GitHub retires 24.04. Dependabot reports neither. Upstream report:
-    # actions/runner-images#15571
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      jobs: ${{ steps.plan.outputs.jobs }}
-      windows: ${{ steps.shards.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Inventory the long Windows suites
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: inventory
-        run: python3 scripts/ci/windows-plan.py
-      - uses: kirchDev/workflows/.github/actions/plan-shards@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
-        if: fromJSON(steps.plan.outputs.jobs).windows
-        id: shards
-        with:
-          tests: ${{ steps.inventory.outputs.tests }}
-          timings: ${{ steps.inventory.outputs.timings }}
-          shards: 36
-      - name: Show the required jobs
-        env:
-          JOBS: ${{ steps.plan.outputs.jobs }}
-        run: jq -c 'to_entries | map(select(.value) | .key)' <<< "$JOBS"
-
-  # Node / Gate is independently required by branch protection. The Rust
-  # commands behind the local pnpm scripts run in the corresponding jobs below.
-  # It saves no pnpm store, because a download is as fast as restoring one.
-  node:
-    name: ${{ github.event_name == 'push' && 'Warmup Node' || github.event.pull_request.draft && 'Draft Node' || 'Node' }}
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
-    with:
-      gate-script: check:meta
-      runner: ubuntu-24.04
-
-  rust:
-    name: Rust
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).rust
-    cache-mode: write
-    uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
-    with:
-      locked: true
-      cargo-deny: false
-      profile-debug: '0'
-      gate: false
-      # One suite takes about as long as Clippy and all other tests together.
-      test-split: collection_workflows
-      # A newer Rust in the runner image must not start these jobs cold.
-      cache-pinned-toolchain-only: true
-
-  cargo:
-    name: Cargo (${{ matrix.task }})
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).cargo
-    cache-mode: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  pairs:
+    name: Pairs (${{ matrix.runner }}, ${{ join(matrix.order, '') }})
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        task: [typecheck, build, benchmarks]
+        include:
+          - runner: 1
+            order:
+              - A
+              - A
+              - B
+              - B
+              - A
+          - runner: 2
+            order:
+              - A
+              - B
+              - A
+              - A
+              - B
+          - runner: 3
+            order:
+              - B
+              - A
+              - B
+              - B
+              - A
+          - runner: 4
+            order:
+              - B
+              - B
+              - A
+              - A
+              - B
+          - runner: 5
+            order:
+              - A
+              - A
+              - B
+              - B
+              - A
+          - runner: 6
+            order:
+              - A
+              - B
+              - A
+              - A
+              - B
+          - runner: 7
+            order:
+              - B
+              - A
+              - B
+              - B
+              - A
+          - runner: 8
+            order:
+              - B
+              - B
+              - A
+              - A
+              - B
+          - runner: 9
+            order:
+              - A
+              - A
+              - B
+              - B
+              - A
+          - runner: 10
+            order:
+              - A
+              - B
+              - A
+              - A
+              - B
+          - runner: 11
+            order:
+              - B
+              - A
+              - B
+              - B
+              - A
+          - runner: 12
+            order:
+              - B
+              - B
+              - A
+              - A
+              - B
+          - runner: 13
+            order:
+              - A
+              - A
+              - B
+              - B
+              - A
+          - runner: 14
+            order:
+              - A
+              - B
+              - A
+              - A
+              - B
+          - runner: 15
+            order:
+              - B
+              - A
+              - B
+              - B
+              - A
+          - runner: 16
+            order:
+              - B
+              - B
+              - A
+              - A
+              - B
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: cargo-${{ matrix.task }}
-          cmd-format: bash scripts/ci/pinned-rust.sh {0}
-      - name: Check all Cargo targets
-        if: matrix.task == 'typecheck'
-        run: cargo check --locked --all-targets
-      - name: Build the native optimized executable
-        if: matrix.task == 'build'
-        run: cargo build --locked --release
-      - name: Run each benchmark once
-        if: matrix.task == 'benchmarks'
-        run: cargo bench --locked --bench scan -- --test
-
-  # The groups wait for this job, so it does not wait for the plan. It takes the
-  # same decision itself and ends early when the change needs no Windows build.
-  # The gate keeps judging by the plan job.
-  windows-build:
-    name: Build Windows fixtures
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
-    runs-on: windows-2025
-    timeout-minutes: 20
-    outputs:
-      artifact: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.build.outputs.digest }}
-    steps:
-      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
-      # front of the build and again after it, while the groups wait. This needs
-      # three starts. Only the fetch gets the token, so no file, filter or hook
-      # of the checkout can see it.
-      - &windows-checkout
-        name: Check out the revision
+      - name: Check out the revision
         shell: bash
         env:
           TOKEN: ${{ github.token }}
@@ -170,20 +157,24 @@ jobs:
           # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
           # only the -sys crate can change that alias. Use the runner's work volume.
           echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Install Rust while the cache arrives
-        id: rust
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
+      - name: Round 1, start clean
+        shell: bash
+        env:
+          V: ${{ matrix.order[0] }}
+          R: '1'
+        run: |-
+          rustup toolchain uninstall 1.100.1
+          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
+          sync
+          sleep 2
+          touch "$RUNNER_TEMP/round-start"
+          echo "LAB $V $R start"
+      - name: Round 1, Install Rust while the cache arrives
+        id: rust1
         background: true
         run: python scripts/ci/background-rust.py --install
-      # The cache below keeps the packed crates, but not the 18,000 files in them.
-      # Cargo writes those one by one before it starts the compiler. A second entry
-      # brings them while Rust is installed, with the marks that Cargo gave them.
-      # Cargo unpacks what is missing.
-      - name: Name the crate sources
-        id: crates
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
+      - name: Round 1, Name the crate sources
+        id: crates1
         shell: bash
         run: |
           # Unlike the whole file, the checksums stay the same in a release. Without
@@ -195,270 +186,357 @@ jobs:
           # Both restores unpack into this directory at the same time. When both
           # have to create it, one of them can fail.
           mkdir -p "$CARGO_HOME/registry/src"
-      - name: Restore the crate sources while the cache arrives
-        id: sources
-        if: steps.crates.outputs.key
+        if: matrix.order[0] == 'B'
+      - name: Round 1, Restore the crate sources while the cache arrives
+        id: sources1
+        if: steps.crates1.outputs.key
         background: true
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          # The other cache has the -sys crates.
-          path: &crate-sources |
+          path: |
             ${{ runner.temp }}\cargo\registry\src\*\*
             !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
-          key: ${{ steps.crates.outputs.key }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
+          key: ${{ steps.crates1.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-bin: false
           shared-key: windows-tests
           cmd-format: python scripts/ci/background-rust.py {0}
-      - wait: [rust, sources]
-      - name: Drop what a failed restore left
-        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+      - wait:
+          - rust1
+          - sources1
+      - name: Round 1, Drop what a failed restore left
+        if: steps.crates1.outputs.key && steps.sources1.outputs.cache-hit != 'true'
         shell: bash
         run: |
           # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
           find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
-      - name: Compile the CLI, integration tests and fixture launcher once
-        id: build
-        if: fromJSON(steps.plan.outputs.jobs).windows-build
+      - name: Round 1, Compile the CLI, integration tests and fixture launcher once
+        id: build1
         env:
           CARGO_TERM_VERBOSE: 'true'
         run: python scripts/ci/windows-run.py --prepare
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        id: upload
-        if: fromJSON(steps.plan.outputs.jobs).windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload1
         with:
-          name: windows-fixtures-${{ github.run_attempt }}
+          name: lab-${{ matrix.runner }}-1
           path: dist/windows-fixtures.tar
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
           compression-level: 1
-      # Only a push to dev or main, where no groups wait for it.
-      - name: Save the crate sources
-        if: github.event_name == 'push' && steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: *crate-sources
-          key: ${{ steps.crates.outputs.key }}
-
-  windows:
-    name: Windows fixtures (${{ matrix.shard }})
-    needs: [plan, windows-build]
-    if: fromJSON(needs.plan.outputs.jobs).windows
-    runs-on: windows-2025
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.windows) }}
-    # Leave out the checkout. It would take longer than fetching the archive,
-    # which also holds the fixtures and scripts of the revision under test.
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: needs.windows-build.outputs.artifact != ''
-        with:
-          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
-          merge-multiple: true
-          path: dist
-      - name: Verify the archive before unpacking it
+      - name: Round 1, count
         shell: bash
         env:
-          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
-        run: |
-          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
-          tar -xf dist/windows-fixtures.tar
-      # Not from Bash: it would put other tools first in the PATH of the fixtures.
-      - name: Run the assigned cases
+          V: ${{ matrix.order[0] }}
+          R: '1'
+        run: |-
+          cd "$CARGO_HOME/registry/src"
+          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
+          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
+      - name: Round 2, start clean
+        shell: bash
         env:
-          CI_TESTS: ${{ toJSON(matrix.tests) }}
-        run: python scripts/ci/windows-run.py
-
-  windows-extra:
-    name: Windows (${{ matrix.task }})
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).windows-extra
-    cache-mode: write
-    runs-on: windows-2025
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [clippy, launcher, tests]
-    steps:
-      - *windows-checkout
-      - name: Install Rust while the cache arrives
-        id: rust
+          V: ${{ matrix.order[1] }}
+          R: '2'
+        run: |-
+          rustup toolchain uninstall 1.100.1
+          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
+          sync
+          sleep 2
+          touch "$RUNNER_TEMP/round-start"
+          echo "LAB $V $R start"
+      - name: Round 2, Install Rust while the cache arrives
+        id: rust2
         background: true
         run: python scripts/ci/background-rust.py --install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-bin: false
-          shared-key: windows-${{ matrix.task }}
-          save-if: ${{ matrix.task != 'tests' }}
-          cmd-format: python scripts/ci/background-rust.py {0}
-      - wait: rust
-      - name: Clippy on Windows
-        if: matrix.task == 'clippy'
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Start the program through the npm launcher
-        if: matrix.task == 'launcher'
+      - name: Round 2, Name the crate sources
+        id: crates2
         shell: bash
         run: |
-          cargo build --locked
-          bash scripts/ci/check-launcher.sh
-      - name: Run unit tests, remaining integration targets and doctests
-        if: matrix.task == 'tests'
-        run: python scripts/ci/windows-rest.py
-
-  binaries:
-    name: Native binaries
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).binaries
-    cache-mode: write
-    uses: ./.github/workflows/binaries.yml
-
-  # The report waits for this job, so it does not wait for the plan but takes
-  # the same decision itself.
-  coverage:
-    name: Rust coverage
-    outputs:
-      attempt: ${{ github.run_attempt }}
-      measured: ${{ steps.measure.outcome }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
-    # The plan job says why this is 24.04 and when to go back. The Rust job runs
-    # the same tests and stays on ubuntu-latest, so both images are tested.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+        if: matrix.order[1] == 'B'
+      - name: Round 2, Restore the crate sources while the cache arrives
+        id: sources2
+        if: steps.crates2.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: ./.github/actions/plan
-        id: plan
-      - name: Install cargo-llvm-cov 0.9.3
-        if: fromJSON(steps.plan.outputs.jobs).coverage
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --retry 3 -fsSL -o cov.tar.gz https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.3/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
-          echo '101c2f4e78b964ee777cec857550d8d55d317547d9b7cc9aaff2245bd2046e17  cov.tar.gz' | sha256sum -c -
-          mkdir -p llvm-cov
-          tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
-          echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
-      - run: rustup component add llvm-tools-preview
-        if: fromJSON(steps.plan.outputs.jobs).coverage
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: fromJSON(steps.plan.outputs.jobs).coverage
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates2.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-bin: false
-          shared-key: coverage-0.9.3
-          workspaces: . -> target/llvm-cov-target
-          cmd-format: bash scripts/ci/pinned-rust.sh {0}
-      # The script needs no packages, so the Node of the runner image is enough.
-      - run: node --run test:coverage
-        id: measure
-        if: fromJSON(steps.plan.outputs.jobs).coverage
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(steps.plan.outputs.jobs).coverage-report
+          shared-key: windows-tests
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait:
+          - rust2
+          - sources2
+      - name: Round 2, Drop what a failed restore left
+        if: steps.crates2.outputs.key && steps.sources2.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Round 2, Compile the CLI, integration tests and fixture launcher once
+        id: build2
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload2
         with:
-          name: coverage-${{ github.run_attempt }}
-          path: coverage/lcov.info
+          name: lab-${{ matrix.runner }}-2
+          path: dist/windows-fixtures.tar
           if-no-files-found: error
-          retention-days: 7
-
-  coverage-report:
-    name: Coverage report
-    needs: [plan, coverage]
-    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).coverage-report
-    permissions:
-      contents: read
-      pull-requests: write
-      checks: write
-    uses: kirchDev/workflows/.github/workflows/_coverage.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
-    with:
-      artifact: coverage-${{ needs.coverage.outputs.attempt }}
-      reports: lcov.info
-      runner: ubuntu-24.04
-      gate: false
-
-  # A change to the docs waits longest for these builds, so they do not wait for
-  # the plan. Each part takes the same decision itself.
-  site:
-    name: Site
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
-    cache-mode: write
-    uses: ./.github/workflows/site.yml
-
-  delivery:
-    name: Release contracts
-    needs: plan
-    if: fromJSON(needs.plan.outputs.jobs).delivery
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          retention-days: 1
+          compression-level: 1
+      - name: Round 2, count
+        shell: bash
+        env:
+          V: ${{ matrix.order[1] }}
+          R: '2'
+        run: |-
+          cd "$CARGO_HOME/registry/src"
+          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
+          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
+      - name: Round 3, start clean
+        shell: bash
+        env:
+          V: ${{ matrix.order[2] }}
+          R: '3'
+        run: |-
+          rustup toolchain uninstall 1.100.1
+          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
+          sync
+          sleep 2
+          touch "$RUNNER_TEMP/round-start"
+          echo "LAB $V $R start"
+      - name: Round 3, Install Rust while the cache arrives
+        id: rust3
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      - name: Round 3, Name the crate sources
+        id: crates3
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+        if: matrix.order[2] == 'B'
+      - name: Round 3, Restore the crate sources while the cache arrives
+        id: sources3
+        if: steps.crates3.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates3.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          node-version: 24
-          package-manager-cache: false
-      - name: Test release retries, signatures and package contents offline
+          cache-bin: false
+          shared-key: windows-tests
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait:
+          - rust3
+          - sources3
+      - name: Round 3, Drop what a failed restore left
+        if: steps.crates3.outputs.key && steps.sources3.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends minisign || {
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends minisign
-          }
-          command -v minisign
-          command -v npm
-          python3 -B -m unittest discover -s scripts/release -v
-
-  gate:
-    # A dev push shares a commit with the promotion PR. Reserve both required
-    # check names for the ready PR, even if its warmup finishes first.
-    name: ${{ github.event_name == 'push' && 'Warmup' || github.event.pull_request.draft && 'Draft' || 'CI' }} / Gate
-    needs:
-      [
-        plan,
-        node,
-        rust,
-        cargo,
-        windows-build,
-        windows,
-        windows-extra,
-        binaries,
-        coverage,
-        coverage-report,
-        site,
-        delivery
-      ]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
-    runs-on: ubuntu-24.04
-    permissions: {}
-    steps:
-      - uses: kirchDev/workflows/.github/actions/ci-gate@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Round 3, Compile the CLI, integration tests and fixture launcher once
+        id: build3
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload3
         with:
-          needs: ${{ toJSON(needs) }}
-      # The Windows build starts before the plan and takes its own decision. The
-      # plan counts, so a build that it asked for must have left its digest.
-      - name: Hold the Windows build to the plan
-        if: fromJSON(needs.plan.outputs.jobs).windows-build && needs.windows-build.outputs.digest == ''
+          name: lab-${{ matrix.runner }}-3
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Round 3, count
+        shell: bash
+        env:
+          V: ${{ matrix.order[2] }}
+          R: '3'
+        run: |-
+          cd "$CARGO_HOME/registry/src"
+          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
+          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
+      - name: Round 4, start clean
+        shell: bash
+        env:
+          V: ${{ matrix.order[3] }}
+          R: '4'
+        run: |-
+          rustup toolchain uninstall 1.100.1
+          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
+          sync
+          sleep 2
+          touch "$RUNNER_TEMP/round-start"
+          echo "LAB $V $R start"
+      - name: Round 4, Install Rust while the cache arrives
+        id: rust4
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      - name: Round 4, Name the crate sources
+        id: crates4
+        shell: bash
         run: |
-          echo "::error::The plan asked for the Windows build, but its job did not build."
-          exit 1
-      # The coverage job starts before the plan, too. It must have measured
-      # exactly when the plan asked for it.
-      - name: Hold the coverage job to the plan
-        if: fromJSON(needs.plan.outputs.jobs).coverage != (needs.coverage.outputs.measured == 'success')
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+        if: matrix.order[3] == 'B'
+      - name: Round 4, Restore the crate sources while the cache arrives
+        id: sources4
+        if: steps.crates4.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates4.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait:
+          - rust4
+          - sources4
+      - name: Round 4, Drop what a failed restore left
+        if: steps.crates4.outputs.key && steps.sources4.outputs.cache-hit != 'true'
+        shell: bash
         run: |
-          echo "::error::The plan and the coverage job disagree about the measurement."
-          exit 1
-      # The same holds for the website. Each of its parts must have its pages.
-      - name: Hold the website to the plan
-        if: fromJSON(needs.plan.outputs.jobs).site && needs.site.outputs.generated == ''
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Round 4, Compile the CLI, integration tests and fixture launcher once
+        id: build4
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload4
+        with:
+          name: lab-${{ matrix.runner }}-4
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Round 4, count
+        shell: bash
+        env:
+          V: ${{ matrix.order[3] }}
+          R: '4'
+        run: |-
+          cd "$CARGO_HOME/registry/src"
+          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
+          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
+      - name: Round 5, start clean
+        shell: bash
+        env:
+          V: ${{ matrix.order[4] }}
+          R: '5'
+        run: |-
+          rustup toolchain uninstall 1.100.1
+          rm -rf "$CARGO_HOME" target dist "$RUNNER_TEMP/rust-ready"
+          sync
+          sleep 2
+          touch "$RUNNER_TEMP/round-start"
+          echo "LAB $V $R start"
+      - name: Round 5, Install Rust while the cache arrives
+        id: rust5
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      - name: Round 5, Name the crate sources
+        id: crates5
+        shell: bash
         run: |
-          echo "::error::The plan asked for the website, but at least one part did not build it."
-          exit 1
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+        if: matrix.order[4] == 'B'
+      - name: Round 5, Restore the crate sources while the cache arrives
+        id: sources5
+        if: steps.crates5.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates5.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait:
+          - rust5
+          - sources5
+      - name: Round 5, Drop what a failed restore left
+        if: steps.crates5.outputs.key && steps.sources5.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Round 5, Compile the CLI, integration tests and fixture launcher once
+        id: build5
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload5
+        with:
+          name: lab-${{ matrix.runner }}-5
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Round 5, count
+        shell: bash
+        env:
+          V: ${{ matrix.order[4] }}
+          R: '5'
+        run: |-
+          cd "$CARGO_HOME/registry/src"
+          marks() { find . -mindepth 3 -maxdepth 3 -name .cargo-ok "$@" | wc -l; }
+          echo "LAB $V $R unpacked $(marks -newer "$RUNNER_TEMP/round-start") of $(marks), other restore $(marks -path "*-sys-*" ! -newer "$RUNNER_TEMP/round-start")"
+      - name: Compare the restored crates with Cargo.lock
+        if: matrix.order[4] == 'B'
+        run: python scripts/ci/lab-crates.py
