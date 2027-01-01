@@ -483,6 +483,13 @@ fn a_valid_release_replaces_the_standalone_binary() {
     let output = fixture.run("--yes", &server, &release.key);
 
     assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("verified install.sh"));
+    assert!(
+        !fixture
+            .binary
+            .with_file_name(format!(".{PROGRAM}.receipt"))
+            .exists()
+    );
     assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
     #[cfg(unix)]
     assert_eq!(fs::metadata(&fixture.binary).unwrap().mode() & 0o777, 0o755);
@@ -507,6 +514,54 @@ fn a_valid_release_replaces_the_standalone_binary() {
         assert!(fs::read(&old).unwrap() == original);
         assert!(fs::read(&fixture.binary).unwrap() == program(LATEST));
     }
+}
+
+#[test]
+fn competing_updates_fail_before_lookup() {
+    let fixture = Fixture::standalone();
+    let dir = fixture.binary.parent().unwrap();
+    let lock = platform::lock_target(dir).unwrap();
+    lock.lock().unwrap();
+    let release = Release::new();
+    let (server, requests) = serve(release.publish());
+    let output = fixture.run("--yes", &server, &release.key);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("Another update is in progress"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(requests.lock().unwrap().paths.is_empty());
+    drop(lock);
+    fixture.assert_untouched("busy");
+}
+
+#[test]
+fn an_untrusted_receipt_cannot_fall_back_to_the_legacy_directory() {
+    let fixture = Fixture::standalone();
+    let receipt = fixture.binary.with_file_name(format!(".{PROGRAM}.receipt"));
+    fs::write(&receipt, b"stale").unwrap();
+    let release = Release::new();
+    let (server, requests) = serve(release.publish());
+    let output = fixture.run("--yes", &server, &release.key);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(requests.lock().unwrap().paths.is_empty());
+    assert_eq!(fs::read(&receipt).unwrap(), b"stale");
+    fs::remove_file(receipt).unwrap();
+    fixture.assert_untouched("conflicting receipt");
+}
+
+#[test]
+fn manager_ownership_conflicts_with_a_standalone_record() {
+    let fixture = Fixture::new(".cargo/bin/forgemap");
+    let receipt = fixture.binary.with_file_name(format!(".{PROGRAM}.receipt"));
+    fs::write(&receipt, b"record").unwrap();
+    let release = Release::new();
+    let (server, _) = serve(release.publish());
+    let found = report(&fixture.run("--json", &server, &release.key));
+    assert_eq!(found["install"]["kind"], "cargo");
+    assert!(found["blocked"].as_str().unwrap().contains("Conflicting"));
+    assert_eq!(fs::read(&receipt).unwrap(), b"record");
 }
 
 #[test]

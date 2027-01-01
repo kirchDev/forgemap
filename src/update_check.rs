@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use zunder::update::Notice;
 
 /// How often the background refresh may go online.
 pub const REFRESH_EVERY: u64 = 24 * 60 * 60;
@@ -143,14 +144,18 @@ fn recent(at: u64, age: u64) -> bool {
     at > 0 && now().checked_sub(at).is_some_and(|elapsed| elapsed < age)
 }
 
-fn attempted(dir: &Path, age: u64) -> bool {
-    dir.join(ATTEMPT)
-        .symlink_metadata()
-        .ok()
-        .filter(|m| m.is_file())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .is_some_and(|d| recent(d.as_secs(), age))
+fn attempt_time(dir: &Path) -> Option<u64> {
+    let meta = dir.join(ATTEMPT).symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(
+        meta.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
 }
 
 fn disabled() -> bool {
@@ -162,42 +167,31 @@ fn disabled() -> bool {
             .any(|k| env::var(k).as_deref() == Ok("1"))
 }
 
-pub fn after_run() -> Option<()> {
-    if disabled() || !std::io::stderr().is_terminal() {
-        return None;
-    }
-    let args: Vec<_> = std::env::args_os()
-        .skip(1)
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    if args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--json" | "-v" | "-V" | "--version" | "--format=json" | "--format=yaml"
-        )
-    }) || args
-        .windows(2)
-        .any(|p| p == ["--format", "json"] || p == ["--format", "yaml"])
-    {
-        return None;
-    }
-    let mut words = args.iter().map(String::as_str);
-    let cmd = loop {
-        match words.next()? {
-            "--color" | "--format" => drop(words.next()),
-            word if word.starts_with("--") => {}
-            word => break word,
-        }
+pub fn after_run(cmd: &str, args: &clap::ArgMatches) -> Option<()> {
+    let offline = matches!(
+        cmd,
+        "self-update"
+            | "cd"
+            | "path"
+            | "pick"
+            | "completion"
+            | "shell-init"
+            | "mcp"
+            | "info"
+            | "config"
+    ) || (cmd == "list" && args.get_flag("gone"));
+    let context = Notice {
+        human: !crate::output::quiet()
+            && matches!(crate::output::format(), None | Some("pretty" | "auto")),
+        stdout_tty: std::io::stdout().is_terminal(),
+        stderr_tty: std::io::stderr().is_terminal(),
+        ci: std::env::var_os("CI").is_some_and(|v| !v.is_empty()),
+        offline,
+        opt_out: disabled(),
     };
-    if cmd == "self-update"
-        || matches!(cmd, "list" | "ls")
-            && words
-                .take_while(|word| *word != "--")
-                .any(|word| word == "--gone")
-    {
+    if !context.eligible() {
         return None;
     }
-    let notify = !matches!(cmd, "cd" | "path" | "pick" | "completion" | "shell-init");
     let install = Install::current().ok()?;
     if install.blocker().is_some() {
         return None;
@@ -206,8 +200,7 @@ pub fn after_run() -> Option<()> {
     let dir = dir(true)?;
     let _lock = lock(&dir, false)?;
     let cache = read(source);
-    if notify
-        && let Some(mut c) = cache.clone()
+    if let Some(mut c) = cache.clone()
         && !recent(c.last_notified_at, REFRESH_EVERY)
         && crate::version::is_outdated(crate::VERSION, &c.latest)
         && let Some(cmd) = install.command(Some(&c.latest))
@@ -222,21 +215,26 @@ pub fn after_run() -> Option<()> {
             crate::VERSION
         );
     }
-    if cache.is_some_and(|c| recent(c.checked_at, REFRESH_EVERY)) || attempted(&dir, REFRESH_EVERY)
-    {
+    if !Notice::due(cache.map(|c| c.checked_at).max(attempt_time(&dir)), now()) {
         return None;
     }
     let ticket = fresh_claim();
-    replace(&dir.join(ATTEMPT), ticket.as_bytes())?;
     let mut worker = Command::new(std::env::current_exe().ok()?);
+    let marker = dir.join(ATTEMPT);
+    replace(&marker, ticket.as_bytes())?;
     platform::detach(&mut worker);
-    worker
+    if worker
         .args([WORKER, &ticket])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .is_err()
+    {
+        // This holder still owns the cache lock. No request could have begun.
+        let _ = std::fs::remove_file(marker);
+        return None;
+    }
     Some(())
 }
 
@@ -254,7 +252,7 @@ pub fn refresh(ticket: &str) -> Option<()> {
     let marker = dir.join(ATTEMPT);
     {
         let _lock = lock(&dir, true)?;
-        if !attempted(&dir, CLAIM_WINDOW)
+        if !recent(attempt_time(&dir)?, CLAIM_WINDOW)
             || crate::update_files::read_plain(&marker, 64)?.as_slice() != ticket.as_bytes()
         {
             return None;

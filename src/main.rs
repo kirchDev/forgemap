@@ -126,7 +126,7 @@ fn run(matches: ArgMatches, globals: &Globals) -> Outcome {
         _ => dispatch(&matches).map(|()| i32::from(layout::incomplete())),
     };
     if name != "self-update" {
-        update_check::after_run();
+        update_check::after_run(name, args);
     }
     let code = match result {
         Ok(code) => code,
@@ -152,7 +152,22 @@ fn main() -> ExitCode {
         .var(shell::COMPLETE_ENV)
         .complete();
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|a| a == update_check::WORKER) {
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("__install-receipt")) {
+        return match (args.next(), args.next(), args.next()) {
+            (Some(assets), Some(dir), None) => {
+                match self_update::installer_receipt(assets.as_ref(), dir.as_ref()) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("{error:#}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            _ => ExitCode::FAILURE,
+        };
+    }
+    if first.is_some_and(|a| a == update_check::WORKER) {
         if let Some(ticket) = args.next().and_then(|s| s.into_string().ok()) {
             update_check::refresh(&ticket);
         }

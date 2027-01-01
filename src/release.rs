@@ -2,10 +2,9 @@
 //! Only self-update and the detached refresh worker make requests. Each redirect
 //! shares the request deadline. Both signed assets bind the tag, filename and digest.
 
-use std::io::Read;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
+use zunder::update::{AssetError, Product, ReleaseError, SignedRelease, Verified};
 
 /// The release key, as committed in minisign.pub.
 const RELEASE_KEY_FILE: &str = include_str!("../minisign.pub");
@@ -52,10 +51,6 @@ const MAX_REDIRECTS: usize = 5;
 const METADATA_LIMIT: u64 = 1024 * 1024;
 /// The most a release archive, and the binary inside it, may weigh.
 pub(crate) const ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
-/// The most the unpacked tar stream may weigh, headers, long names and
-/// every other entry included: the binary plus room for the rest.
-const UNPACKED_LIMIT: u64 = ARCHIVE_LIMIT + METADATA_LIMIT;
-
 #[cfg(test)]
 pub(crate) const TEST_KEY_VAR: &str = "FORGEMAP_TEST_RELEASE_KEY";
 
@@ -339,94 +334,57 @@ fn release_key() -> Result<minisign_verify::PublicKey, Failure> {
         .map_err(|e| Failure::NoKey(format!("the built-in release key is unusable: {e}")))
 }
 
-/// The trusted comment the release workflow signs with each file. minisign
-/// signs it together with the file, so it binds the bytes to their release
-/// tag, their name (which carries the platform) and their digest.
-fn trusted_comment(tag: &str, file: &str, sha256: &str) -> String {
-    format!("forgemap tag={tag} file={file} sha256={sha256}")
+pub fn product() -> Result<Product, Failure> {
+    let target = target().ok_or_else(|| Failure::Archive("Unsupported platform".into()))?;
+    Product::new("kirchDev/forgemap", "forgemap", target, "v")
+        .map_err(|_| Failure::Archive("Invalid product identity".into()))
 }
 
-fn digest_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+fn verify(version: &str, files: SignedRelease<'_>) -> Result<Verified, Failure> {
+    let version = version
+        .parse()
+        .map_err(|_| Failure::Archive("Invalid release version".into()))?;
+    product()?
+        .verify_release(&version, &release_key()?, files)
+        .map_err(|e| match e {
+            ReleaseError::Signature(AssetError::OtherRelease(comment)) => {
+                Failure::OtherRelease(comment)
+            }
+            ReleaseError::Signature(AssetError::Signature) => Failure::Signature,
+            ReleaseError::Checksum | ReleaseError::Signature(AssetError::Checksum) => {
+                Failure::Checksum
+            }
+            ReleaseError::TooLarge => {
+                Failure::Archive("release file exceeds the download limit".into())
+            }
+            ReleaseError::Archive => {
+                Failure::Archive("expected one regular forgemap binary".into())
+            }
+        })
 }
 
-/// Check `archive` against SHA256SUMS, its minisign signature and the
-/// signature's trusted comment, which must name `tag`, `name` and the
-/// archive's digest. Pure.
-fn verify(
-    archive: &[u8],
-    name: &str,
-    tag: &str,
-    sums: &str,
-    signature: &str,
-    key: &minisign_verify::PublicKey,
-) -> Result<(), Failure> {
-    let digest = digest_hex(archive);
-    let mut entries = sums.lines().filter_map(|line| {
-        let (hash, file) = line.split_once(char::is_whitespace)?;
-        (file.trim_start() == name).then_some(hash)
-    });
-    if entries.next() != Some(digest.as_str()) || entries.next().is_some() {
-        return Err(Failure::Checksum);
-    }
-    verify_signature(archive, name, tag, &digest, signature, key)
-}
-
-fn verify_signature(
-    archive: &[u8],
-    name: &str,
-    tag: &str,
-    digest: &str,
-    signature: &str,
-    key: &minisign_verify::PublicKey,
-) -> Result<(), Failure> {
-    let signature =
-        minisign_verify::Signature::decode(signature).map_err(|_| Failure::Signature)?;
-    key.verify(archive, &signature, false)
-        .map_err(|_| Failure::Signature)?;
-    let signed = signature.trusted_comment();
-    if signed != trusted_comment(tag, name, digest) {
-        return Err(Failure::OtherRelease(signed.to_owned()));
-    }
-    Ok(())
-}
-
-/// The `forgemap` executable inside a release archive.
-fn unpack(archive: &[u8]) -> Result<Vec<u8>, Failure> {
-    let bad = |e: std::io::Error| Failure::Archive(e.to_string());
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive).take(UNPACKED_LIMIT));
-    let mut entries = tar.entries().map_err(bad)?;
-    let entry = entries
-        .next()
-        .transpose()
-        .map_err(bad)?
-        .ok_or_else(|| Failure::Archive("empty archive".into()))?;
-    if entry.path().map_err(bad)?.as_ref() != std::path::Path::new(crate::install::PROGRAM)
-        || !entry.header().entry_type().is_file()
-        || entry.size() > ARCHIVE_LIMIT
-    {
-        return Err(Failure::Archive(
-            "expected one regular forgemap binary".into(),
-        ));
-    }
-    let size = entry.size();
-    let mut bytes = Vec::new();
-    entry
-        .take(ARCHIVE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(bad)?;
-    if bytes.len() as u64 != size || entries.next().is_some() {
-        return Err(Failure::Archive("unexpected archive contents".into()));
-    }
-    Ok(bytes)
+/// The verified shell installer passes its four downloaded files to the
+/// staged executable. The receipt must name exactly these bytes and directory.
+pub fn installer_assets(dir: &std::path::Path) -> anyhow::Result<Verified> {
+    let name =
+        archive_name(target().ok_or_else(|| Failure::Archive("Unsupported platform".into()))?);
+    let read = |file: &str, limit| {
+        crate::update_files::read_plain(&dir.join(file), limit)
+            .ok_or_else(|| Failure::Missing(file.to_owned()))
+    };
+    Ok(verify(
+        crate::VERSION,
+        SignedRelease {
+            archive: &read(&name, ARCHIVE_LIMIT)?,
+            archive_signature: &read(&format!("{name}.sig"), METADATA_LIMIT)?,
+            manifest: &read("SHA256SUMS", METADATA_LIMIT)?,
+            manifest_signature: &read("SHA256SUMS.sig", METADATA_LIMIT)?,
+        },
+    )?)
 }
 
 /// Verify both signed assets and their release-specific trusted comments before unpacking.
-pub fn binary(version: &str) -> Result<Vec<u8>, Failure> {
-    let key = release_key()?;
+pub fn binary(version: &str) -> Result<Verified, Failure> {
     let target = target().ok_or_else(|| Failure::Archive("Unsupported platform".into()))?;
     let name = archive_name(target);
     let base = format!("{}/v{version}", base(DOWNLOAD_VAR, DOWNLOADS));
@@ -460,24 +418,15 @@ pub fn binary(version: &str) -> Result<Vec<u8>, Failure> {
         METADATA_LIMIT,
         deadline,
     )?;
-    let tag = format!("v{version}");
-    verify_signature(
-        &sums,
-        "SHA256SUMS",
-        &tag,
-        &digest_hex(&sums),
-        &String::from_utf8_lossy(&sums_sig),
-        &key,
-    )?;
     verify(
-        &archive,
-        &name,
-        &tag,
-        &String::from_utf8_lossy(&sums),
-        &String::from_utf8_lossy(&signature),
-        &key,
-    )?;
-    unpack(&archive)
+        version,
+        SignedRelease {
+            archive: &archive,
+            archive_signature: &signature,
+            manifest: &sums,
+            manifest_signature: &sums_sig,
+        },
+    )
 }
 
 impl std::error::Error for Failure {}

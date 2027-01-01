@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use zunder::update::{self, BuildIdentity, Installation, Ownership, Update};
 
 use crate::{
     VERSION,
@@ -20,7 +21,7 @@ use crate::{
 
 pub fn run(args: &ArgMatches) -> Result<i32> {
     let install = Install::current()?;
-    let blocker = install.blocker();
+    let mut blocker = install.blocker();
     let source = install.source();
     if args.get_flag("print") {
         let cached = update_check::read(source);
@@ -44,6 +45,43 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     // updater may move a new version into the same path while this process waits.
     let report = crate::output::structured(args);
     let applying = !report && !args.get_flag("check");
+    // The existing updater locks the directory on Unix and .forgemap.lock on
+    // Windows. Keep that lock across ownership checks, lookup and replacement.
+    let _standalone_lock = if applying && install.kind == Kind::Curl && blocker.is_none() {
+        let dir = private_dir(
+            install
+                .binary
+                .parent()
+                .context("missing installation directory")?,
+        )?;
+        let lock = install_lock(&dir)?;
+        ensure!(
+            probe(&install.binary) == Ownership::Unmanaged,
+            "Standalone ownership changed. Nothing was replaced."
+        );
+        Some(lock)
+    } else {
+        None
+    };
+    let mut recorded = None;
+    if install.kind == Kind::Curl
+        && blocker.is_none()
+        && crate::install::has_record(&install.binary)
+    {
+        match recorded_install(&install.binary) {
+            Ok((current,update::Kind::Standalone)) => recorded = Some(current),
+            Ok((current,update::Kind::Interrupted)) if applying => {
+                let restored = release::product()?.recover(&current, || probe(&install.binary)).map_err(update_error)?;
+                return recovered(restored);
+            }
+            Ok((_,update::Kind::Interrupted)) => blocker=Some("An update was interrupted. Run forgemap self-update to recover the installation.".into()),
+            Ok(_) => blocker=Some("The standalone receipt does not match this installation. Reinstall with the verified installer.".into()),
+            Err(error) => blocker=Some(error.to_string()),
+        }
+        if applying && let Some(message) = &blocker {
+            bail!("{message}");
+        }
+    }
     let before = if applying && install.kind == Kind::Curl && blocker.is_none() {
         Some(identity(&install.binary)?)
     } else {
@@ -151,7 +189,17 @@ pub fn run(args: &ArgMatches) -> Result<i32> {
     }
     if let Some(before) = before {
         ensure!(before.is_some(), "The running binary has disappeared");
-        replace(&install.binary, &latest, before, false)?;
+        let outcome = replace(
+            &install.binary,
+            &latest,
+            before,
+            false,
+            recorded.as_ref(),
+            args.get_flag("force"),
+        )?;
+        if matches!(outcome, Update::Restored | Update::Completed) {
+            return recovered(outcome);
+        }
     } else {
         return update_managed(&install, &latest);
     }
@@ -246,44 +294,178 @@ fn identity(path: &Path) -> Result<Option<[u8; 32]>> {
     }
 }
 
-fn replace(path: &Path, latest: &str, before: Option<[u8; 32]>, switching: bool) -> Result<()> {
+fn update_error(error: update::Error) -> anyhow::Error {
+    match error {
+        update::Error::Busy => {
+            anyhow::anyhow!("Another update is in progress. Try again after it exits.")
+        }
+        update::Error::RepairRequired(dir) => anyhow::anyhow!(
+            "Update recovery needs manual repair. Keep the saved files in {}.",
+            dir.display()
+        ),
+        update::Error::RolledBack(_) => anyhow::anyhow!(
+            "The update failed. The previous binary and receipt have been restored."
+        ),
+        update::Error::Io(error) => error.into(),
+        _ => anyhow::anyhow!(
+            "Cannot verify standalone ownership or installation access. Reinstall with the verified installer."
+        ),
+    }
+}
+
+fn probe(binary: &Path) -> Ownership {
+    match Install::current() {
+        Ok(i) if i.kind == Kind::Curl && i.binary == binary && i.blocker().is_none() => {
+            Ownership::Unmanaged
+        }
+        _ => Ownership::Conflict,
+    }
+}
+
+fn recorded_install(binary: &Path) -> Result<(Installation, update::Kind)> {
+    let dir = binary.parent().context("missing installation directory")?;
+    let build = BuildIdentity::release(env!("CARGO_PKG_VERSION"), Some(VERSION))?;
+    let current = Installation::new(dir, build, &fs::read(binary)?).map_err(update_error)?;
+    let kind = release::product()?
+        .detect(&current, probe(binary))
+        .map_err(update_error)?;
+    Ok((current, kind))
+}
+
+fn recovered(result: Update) -> Result<i32> {
+    match result {
+        Update::Restored => println!(
+            "Restored the previous binary and receipt. Run forgemap self-update again to continue."
+        ),
+        Update::Completed => println!("Completed the previous update."),
+        _ => bail!("Installation changed during recovery. Run forgemap self-update again."),
+    }
+    Ok(0)
+}
+
+pub fn installer_receipt(assets: &Path, target: &Path) -> Result<()> {
+    let dir = private_dir(target)?;
+    let dest = dir.join(PROGRAM);
+    ensure!(
+        !crate::install::manager_directory(&dir),
+        "A package manager owns this installation directory"
+    );
+    for suffix in ["updating", "preparing", "committed"] {
+        let work = dir.join(format!(".{PROGRAM}.{suffix}"));
+        ensure!(
+            matches!(work.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "Recover the interrupted update before installing again"
+        );
+    }
+    ensure!(
+        !dest.is_symlink() && !dir.join(crate::install::RECEIPT).is_symlink(),
+        "Refusing to overwrite an installation link"
+    );
+    let verified = release::installer_assets(assets)?;
+    ensure!(
+        verified.executable() == fs::read(std::env::current_exe()?)?,
+        "The selected archive contains a different executable"
+    );
+    std::io::stdout().write_all(&verified.receipt(&dir).map_err(update_error)?)?;
+    Ok(())
+}
+
+fn install_lock(dir: &Path) -> Result<fs::File> {
+    let lock = platform::lock_target(dir)?;
+    lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => update_error(update::Error::Busy),
+        fs::TryLockError::Error(error) => error.into(),
+    })?;
+    Ok(lock)
+}
+
+fn replace(
+    path: &Path,
+    latest: &str,
+    before: Option<[u8; 32]>,
+    switching: bool,
+    recorded: Option<&Installation>,
+    force: bool,
+) -> Result<Update> {
     let dir = private_dir(path.parent().context("missing install directory")?)?;
     let target = dir.join(PROGRAM);
-    let bytes = release::binary(latest)?;
-    let hash: [u8; 32] = Sha256::digest(&bytes).into();
-    let lock = platform::lock_target(&dir)?;
-    lock.lock()?;
+    let release = release::binary(latest)?;
+    let bytes = release.executable();
+    let hash: [u8; 32] = Sha256::digest(bytes).into();
+    let _switch_lock = switching.then(|| install_lock(&dir)).transpose()?;
     let found = identity(&target)?;
     if found == Some(hash) {
         ensure!(
             reported_version(&target)? == latest,
             "Installed binary reports a different version"
         );
-        return Ok(());
+        return Ok(Update::Current);
     }
     ensure!(
         found == before && (!switching || found.is_none()),
         "{} already contains a different binary. Nothing was replaced.",
         target.display()
     );
+    ensure!(
+        private_dir(&dir)? == dir
+            && !crate::install::manager_directory(&dir)
+            && (switching || probe(&target) == Ownership::Unmanaged),
+        "Standalone ownership changed. Nothing was replaced."
+    );
     let mut staged = tempfile::Builder::new()
         .suffix(std::env::consts::EXE_SUFFIX)
         .tempfile_in(&dir)?;
-    staged.write_all(&bytes)?;
+    staged.write_all(bytes)?;
     platform::make_executable(staged.as_file())?;
     staged.as_file().sync_all()?;
-    let staged = staged.into_temp_path(); // close the writable fd before exec
+    let staged = staged.into_temp_path();
     ensure!(
         reported_version(&staged)? == latest,
         "The signed binary did not report {latest}. Nothing was replaced."
     );
+    if let Some(installation) = recorded {
+        return release::product()?
+            .apply_verified(installation, release, force, || probe(&target))
+            .map_err(update_error);
+    }
+    ensure!(
+        !crate::install::has_record(&target) && identity(&target)? == before,
+        "Standalone ownership changed. Nothing was replaced."
+    );
+    if switching {
+        let receipt = dir.join(format!(".{PROGRAM}.receipt"));
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(&release.receipt(&dir).map_err(update_error)?)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&receipt)?;
+        if let Err(error) = staged.persist_noclobber(&target) {
+            fs::remove_file(receipt)?;
+            return Err(error.into());
+        }
+        return Ok(Update::Updated);
+    }
+
+    // Only the old updater may maintain the original inode-bound receipt.
+    // A verified reinstall is the explicit switch to a Zunder receipt.
+    eprintln!(
+        "Legacy standalone installation. Reinstall with the verified install.sh to bind the installation to its verified release."
+    );
     if crate::install::has_receipt(&target) {
         let receipt = tempfile::tempdir_in(&dir)?;
         let link = receipt.path().join("receipt");
+        let prior = receipt.path().join("prior");
+        let dest = dir.join(crate::install::RECEIPT);
+        fs::hard_link(&target, &prior)?;
         fs::hard_link(&staged, &link)?;
-        fs::rename(link, dir.join(crate::install::RECEIPT))?;
+        fs::rename(link, &dest)?;
+        if let Err(error) = platform::replace_program(staged, &target) {
+            fs::rename(prior, dest)?;
+            return Err(error);
+        }
+    } else {
+        platform::replace_program(staged, &target)?;
     }
-    platform::replace_program(staged, &target)
+    Ok(Update::Updated)
 }
 
 fn switch(install: &Install, latest: &str) -> Result<()> {
@@ -318,7 +500,7 @@ fn switch(install: &Install, latest: &str) -> Result<()> {
         "The manager owns the standalone destination"
     );
     let before = identity(&target)?;
-    replace(&target, latest, before, true)?;
+    replace(&target, latest, before, true, None, false)?;
     let manager = install.manager().context("No owning manager")?;
     install.check_manager().with_context(||format!(
         "Standalone forgemap {latest} is installed at {}. The {manager} install changed before removal", target.display()

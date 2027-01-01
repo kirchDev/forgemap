@@ -60,6 +60,44 @@ pub fn has_receipt(binary: &Path) -> bool {
         .is_some_and(|dir| platform::is_hard_link(binary, &dir.join(RECEIPT)))
 }
 
+pub fn has_record(binary: &Path) -> bool {
+    binary.parent().is_some_and(|dir| {
+        ["receipt","updating","committed","preparing"].iter().any(|suffix| {
+        let path = dir.join(format!(".{PROGRAM}.{suffix}"));
+        !matches!(path.symlink_metadata(),Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+    })
+}
+
+pub fn manager_directory(dir: &Path) -> bool {
+    let owned = |name| {
+        env_path(name)
+            .and_then(|root| canonicalize(&root.join("bin")).ok())
+            .as_deref()
+            == Some(dir)
+    };
+    dir.ends_with(".cargo/bin")
+        || owned("CARGO_HOME")
+        || owned("CARGO_INSTALL_ROOT")
+        || dir.iter().any(|segment| {
+            ["Cellar", "node_modules", "_npx", ".pnpm", ".volta"]
+                .iter()
+                .any(|name| platform::same_name(&segment.to_string_lossy(), name))
+        })
+        || [
+            "VOLTA_HOME",
+            "PNPM_HOME",
+            "BUN_INSTALL",
+            "npm_config_prefix",
+        ]
+        .iter()
+        .any(|name| {
+            env_path(name)
+                .and_then(|root| canonicalize(&root).ok())
+                .is_some_and(|base| dir.starts_with(base))
+        })
+}
+
 /// The full name, so that `brew` never picks a formula of another tap.
 const FORMULA: &str = "kirchdev/tap/forgemap";
 
@@ -153,7 +191,9 @@ impl Install {
         let shim = env::var_os("FORGEMAP_NPM_BIN").map(PathBuf::from);
         let wrapper = shim.as_deref().and_then(|p| wrapper_root(p, &binary));
         let dir = binary.parent().context("missing binary directory")?;
-        let cargo = env_path("CARGO_HOME").or_else(|| platform::home().map(|p| p.join(".cargo")));
+        let cargo = env_path("CARGO_INSTALL_ROOT")
+            .or_else(|| env_path("CARGO_HOME"))
+            .or_else(|| platform::home().map(|p| p.join(".cargo")));
         let kind = if crate::VERSION.contains("-dev.") {
             Kind::Linked
         } else if let Some(shim) = &shim {
@@ -176,7 +216,8 @@ impl Install {
                 .and_then(|p| canonicalize(&p).ok())
                 .as_deref()
                 == Some(dir)
-                || has_receipt(&binary))
+                || has_receipt(&binary)
+                || has_record(&binary))
         {
             Kind::Curl
         } else {
@@ -251,6 +292,11 @@ impl Install {
     }
 
     pub fn blocker(&self) -> Option<String> {
+        if self.kind != Kind::Curl && has_record(&self.binary) {
+            return Some(
+                "Conflicting standalone and package manager ownership. Nothing was changed.".into(),
+            );
+        }
         match self.kind {
             Kind::Unknown | Kind::Ephemeral | Kind::Project | Kind::Linked => {
                 Some(self.reason().into())
@@ -262,9 +308,11 @@ impl Install {
                 Some("No standalone release for this platform".into())
             }
             Kind::Curl => crate::release::key_blocker().or_else(|| {
-                private_dir(self.binary.parent()?)
-                    .err()
-                    .map(|e| e.to_string())
+                let dir = self.binary.parent()?;
+                if manager_directory(dir) {
+                    return Some("Conflicting standalone and package manager ownership. Nothing was changed.".into());
+                }
+                private_dir(dir).err().map(|e| e.to_string())
             }),
             _ => None,
         }
