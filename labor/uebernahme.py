@@ -1,0 +1,118 @@
+"""uebernahme.py paket | satz | gleich | klein N | teil N | voll N   Labor fuer den Wechsel auf das neue duxt. Liest Caches nur, veroeffentlicht nichts.
+
+A = heutiger Stand mit duxt 0.31.0. B = derselbe Stand mit dem neuen duxt und zwei Render-Threads. C = B mit dem Namen der Linie im Bau `checkout`.
+B und C nutzen dasselbe Paket und denselben Kartensatz. Jeder Bau beginnt ohne Zwischenstaende, wie in der CI."""
+import hashlib, json, os, re, shutil, subprocess, sys, tarfile, time
+from pathlib import Path
+
+STAND, KARTEN = "702deaaa6d199fdc921186c820a35fc6b5cf8061", "52bde70786ed2c75dbb79b434a2099e55858eec7"
+DUXT = os.environ["DUXT"]  # ein Commit aus kirchDev/duxt oder eine veroeffentlichte Version
+TEMP = Path(os.environ["RUNNER_TEMP"])
+PAKET, SAETZE = TEMP / "paket/duxt.tar", {"alt": TEMP / "satz-alt", "neu": TEMP / "satz-neu"}
+CACHE = Path("apps/www/node_modules/.cache/nuxt-seo/og-image")
+
+
+def sh(*befehl, **mehr):
+    return subprocess.run(befehl, check=True, text=True, **mehr)
+
+
+def packen():
+    """Legt das Paket einmal fuer alle Jobs an, mit genau den Dateien, die duxt veroeffentlicht."""
+    quelle = TEMP / "duxt"
+    if re.fullmatch(r"\d+\.\d+\.\d+", DUXT):
+        sh("npm", "pack", f"@kirchdev/duxt@{DUXT}", "--pack-destination", str(TEMP))
+        quelle.mkdir()
+        sh("tar", "-xzf", str(next(TEMP.glob("kirchdev-duxt-*.tgz"))), "-C", str(quelle), "--strip-components=1")
+    else:
+        klon = TEMP / "klon"
+        klon.mkdir()
+        sh("curl", "-fsSL", "--retry", "3", "--max-time", "60", "-o", str(TEMP / "duxt.tgz"), f"https://codeload.github.com/kirchDev/duxt/tar.gz/{DUXT}")
+        sh("tar", "-xzf", str(TEMP / "duxt.tgz"), "-C", str(klon), "--strip-components=1", "--wildcards", "*/packages/duxt/*")
+        paket = klon / "packages/duxt"
+        quelle.mkdir()
+        for name in ["package.json", *json.loads((paket / "package.json").read_text())["files"]]:
+            (shutil.copytree if (paket / name).is_dir() else shutil.copy2)(paket / name, quelle / name)
+    PAKET.parent.mkdir()
+    with tarfile.open(PAKET, "w") as t:
+        for d in sorted(quelle.rglob("*")):
+            if d.is_file():
+                t.add(d, d.relative_to(quelle), filter=lambda i: (setattr(i, "mtime", 0), setattr(i, "uid", 0), setattr(i, "gid", 0), setattr(i, "uname", ""), setattr(i, "gname", ""), i)[-1])
+    print("PAKET", DUXT, hashlib.sha256(PAKET.read_bytes()).hexdigest(), flush=True)
+
+
+def einrichten(name, commit, neu):
+    """Ein eigener Arbeitsbaum je Variante, damit sich die Pakete nicht mischen."""
+    ort = TEMP / name
+    sh("git", "worktree", "add", "--quiet", "--detach", str(ort), commit)
+    sh("pnpm", "install", "--frozen-lockfile", "--silent", cwd=ort / "apps/www")
+    if neu:
+        ziel = (ort / "apps/www/node_modules/@kirchdev/duxt").resolve()
+        alt = json.loads((ziel / "package.json").read_text())
+        shutil.rmtree(ziel)
+        ziel.mkdir()
+        with tarfile.open(PAKET) as t:
+            t.extractall(ziel, filter="data")
+        frisch = json.loads((ziel / "package.json").read_text())
+        assert all(alt.get(f) == frisch.get(f) for f in ("dependencies", "peerDependencies", "engines")), "andere Abhaengigkeiten"
+    return ort
+
+
+def bau(ort, quelle, satz, threads=None, ablegen=None):
+    www = ort / "apps/www"
+    for ordner in (".nuxt", ".output", ".data", "node_modules/.cache"):
+        shutil.rmtree(www / ordner, ignore_errors=True)
+    if satz:
+        shutil.copytree(SAETZE[satz], ort / CACHE)
+    vorher = {k.name for k in (ort / CACHE).glob("*.png")}
+    umgebung = {**os.environ, "DOCS_SOURCE": quelle, "FORGEMAP_OG_CACHE": "true", "LINE": "v0.28", **({"DUXT_PRERENDER_WORKERS": str(threads)} if threads else {})}
+    with open(TEMP / "bau.log", "w+") as log:
+        start = time.monotonic()
+        kind = subprocess.Popen(["pnpm", "generate"], cwd=www, env=umgebung, stdout=log, stderr=subprocess.STDOUT, text=True)
+        _, ende, nutzung = os.wait4(kind.pid, 0)
+        dauer = time.monotonic() - start
+        log.seek(0)
+        text = log.read()
+    if ende:
+        sys.exit(text[-6000:])
+    pruefung = subprocess.run([sys.executable, "scripts/ci/site-check.py", quelle], cwd=ort, capture_output=True, text=True)
+    m = re.search(r"Prerendered (\d+) routes in (?:(\d+)m )?([\d.]+)s", text)
+    if ablegen:
+        shutil.copytree(www / ".output/public", ablegen)
+    return {"sekunden": round(dauer, 2), "cpu": round(nutzung.ru_utime + nutzung.ru_stime, 1), "rss_mb": nutzung.ru_maxrss // 1024, "routen": int(m[1]) if m else None, "rendern": int(m[2] or 0) * 60 + float(m[3]) if m else None,
+            "karten_vorher": len(vorher), "karten_neu": len({k.name for k in (ort / CACHE).glob("*.png")} - vorher), "pruefung": pruefung.returncode, "meldung": (pruefung.stdout.strip().splitlines() or [""])[-1]}
+
+
+def zeigen(**mehr):
+    print("ERGEBNIS", json.dumps(mehr), flush=True)
+
+
+aufgabe = sys.argv[1]
+if aufgabe == "paket":
+    packen()
+elif aufgabe == "satz":
+    neu = einrichten("neu", STAND, True)
+    zeigen(aufgabe="satz", variante="B", quelle="releases", **bau(neu, "releases", None, 2, TEMP / "ausgabe-neu"))
+    shutil.copytree(neu / CACHE, SAETZE["neu"])
+elif aufgabe == "gleich":
+    alt, neu, karten = einrichten("alt", STAND, False), einrichten("neu", STAND, True), einrichten("karten", KARTEN, True)
+    zeigen(aufgabe="gleich", variante="A", quelle="releases", **bau(alt, "releases", "alt", None, TEMP / "ausgabe-alt"))
+    for name, ort in (("B", neu), ("C", karten)):
+        zeigen(aufgabe="gleich", variante=name, quelle="checkout", **bau(ort, "checkout", "neu", 2, TEMP / f"checkout-{name}"))
+    werkzeug = Path(__file__).resolve().parent
+    print("SEITEN alt gegen neu", flush=True)
+    sh(sys.executable, str(werkzeug / "vergleich.py"), str(TEMP / "ausgabe-alt"), str(TEMP / "ausgabe-neu"))
+    print("KARTEN alt gegen neu", flush=True)
+    sh("node", str(werkzeug / "karten.mjs"), str(TEMP / "ausgabe-alt"), str(TEMP / "ausgabe-neu"))
+    sys.path.insert(0, str(werkzeug))
+    from gleichheit import NAME, vergleichen
+    vergleichen("checkout mit neuem duxt: B gegen C, Name der Version angeglichen", TEMP / "checkout-B", TEMP / "checkout-C", ersetzen=NAME, karten=True)
+else:
+    nummer = int(sys.argv[2])
+    quelle = {"klein": "checkout", "teil": f"releases {nummer % 4 + 1}/4", "voll": "releases"}[aufgabe]
+    orte = {"A": einrichten("alt", STAND, False), "B": einrichten("neu", STAND, True)}
+    if aufgabe == "klein":
+        orte["C"] = einrichten("karten", KARTEN, True)
+    namen = list(orte)
+    folge = namen[nummer % len(namen):] + namen[:nummer % len(namen)]
+    for platz, name in enumerate(folge + folge[::-1]):
+        zeigen(aufgabe=aufgabe, runner=nummer, platz=platz, variante=name, quelle=quelle, **bau(orte[name], quelle, "alt" if name == "A" else "neu", None if name == "A" else 2))
