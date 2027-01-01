@@ -131,10 +131,11 @@ fn run(matches: ArgMatches, globals: &Globals) -> Outcome {
     let code = match result {
         Ok(code) => code,
         Err(err) => {
-            if !output::diagnostic(&err) {
+            let v1_error = output::diagnostic(&err);
+            if !v1_error {
                 Mark::Error.labelled("error:", format!("{err:#}"));
             }
-            if name == "grep" { 2 } else { 1 }
+            if v1_error || name == "grep" { 2 } else { 1 }
         }
     };
     match code {

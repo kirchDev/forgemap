@@ -737,7 +737,7 @@ exec /usr/bin/git "$@"
         doc = json.loads(self.cli("config", "--json", "show", "--output-schema", "v1").stdout)
         self.assertEqual(doc["command"], "config show")
         self.assertEqual(doc["data"], json.loads(self.cli("config", "show").stdout))
-        failure = self.cli("path", "--cloned", "team/missing", "--json", "--output-schema=v1", code=1)
+        failure = self.cli("path", "--cloned", "team/missing", "--json", "--output-schema=v1", code=2)
         self.assertFalse(json.loads(failure.stdout)["ok"])
         self.assertEqual(failure.stderr, "")
         for argv in [("--quiet", "list", "--verbose"), ("--json", "list", "--format=yaml"),
