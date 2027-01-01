@@ -2180,9 +2180,9 @@ checksum = "1334c2b6662d2b66a4c0ec57e2d0ad70bd4f8ba687961c3bbd41f1bf2855b2cd"
 
 [[package]]
 name = "zunder-mcp"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ccf394efd917df470de1e2632efbbbcf1af0f4f32b25737fe697378651abe3c"
+checksum = "7abf5e2bc9d68fe04dfeef8ce5e9f3eb9ab57070bb6b25fbaed165c2a1ce5dc6"
 dependencies = [
  "serde",
  "serde_json",
@@ -2206,9 +2206,9 @@ dependencies = [
 
 [[package]]
 name = "zunder-platform"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0acb0f625c22fa7639a8440a79281751eb9481c75d3d5d953b651d917eec46b"
+checksum = "e4f9f6fbf8a89a16de95c94091a17c90ba151d12e74d99d23c752425f5b64010"
 dependencies = [
  "rustix",
  "windows-sys 0.101.0",
