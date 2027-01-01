@@ -1,5 +1,4 @@
 {
-  "lab": "lab",
   "$schema": "https://www.schemastore.org/package.json",
   "name": "forgemap",
   "version": "0.28.0",

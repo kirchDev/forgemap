@@ -113,3 +113,5 @@ fn mcp_workflows() {
 fn t3_workflows() {
     run("t3");
 }
+
+// lab
