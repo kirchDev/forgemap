@@ -61,6 +61,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/plan
         id: plan
+        with:
+          report-unaffected: true
       - name: Inventory the long Windows suites
         if: fromJSON(steps.plan.outputs.jobs).windows
         id: inventory
