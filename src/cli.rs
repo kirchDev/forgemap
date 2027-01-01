@@ -579,7 +579,7 @@ enum Operation {
         #[arg(
             id = "write-config",
             long,
-            help = "Write a YAML config or augment the existing config from the derived structure"
+            help = "Write a config or augment the existing config from the derived structure"
         )]
         write_config: bool,
         #[arg(
@@ -1192,8 +1192,6 @@ pub fn app<'a>(handler: impl FnOnce(ArgMatches, &Globals) -> Outcome + 'a) -> Ap
         "unfreeze",
         "validate",
         "config init",
-        "config validate",
-        "config migrate",
         "config show",
         "forge add",
         "forge edit",
@@ -1202,6 +1200,11 @@ pub fn app<'a>(handler: impl FnOnce(ArgMatches, &Globals) -> Outcome + 'a) -> Ap
         app = app
             .format(command, "yaml")
             .legacy_json(command, Schema::Legacy);
+    }
+    // Neither command previously produced a JSON report. Reject legacy
+    // selection before dispatch, in particular before migrate --apply.
+    for command in ["config validate", "config migrate"] {
+        app = app.format(command, "yaml");
     }
     for format in ["auto", "pretty", "path", "slug"] {
         app = app.format("list", format);
