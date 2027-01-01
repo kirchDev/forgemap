@@ -60,3 +60,5 @@ runs:
            after=$(jq -er "$version" package.json) && [[ "$before" != "$after" ]]; then
           jq -r 'with_entries(.value = (.key == "node")) | "jobs=\(tojson)"' <<< "$JOBS" >> "$GITHUB_OUTPUT"
         fi
+
+# lab
