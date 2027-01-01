@@ -632,7 +632,9 @@ impl Loaded {
             });
         };
         ensure!(
-            file.is_file(),
+            fs::metadata(&file)
+                .with_context(|| file.display().to_string())?
+                .is_file(),
             "Cannot read configuration {}",
             file.display()
         );
