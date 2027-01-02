@@ -1,0 +1,62 @@
+# Only the success and skipped-source controls may pass. No actions, secrets or writes.
+name: Verify the site generation barrier
+on:
+  push:
+    branches: [lab/10wh3-zip-site-cards-guard]
+permissions: {}
+cache-mode: read
+jobs:
+  verify:
+    name: Site barrier ${{ matrix.case }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        case: [valid, superseded, install-early, install-late, restore-error]
+    env:
+      TRIAL: ${{ matrix.case }}
+    steps:
+      - name: Choose source
+        id: source
+        run: |
+          set -eu
+          if [[ "$TRIAL" != superseded ]]; then echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Install dependencies
+        id: dependencies
+        if: steps.source.outputs.commit != ''
+        background: true
+        run: |
+          set -eu
+          if [[ "$TRIAL" == install-early ]]; then echo "early controlled failure"; exit 41; fi
+          sleep 2
+          if [[ "$TRIAL" == install-late ]]; then echo "late controlled failure"; exit 42; fi
+          touch "$RUNNER_TEMP/installed"
+
+      - name: Restore cards
+        if: steps.source.outputs.commit != ''
+        id: restored
+        run: |
+          set -eu
+          if [[ "$TRIAL" == restore-error ]]; then echo "controlled cache failure"; exit 43; fi
+          if [[ "$TRIAL" == install-early ]]; then sleep 2; fi
+          touch "$RUNNER_TEMP/restored"
+
+      - wait: dependencies
+
+      - name: Generate the pages
+        if: steps.source.outputs.commit != ''
+        id: generate
+        run: |
+          set -eu
+          test "$TRIAL" = valid
+          test -e "$RUNNER_TEMP/installed"
+          test -e "$RUNNER_TEMP/restored"
+          echo "cards=checked" >> "$GITHUB_OUTPUT"
+          echo "generated exactly once"
+
+      - name: Confirm that the cache could be saved
+        if: steps.generate.outputs.cards != ''
+        run: test "$TRIAL" = valid
