@@ -1,0 +1,78 @@
+name: Check the result of a skipped job
+on:
+  push:
+    branches: [lab/10wh3-skipped]
+permissions: {}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - id: plan
+        run: echo 'jobs={"delivery":true,"independent":true}' >> "$GITHUB_OUTPUT"
+  delivery:
+    needs: plan
+    if: github.ref != 'refs/heads/lab/10wh3-skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: exit 1
+  independent:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Independent check completed"
+  verify:
+    needs: [plan, delivery, independent]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Confirm that GitHub omitted only the requested job
+        id: inputs
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -e '.plan.result == "success" and .independent.result == "success" and .delivery.result == "skipped"' <<< "$RESULTS"
+          jq -e '(.plan.outputs.jobs | fromjson) == {"independent":true,"delivery":true}' <<< "$RESULTS"
+          optional=$(jq -c '.plan.outputs.jobs |= (fromjson | .delivery = false | tojson)' <<< "$RESULTS")
+          echo "optional=$optional" >> "$GITHUB_OUTPUT"
+          echo "missing=$(jq -c 'del(.delivery)' <<< "$RESULTS")" >> "$GITHUB_OUTPUT"
+          echo "missing_optional=$(jq -c 'del(.delivery)' <<< "$optional")" >> "$GITHUB_OUTPUT"
+      - name: Unexpected skip
+        id: unexpected
+        uses: kirchDev/workflows/.github/actions/ci-gate@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+        continue-on-error: true
+        with:
+          needs: ${{ toJSON(needs) }}
+      - name: Planned skip
+        id: planned
+        uses: kirchDev/workflows/.github/actions/ci-gate@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+        with:
+          needs: ${{ steps.inputs.outputs.optional }}
+      - name: Missing dependency
+        id: missing
+        uses: kirchDev/workflows/.github/actions/ci-gate@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+        continue-on-error: true
+        with:
+          needs: ${{ steps.inputs.outputs.missing }}
+      - name: Missing optional dependency
+        id: optional
+        uses: kirchDev/workflows/.github/actions/ci-gate@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+        continue-on-error: true
+        with:
+          needs: ${{ steps.inputs.outputs.missing_optional }}
+      - name: Check all four outcomes
+        if: always()
+        env:
+          SKIPPED: ${{ steps.unexpected.outcome }}
+          PLANNED: ${{ steps.planned.outcome }}
+          ABSENT: ${{ steps.missing.outcome }}
+          OPTIONAL: ${{ steps.optional.outcome }}
+        run: |
+          echo "Gate results $SKIPPED $PLANNED $ABSENT $OPTIONAL"
+          test "$SKIPPED $PLANNED $ABSENT $OPTIONAL" = "failure success failure failure"
