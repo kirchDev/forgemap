@@ -322,16 +322,24 @@ jobs:
   # The report waits for this job, so it does not wait for the plan but takes
   # the same decision itself.
   coverage:
-    name: Rust coverage
+    name: Rust coverage (${{ matrix.part }})
+    # `rest` leaves them empty, because only the other job sees all tests.
     outputs:
-      attempt: ${{ github.run_attempt }}
-      measured: ${{ steps.measure.outcome }}
+      attempt: ${{ matrix.part != 'rest' && github.run_attempt || '' }}
+      measured: ${{ matrix.part == 'all' && steps.measure.outcome || matrix.part == 'collection' && steps.report.outcome || '' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    permissions:
+      contents: read
+      actions: read
     cache-mode: write
     # The plan job says why this is 24.04 and when to go back. The Rust job runs
     # the same tests and stays on ubuntu-latest, so both images are tested.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["collection","rest"]' || '["all"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -358,15 +366,40 @@ jobs:
           shared-key: coverage-0.9.3
           workspaces: . -> target/llvm-cov-target
           cmd-format: bash scripts/ci/pinned-rust.sh {0}
+          save-if: ${{ github.event_name == 'push' }}
       # The script needs no packages, so the Node of the runner image is enough.
-      - run: node --run test:coverage
+      - name: Measure the coverage
         id: measure
         if: fromJSON(steps.plan.outputs.jobs).coverage
+        env:
+          PART: ${{ matrix.part }}
+        run: bash scripts/ci/coverage.sh "$PART"
+      # Both jobs start at once and take about the same time. A third job for
+      # the report would have to fetch the programs and add its own start.
+      - name: Wait for the other tests
+        id: rest
+        if: matrix.part == 'collection' && fromJSON(steps.plan.outputs.jobs).coverage
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB: Rust coverage (rest)
+        run: bash scripts/ci/coverage.sh wait
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.part == 'collection' && fromJSON(steps.plan.outputs.jobs).coverage
+        with:
+          name: coverage-rest-${{ steps.rest.outputs.attempt }}
+          path: target/llvm-cov-target
+      - name: Report on all tests with the floor
+        id: report
+        if: matrix.part == 'collection' && fromJSON(steps.plan.outputs.jobs).coverage
+        run: bash scripts/ci/coverage.sh report
+      # GitHub accepts a second upload of the same name and may then return the
+      # older one. So every attempt has its own names.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: fromJSON(steps.plan.outputs.jobs).coverage-report
         with:
-          name: coverage-${{ github.run_attempt }}
-          path: coverage/lcov.info
+          name: coverage-${{ matrix.part == 'rest' && 'rest-' || '' }}${{ github.run_attempt }}
+          path: coverage/${{ matrix.part == 'rest' && 'rest.profraw' || 'lcov.info' }}
           if-no-files-found: error
           retention-days: 7
 
