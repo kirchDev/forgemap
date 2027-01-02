@@ -11,12 +11,6 @@ WORKFLOWS = Path(".github/workflows")
 
 # Whatever runs in one of these jobs could replace a dependency of the next release.
 WRITERS = {
-    "ci.yml rust": "compiled dependencies for Clippy and the tests",
-    "ci.yml cargo": "compiled dependencies for the type check, build and benchmark",
-    "ci.yml windows-build": "compiled dependencies and crate sources of the Windows fixtures",
-    "ci.yml windows-extra": "compiled dependencies for Clippy and the launcher",
-    "ci.yml binaries": "compiled dependencies of the release builds",
-    "ci.yml coverage": "instrumented dependencies",
     "promotion-pr.yml promotion-pr": "never runs on main",
     "release.yml site-build": "social cards",
     "site.yml build": "social cards, also on dev for its pull requests",
@@ -106,6 +100,17 @@ class RunnerImages(unittest.TestCase):
     def test_the_shared_rust_jobs_ignore_the_other_toolchains_too(self):
         [call] = [job for _, job, _, _ in jobs(WORKFLOWS / "ci.yml") if "/_ci-rust.yml@" in job]
         self.assertIn("\n      cache-pinned-toolchain-only: true\n", call)
+
+
+class WindowsCache(unittest.TestCase):
+    def test_exactly_one_job_saves_the_dependencies_of_the_windows_tests(self):
+        workflow = {name: job for name, job, _, _ in jobs(WORKFLOWS / "ci.yml")}
+        build, extra = workflow["windows-build"], workflow["windows-extra"]
+        self.assertIn("shared-key: windows-tests\n", build)
+        self.assertIn("save-if: ${{ github.event_name == 'push' }}", build)
+        self.assertIn("shared-key: windows-${{ matrix.task }}\n", extra)
+        self.assertIn("save-if: ${{ matrix.task != 'tests' || github.event_name == 'pull_request' }}", extra)
+        self.assertRegex(extra, r"task: \[[^\]]*\btests\b")
 
 
 if __name__ == "__main__":
