@@ -1,0 +1,167 @@
+# Controlled readback only. No Cloudflare, cache writer or publication.
+name: Verify site generation with both input orders
+on:
+  push:
+    branches: [lab/10wh3-zip-site-cards-build]
+permissions:
+  actions: read
+  contents: read
+cache-mode: read
+jobs:
+  cards:
+    name: Site inputs ${{ matrix.pair }} ${{ matrix.arm }}
+    timeout-minutes: 12
+    runs-on: ubuntu-24.04
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            arm: A
+            source: checkout
+            revision: 5491873422beb0bcedfb81303f0dae43280bd616
+            images: 146
+            expected: d552181419b6ceabf841e6effc1960b20036112452f5f7baa248df9be757db13
+          - pair: 1
+            arm: B
+            source: checkout
+            revision: 5491873422beb0bcedfb81303f0dae43280bd616
+            images: 146
+            expected: d552181419b6ceabf841e6effc1960b20036112452f5f7baa248df9be757db13
+          - pair: 2
+            arm: B
+            source: releases
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            images: 621
+            expected: 5c43d7ebd4968fc2b63a8049c9ecae6a556984cb4dcefdfee6318d0d38c7c53c
+          - pair: 2
+            arm: A
+            source: releases
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            images: 621
+            expected: 5c43d7ebd4968fc2b63a8049c9ecae6a556984cb4dcefdfee6318d0d38c7c53c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          ref: ${{ matrix.revision }}
+          # The pages show when they were last changed, read from the history.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # nuxt-og-image keys each card by its content, its template and its own
+      # version. Packages, fonts, logos and settings of this folder draw it too. So
+      # every file counts, except for the two that only choose the release lines.
+      # A new line adds cards, so the name of a set holds the newest one. A pull
+      # request reads the set of dev or main and only saves some if there is none.
+      - name: Identify the card renderer
+        id: cards
+        run: |
+          set -euo pipefail
+          node=$(node --version)
+          files=$(git ls-files -s apps/www ':!apps/www/sources/parts.ts' ':!apps/www/sources/releases/nuxt.config.ts')
+          newest=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname:lstrip=2)' 'refs/tags/v*')
+          echo "prefix=cards-v2-$RUNNER_OS-$RUNNER_ARCH-$node-$(sha256sum <<< "$files" | cut -c1-40)-" >> "$GITHUB_OUTPUT"
+          echo "line=${newest%.*}" >> "$GITHUB_OUTPUT"
+      - name: Check the release source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          test "${{ steps.cards.outputs.line }}" = v0.29
+          test "${{ steps.cards.outputs.prefix }}" = cards-v2-Linux-X64-v24.22.3-82993483c1892d8cbe2f6ce00569ef90f9aafd3f-
+          echo "start-ns $(date +%s%N)"
+      - name: Install dependencies
+        if: matrix.arm == 'A'
+        working-directory: apps/www
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+      - name: Install dependencies
+        if: matrix.arm == 'B'
+        id: dependencies
+        background: true
+        working-directory: apps/www
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restored
+        with:
+          path: apps/www/node_modules/.cache/nuxt-seo/og-image
+          key: ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-
+          restore-keys: |
+            ${{ steps.cards.outputs.prefix }}${{ matrix.source }}-
+            ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+      - wait: dependencies
+      - name: Verify the original cards and the frozen installation
+        working-directory: apps/www
+        env:
+          CACHE_KEY: ${{ steps.restored.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          echo "ready-ns $(date +%s%N)"
+          test "$CACHE_KEY" = cards-v2-Linux-X64-v24.22.3-82993483c1892d8cbe2f6ce00569ef90f9aafd3f-releases-v0.29-b2d151ad636fc838
+          cards=node_modules/.cache/nuxt-seo/og-image
+          (cd "$cards" && sha256sum -- *.png | cmp -s - .checksums)
+          test "$(wc -l < "$cards/.checksums")" = 622
+          test "$(sha256sum < "$cards/.checksums" | cut -c1-64)" = b2d151ad636fc838a531c19ff00bd83477210324c661187d508a2df56fd204b3
+          echo "checked-ns $(date +%s%N)"
+          git diff --exit-code -- pnpm-lock.yaml package.json
+          test -x node_modules/.bin/nuxt
+          test -x node_modules/.bin/wrangler
+          test "$(pnpm --version)" = 12.27.0
+          node -e "for (const name of ['@kirchdev/duxt', 'nuxt', 'wrangler']) console.log(name, require('./node_modules/' + name + '/package.json').version)"
+          sha256sum pnpm-lock.yaml node_modules/.pnpm/lock.yaml "$cards/.checksums"
+          echo "proof-ns $(date +%s%N)"
+          echo "inputs verified $CACHE_KEY"
+      - name: Generate the pages
+        id: generate
+        # The slowest build took 4 minutes. A page that never ends must not hold the job.
+        timeout-minutes: 8
+        working-directory: apps/www
+        env:
+          DOCS_SOURCE: ${{ matrix.source }}
+          # Without this, duxt renders the pages with a single thread.
+          DUXT_PRERENDER_WORKERS: 2
+          FORGEMAP_OG_CACHE: 'true'
+          LINE: ${{ steps.cards.outputs.line }}
+        run: |
+          set -euo pipefail
+          cards=node_modules/.cache/nuxt-seo/og-image
+          if [[ -d "$cards" ]] && ! (cd "$cards" && sha256sum -- *.png | cmp -s - .checksums); then
+            echo "::warning::Discarding an incomplete image cache"
+            mv "$cards" "$RUNNER_TEMP/invalid-og-cache"
+          fi
+          pnpm generate
+          if compgen -G "$cards/*.png" > /dev/null; then
+            (cd "$cards" && sha256sum -- *.png > .checksums)
+            echo "cards=$LINE-$(sha256sum < "$cards/.checksums" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Nuxt also succeeds without most of the pages or with old ones. After a failure
+      # here, no step stores cards or a site, and the job counts as a failed build.
+      - name: Check the generated pages
+        id: check
+        env:
+          DOCS_SOURCE: ${{ matrix.source }}
+        run: python3 scripts/ci/site-check.py "$DOCS_SOURCE"
+
+      - name: Check every rendered image against its original
+        working-directory: apps/www/.output/public
+        env:
+          SIZE: ${{ matrix.images }}
+          EXPECTED: ${{ matrix.expected }}
+        run: |
+          set -euo pipefail
+          echo "site-ns $(date +%s%N)"
+          find . -type f -name '*.png' -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/images"
+          wc -l "$RUNNER_TEMP/images"
+          sha256sum "$RUNNER_TEMP/images"
+          test "$(wc -l < "$RUNNER_TEMP/images")" = "$SIZE"
+          test "$(sha256sum < "$RUNNER_TEMP/images" | cut -c1-64)" = "$EXPECTED"
