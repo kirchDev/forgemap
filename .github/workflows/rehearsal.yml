@@ -1,0 +1,147 @@
+# Disposable read-only reconstruction of an already public release.
+name: Check the release inventory before download
+on:
+  push:
+    branches: [lab/10wh3-zip-stage-pilot]
+permissions:
+  actions: read
+  contents: read
+cache-mode: read
+jobs:
+  compare:
+    name: Select ${{ matrix.pair }} ${{ matrix.order }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        include:
+          - pair: 1
+            order: AC
+          - pair: 2
+            order: CA
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b547b53066ca47d57e7562b8bda982813fe98901
+          persist-credentials: false
+      - run: scripts/release/minisign.sh
+      - name: Prepare the comparison
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b547b53066ca47d57e7562b8bda982813fe98901
+          gh version
+          python3 --version
+          cat >"$RUNNER_TEMP/expected.json" <<'PROOF'
+          {
+            "files": {
+              "SHA256SUMS": "a7cc56c636922b98e23275bd00fce2496f6f1a6baca0a69fcdb166aa8e98ae4f",
+              "forgemap-aarch64-apple-darwin.tar.gz": "5e9f9cc4b73d7d44cfbf186a63192aa656bea2855f2a70b141509111afbd0e06",
+              "SHA256SUMS.sig": "023716916b5bcf68ba38901685bb308bd0e584235c7f5bfb386346caeb2bc1f3",
+              "forgemap-aarch64-apple-darwin.tar.gz.sig": "2e00adbc90c60610cf4990e9e9f1661e69b580d1d91ec4eee10c59c8bfd1d1a1",
+              "forgemap-aarch64-unknown-linux-musl.tar.gz": "0b60400619cc3aad83e24a537ee45f292556bece892d4a4c36711e7daa22aa04",
+              "forgemap-aarch64-unknown-linux-musl.tar.gz.sig": "04fc30e3282b1fe8be485b4392ddc4eb547b8cd111cadbfd6f54d13b441c7bf7",
+              "forgemap-x86_64-apple-darwin.tar.gz": "889968d7e431afdad1a1e7a3282f136380e75727bf495208dbdf52cfa5293872",
+              "forgemap-x86_64-apple-darwin.tar.gz.sig": "af933c07d7d3b7537ce2d33b88323482bbdaa509a30d7ece55fa4641d9ee3d23",
+              "forgemap-x86_64-pc-windows-msvc.tar.gz": "bd241527cbc03302d4edd9319c215e6a86566b6b76e43afe7099b34a75fa6a77",
+              "forgemap-x86_64-pc-windows-msvc.tar.gz.sig": "5eeae87f9460c57938905b58f8845a092958a35d33205e51df1839495e5bfd0e",
+              "forgemap-x86_64-unknown-linux-musl.tar.gz": "2b27f4a1f940b48b298b8c3be07492a37988851b836cc4f54aa54d5301371571",
+              "forgemap-x86_64-unknown-linux-musl.tar.gz.sig": "e583625127d1400d858b71e8124ba6cc26feb8d99315b3e859f6718539f39592",
+              "forgemap.schema.json": "ec3cc65c15a57caf2c79e4de6c37a351676a8d85902ebedc88ad8eeb780ef226",
+              "forgemap.schema.json.sig": "e47ef2707bf4710dd5cdc4fc730d8e0a4a8dfdd316f14f8da9868e5e5b9e8927",
+              "install.sh": "7c51d4c9b90edbe15d2beac44801538405d9667cff54fb34665312950746850e",
+              "install.sh.sig": "343b406fa9f5b647208299174742886f04e3d9b39857cf4cb8e6b454346af2bb"
+            },
+            "ids": [
+              18413588572,
+              18413652143,
+              18413866072,
+              18414031264,
+              18414295223
+            ],
+            "sha": "b547b53066ca47d57e7562b8bda982813fe98901",
+            "patch": "--- a/scripts/release/assets.py\n+++ b/scripts/release/assets.py\n@@ -10,6 +10,7 @@\n import tarfile\n import time\n import zipfile\n+from concurrent.futures import ThreadPoolExecutor\n from datetime import datetime\n from hashlib import sha256 as digest\n \n@@ -40,9 +41,14 @@\n                 \"Expected this release run on main at the triggering revision\")\n         return datetime.fromisoformat(info[\"run_started_at\"])\n \n-    start = started(build)\n-    end = started(build + 1) if build < current else None\n-    data = json.loads(api(f\"{path}/artifacts?per_page=100\"))\n+    # The inventory and attempt boundaries are independent reads from this run.\n+    # Do not select any files until every response has been checked.\n+    with ThreadPoolExecutor(max_workers=2) as pool:\n+        first = pool.submit(started, build)\n+        following = pool.submit(started, build + 1) if build < current else None\n+        data = json.loads(api(f\"{path}/artifacts?per_page=100\"))\n+        start = first.result()\n+        end = following.result() if following else None\n     require(data[\"total_count\"] == len(data[\"artifacts\"]), \"Incomplete build artifact inventory\")\n     found = {}\n     for item in data[\"artifacts\"]:\n",
+            "code": [
+              "c539fec1b15c76478f1a3d1977330ead9b2fd58b2701b422240423e52e3e8aca",
+              "32d321a92042e3cca5a6d9b5ff1a3d81664aeaec0cdc3fce2ece27a3e9927290"
+            ]
+          }
+          PROOF
+          cat >"$RUNNER_TEMP/compare.py" <<'PYTHON'
+          """Read back one exact public release with the original and the proposed helper."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import time
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          if len(sys.argv) > 1:
+              started = float(sys.argv[1])
+              sys.path.insert(0, "scripts/release")
+              import assets
+              timing = {}
+              api = assets.api
+              select = assets.select_binaries
+              def read(path):
+                  start = time.monotonic()
+                  response = api(path)
+                  timing[path] = [round(start-started, 5), round(time.monotonic()-started, 5)]
+                  return response
+              def inventory():
+                  timing["begin"] = time.monotonic()-started
+                  result = select()
+                  timing["selected"] = time.monotonic()-started
+                  timing["artifacts"] = sorted(item["id"] for item in result.values())
+                  return result
+              assets.api = read
+              assets.select_binaries = inventory
+              assets.stage()
+              timing["stage"] = time.monotonic()-started
+              print("OBSERVED", json.dumps(timing), flush=True)
+              sys.exit(0)
+
+          assert os.environ["ORDER"] in ("AC", "CA")
+          original = Path("scripts/release/assets.py")
+          expected = json.load(open(os.environ["RUNNER_TEMP"] + "/expected.json"))
+          work = Path(os.environ["RUNNER_TEMP"]) / "readback"
+          work.mkdir()
+          before = original.read_bytes()
+          subprocess.run(["git", "apply", "--check", "-"], input=expected["patch"].encode(), check=True)
+          subprocess.run(["git", "apply", "-"], input=expected["patch"].encode(), check=True)
+          after = original.read_bytes()
+          assert [digest(before), digest(after)] == expected["code"]
+          for arm in os.environ["ORDER"]:
+              original.write_bytes({"A": before, "C": after}[arm])
+              receipt = work / (arm + "-output")
+              env = dict(os.environ, GITHUB_SHA=expected["sha"], GITHUB_RUN_ATTEMPT="1",
+                         GITHUB_RUN_ID="53169639556", BUILD_ATTEMPT="1", GITHUB_OUTPUT=str(receipt), TAG="v0.29.0")
+              assert not Path("dist/release").exists() and not receipt.exists()
+              start = time.monotonic()
+              p = subprocess.run([sys.executable, "-B", __file__, str(start)], env=env, text=True,
+                                 stdout=subprocess.PIPE, check=True)
+              elapsed = time.monotonic()-start
+              values = [json.loads(line[len("OBSERVED "):]) for line in p.stdout.splitlines() if line.startswith("OBSERVED ")]
+              result, = values
+              assert result["artifacts"] == expected["ids"], result["artifacts"]
+              result["whole_process"] = elapsed
+              state = dict(line.split("=", 1) for line in receipt.read_text().splitlines())
+              assert state["draft"] == "false" and state["manifest"] == expected["files"]["SHA256SUMS"]
+              release = Path("dist/release")
+              assert {f.name: digest(f.read_bytes()) for f in release.iterdir()} == expected["files"]
+              result.update(manifest=state["manifest"], release=state["release-id"], code=digest(original.read_bytes()))
+              print("MEASURE", arm, json.dumps(result, sort_keys=True), flush=True)
+              shutil.move(release, work / arm)
+          PYTHON
+      - name: Check both inventories, archives and public signatures
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          ORDER: ${{ matrix.order }}
+        run: python3 -B "$RUNNER_TEMP/compare.py"
