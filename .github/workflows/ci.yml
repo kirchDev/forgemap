@@ -213,6 +213,9 @@ jobs:
         with:
           cache-bin: false
           shared-key: windows-tests
+          # A PR has 36 workers waiting for this archive. The other test job
+          # builds the same dependencies and can save them instead.
+          save-if: ${{ github.event_name == 'push' }}
           cmd-format: python scripts/ci/background-rust.py {0}
       - wait: [rust, sources]
       - name: Drop what a failed restore left
@@ -296,7 +299,7 @@ jobs:
         with:
           cache-bin: false
           shared-key: windows-${{ matrix.task }}
-          save-if: ${{ matrix.task != 'tests' }}
+          save-if: ${{ matrix.task != 'tests' || github.event_name == 'pull_request' }}
           cmd-format: python scripts/ci/background-rust.py {0}
       - wait: rust
       - name: Clippy on Windows
@@ -312,6 +315,16 @@ jobs:
         if: matrix.task == 'tests'
         run: python scripts/ci/windows-rest.py
 
+  # Give only Windows a head start. The other four native builds still need
+  # the plan, so a change to the README cannot reserve a Mac.
+  windows-native:
+    name: Windows release build
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    cache-mode: write
+    uses: ./.github/workflows/binaries.yml
+    with:
+      windows-only: true
+
   binaries:
     name: Native binaries
     needs: plan
@@ -319,19 +332,29 @@ jobs:
     cache-mode: write
     uses: ./.github/workflows/binaries.yml
 
-  # The report waits for this job, so it does not wait for the plan but takes
-  # the same decision itself.
+  # Start the coverage jobs before the plan. A push still runs the entire suite once.
   coverage:
-    name: Rust coverage
+    name: Rust coverage (${{ matrix.part }})
     outputs:
-      attempt: ${{ github.run_attempt }}
       measured: ${{ steps.measure.outcome }}
+      first: ${{ matrix.part == 'first' && steps.upload.outputs.artifact-id || '' }}
+      first-digest: ${{ matrix.part == 'first' && steps.measure.outputs.digest || '' }}
+      second: ${{ matrix.part == 'second' && steps.upload.outputs.artifact-id || '' }}
+      second-digest: ${{ matrix.part == 'second' && steps.measure.outputs.digest || '' }}
+      fixtures: ${{ matrix.part == 'fixtures' && steps.upload.outputs.artifact-id || '' }}
+      fixtures-digest: ${{ matrix.part == 'fixtures' && steps.measure.outputs.digest || '' }}
+      rest: ${{ matrix.part == 'rest' && steps.upload.outputs.artifact-id || '' }}
+      rest-digest: ${{ matrix.part == 'rest' && steps.measure.outputs.digest || '' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     cache-mode: write
     # The plan job says why this is 24.04 and when to go back. The Rust job runs
     # the same tests and stays on ubuntu-latest, so both images are tested.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["first","second","fixtures","rest"]' || '["all"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -341,7 +364,7 @@ jobs:
         id: plan
       - name: Install cargo-llvm-cov 0.9.3
         if: fromJSON(steps.plan.outputs.jobs).coverage
-        run: |
+        run: &install-coverage |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           curl --retry 3 -fsSL -o cov.tar.gz https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.3/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
@@ -358,12 +381,62 @@ jobs:
           shared-key: coverage-0.9.3
           workspaces: . -> target/llvm-cov-target
           cmd-format: bash scripts/ci/pinned-rust.sh {0}
-      # The script needs no packages, so the Node of the runner image is enough.
-      - run: node --run test:coverage
+          save-if: ${{ matrix.part == 'all' || matrix.part == 'rest' }}
+      - name: Measure the coverage
         id: measure
         if: fromJSON(steps.plan.outputs.jobs).coverage
+        env:
+          PART: ${{ matrix.part }}
+        run: bash scripts/ci/coverage.sh "$PART"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: fromJSON(steps.plan.outputs.jobs).coverage-report
+        id: upload
+        if: fromJSON(steps.plan.outputs.jobs).coverage-join
+        with:
+          name: profile-${{ matrix.part }}-${{ github.run_attempt }}
+          path: coverage/${{ matrix.part }}.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Let GitHub follow the actual dependency on every producer on partial reruns.
+  # Use artifact IDs, since some profiles may be from an earlier attempt.
+  coverage-join:
+    name: Rust coverage total
+    needs: [plan, coverage]
+    if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).coverage-join
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      measured: ${{ steps.report.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that every job produced its profile
+        env:
+          IDS: &profiles ${{ format('{0},{1},{2},{3}', needs.coverage.outputs.first, needs.coverage.outputs.second, needs.coverage.outputs.fixtures, needs.coverage.outputs.rest) }}
+        run: '[[ "$IDS" =~ ^[0-9]+,[0-9]+,[0-9]+,[0-9]+$ ]]'
+      - run: rustup component add llvm-tools-preview
+        id: llvm
+        background: true
+      - name: Install cargo-llvm-cov 0.9.3
+        run: *install-coverage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: *profiles
+          path: coverage
+          merge-multiple: true
+      - wait: llvm
+      - name: Report on all tests with the floor
+        id: report
+        env:
+          FIRST: ${{ needs.coverage.outputs.first-digest }}
+          SECOND: ${{ needs.coverage.outputs.second-digest }}
+          FIXTURES: ${{ needs.coverage.outputs.fixtures-digest }}
+          REST: ${{ needs.coverage.outputs.rest-digest }}
+        run: bash scripts/ci/coverage.sh report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-${{ github.run_attempt }}
           path: coverage/lcov.info
@@ -372,7 +445,7 @@ jobs:
 
   coverage-report:
     name: Coverage report
-    needs: [plan, coverage]
+    needs: [plan, coverage-join]
     if: github.event_name == 'pull_request' && fromJSON(needs.plan.outputs.jobs).coverage-report
     permissions:
       contents: read
@@ -380,7 +453,7 @@ jobs:
       checks: write
     uses: kirchDev/workflows/.github/workflows/_coverage.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
     with:
-      artifact: coverage-${{ needs.coverage.outputs.attempt }}
+      artifact: coverage-${{ needs.coverage-join.outputs.attempt }}
       reports: lcov.info
       runner: ubuntu-24.04
       gate: false
@@ -431,8 +504,10 @@ jobs:
         windows-build,
         windows,
         windows-extra,
+        windows-native,
         binaries,
         coverage,
+        coverage-join,
         coverage-report,
         site,
         delivery
@@ -451,6 +526,11 @@ jobs:
         run: |
           echo "::error::The plan asked for the Windows build, but its job did not build."
           exit 1
+      - name: Require the Windows release build and its smoke test
+        if: fromJSON(needs.plan.outputs.jobs).windows-native && needs.windows-native.outputs.windows == ''
+        run: |
+          echo "::error::The plan asked for the Windows release archive, but the build did not provide it."
+          exit 1
       # The coverage job starts before the plan, too. It must have measured
       # exactly when the plan asked for it.
       - name: Hold the coverage job to the plan
@@ -458,6 +538,9 @@ jobs:
         run: |
           echo "::error::The plan and the coverage job disagree about the measurement."
           exit 1
+      - name: Require a complete coverage report
+        if: fromJSON(needs.plan.outputs.jobs).coverage-join && needs.coverage-join.outputs.measured != 'success'
+        run: exit 1
       # The same holds for the website. Each of its parts must have its pages.
       - name: Hold the website to the plan
         if: fromJSON(needs.plan.outputs.jobs).site && needs.site.outputs.generated == ''
