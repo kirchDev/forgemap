@@ -1,0 +1,40 @@
+name: Check installed copies of v0.29.0
+on:
+  push:
+    branches: [lab/10wh3-installed-brew]
+cache-mode: none
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Start ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04 }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { platform: darwin-arm64, runner: macos-15 }
+          - { platform: darwin-x64, runner: macos-15-intel }
+    env:
+      TARGET: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Fetch the signed image from npm and install with a loopback registry
+        if: 'false'
+        run: python -B scripts/ci/installed-readback.py npm
+      - name: Read back the published formula with a private Homebrew prefix and local tap
+        if: "!cancelled() && (matrix.platform == 'linux-x64' || matrix.platform == 'linux-arm64' || matrix.platform == 'darwin-arm64' || matrix.platform == 'darwin-x64')"
+        run: python -B scripts/ci/installed-readback.py brew
