@@ -1,0 +1,106 @@
+# Temporary transfer benchmark. Only public, already signed release files.
+name: Signed artifact transport
+on:
+  push:
+    branches: [lab/10wh3-zip-pilot]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+jobs:
+  verify:
+    name: ZIP ${{ matrix.pair }} ${{ matrix.sequence }}
+    timeout-minutes: 8
+    runs-on: ubuntu-24.04
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            sequence: AB
+            first: '6'
+            second: '0'
+          - pair: 2
+            sequence: BA
+            first: '0'
+            second: '6'
+
+    env:
+      TAG: v0.29.0
+      MANIFEST_SHA: a7cc56c636922b98e23275bd00fce2496f6f1a6baca0a69fcdb166aa8e98ae4f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b547b53066ca47d57e7562b8bda982813fe98901
+          persist-credentials: false
+      - run: scripts/release/minisign.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53169639556'
+          name: signed-release-53169639556-1
+          path: dist/release
+      - name: Check the original manifest and all signatures
+        run: |
+          python3 -B -c 'import os, sys; sys.path.insert(0,"scripts/release"); import assets; assets.verify_signed(os.environ["MANIFEST_SHA"])'
+
+      - name: Begin first upload
+        run: echo "start-first $(date +%s%N)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: first
+        with:
+          name: lab-zip-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.pair }}-first
+          compression-level: ${{ matrix.first }}
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record first artifact
+        env:
+          ID: ${{ steps.first.outputs.artifact-id }}
+          DIGEST: ${{ steps.first.outputs.artifact-digest }}
+        run: |
+          echo "uploaded-first $(date +%s%N)"
+          test -n "$ID" && test -n "$DIGEST"
+          echo "result-first $ID $DIGEST"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.first.outputs.artifact-id }}
+          merge-multiple: true
+          path: check-first
+      - name: Read back every byte and verify the first copy
+        run: |
+          echo "downloaded-first $(date +%s%N)"
+          diff -qr dist/release check-first
+          python3 -B -c 'import os, sys, pathlib; sys.path.insert(0,"scripts/release"); import assets; assets.RELEASE=pathlib.Path("check-first"); assets.verify_signed(os.environ["MANIFEST_SHA"])'
+          echo "verified-first $(date +%s%N)"
+
+      - name: Begin second upload
+        run: echo "start-second $(date +%s%N)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: second
+        with:
+          name: lab-zip-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.pair }}-second
+          compression-level: ${{ matrix.second }}
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record second artifact
+        env:
+          ID: ${{ steps.second.outputs.artifact-id }}
+          DIGEST: ${{ steps.second.outputs.artifact-digest }}
+        run: |
+          echo "uploaded-second $(date +%s%N)"
+          test -n "$ID" && test -n "$DIGEST"
+          echo "result-second $ID $DIGEST"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.second.outputs.artifact-id }}
+          merge-multiple: true
+          path: check-second
+      - name: Read back every byte and verify the second copy
+        run: |
+          echo "downloaded-second $(date +%s%N)"
+          diff -qr dist/release check-second
+          python3 -B -c 'import os, sys, pathlib; sys.path.insert(0,"scripts/release"); import assets; assets.RELEASE=pathlib.Path("check-second"); assets.verify_signed(os.environ["MANIFEST_SHA"])'
+          echo "verified-second $(date +%s%N)"
