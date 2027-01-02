@@ -1,4 +1,5 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# Timing control only. Keep the Actions cache mode at read for each attempt.
 name: CI
 
 on:
@@ -93,7 +94,7 @@ jobs:
     name: Rust
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
-    cache-mode: write
+    cache-mode: read
     uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
     with:
       locked: true
@@ -109,7 +110,7 @@ jobs:
     name: Cargo (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).cargo
-    cache-mode: write
+    cache-mode: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -141,7 +142,7 @@ jobs:
   windows-build:
     name: Build Windows fixtures
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
+    cache-mode: read
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:
@@ -187,12 +188,20 @@ jobs:
         id: crates
         if: fromJSON(steps.plan.outputs.jobs).windows-build
         shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           # Unlike the whole file, the checksums stay the same in a release. Without
           # them there is no key, and the steps below neither restore nor save.
           if crates=$(grep '^checksum = ' Cargo.lock); then
             key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
             echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+            # A dependency update usually changes only a few of the crates.
+            if [[ -n "$BASE" && "$BASE" == "$(git rev-parse --verify HEAD^1)" ]] &&
+               previous=$(git show HEAD^1:Cargo.lock | grep '^checksum = ') && [[ "$crates" != "$previous" ]]; then
+              base=$(cat rust-toolchain.toml - <<< "$previous" | sha256sum | cut -c1-64)
+              echo "base=windows-crate-sources-$base" >> "$GITHUB_OUTPUT"
+            fi
           fi
           # Both restores unpack into this directory at the same time. When both
           # have to create it, one of them can fail.
@@ -208,6 +217,7 @@ jobs:
             ${{ runner.temp }}\cargo\registry\src\*\*
             !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
           key: ${{ steps.crates.outputs.key }}
+          restore-keys: ${{ steps.crates.outputs.base }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: fromJSON(steps.plan.outputs.jobs).windows-build
         with:
@@ -218,7 +228,15 @@ jobs:
       - name: Drop what a failed restore left
         if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          BASE_KEY: ${{ steps.crates.outputs.base }}
+          RESTORED: ${{ steps.sources.outputs.cache-matched-key }}
         run: |
+          # A restore key is a prefix. Accept only the exact base entry.
+          if [[ -n "$BASE_KEY" && "$RESTORED" == "$BASE_KEY" ]]; then
+            python scripts/ci/windows-sources.py
+            exit
+          fi
           # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
           find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
       - name: Compile the CLI, integration tests and fixture launcher once
@@ -279,7 +297,7 @@ jobs:
     name: Windows (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).windows-extra
-    cache-mode: write
+    cache-mode: read
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -316,7 +334,7 @@ jobs:
     name: Native binaries
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).binaries
-    cache-mode: write
+    cache-mode: read
     uses: ./.github/workflows/binaries.yml
 
   # The report waits for this job, so it does not wait for the plan but takes
@@ -327,7 +345,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
       measured: ${{ steps.measure.outcome }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
+    cache-mode: read
     # The plan job says why this is 24.04 and when to go back. The Rust job runs
     # the same tests and stays on ubuntu-latest, so both images are tested.
     runs-on: ubuntu-24.04
@@ -390,7 +408,7 @@ jobs:
   site:
     name: Site
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
-    cache-mode: write
+    cache-mode: read
     uses: ./.github/workflows/site.yml
 
   delivery:
