@@ -1,0 +1,106 @@
+# Controlled readback only. No Cloudflare, cache writer or publication.
+name: Verify the card cache alongside site dependencies
+on:
+  push:
+    branches: [lab/10wh3-zip-site-cards-check]
+permissions:
+  actions: read
+  contents: read
+cache-mode: read
+jobs:
+  cards:
+    name: Site inputs ${{ matrix.pair }} ${{ matrix.arm }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            arm: A
+          - pair: 1
+            arm: B
+          - pair: 2
+            arm: B
+          - pair: 2
+            arm: A
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          ref: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+          # The pages show when they were last changed, read from the history.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      # nuxt-og-image keys each card by its content, its template and its own
+      # version. Packages, fonts, logos and settings of this folder draw it too. So
+      # every file counts, except for the two that only choose the release lines.
+      # A new line adds cards, so the name of a set holds the newest one. A pull
+      # request reads the set of dev or main and only saves some if there is none.
+      - name: Identify the card renderer
+        id: cards
+        run: |
+          set -euo pipefail
+          node=$(node --version)
+          files=$(git ls-files -s apps/www ':!apps/www/sources/parts.ts' ':!apps/www/sources/releases/nuxt.config.ts')
+          newest=$(git for-each-ref --count=1 --sort=-version:refname --format='%(refname:lstrip=2)' 'refs/tags/v*')
+          echo "prefix=cards-v2-$RUNNER_OS-$RUNNER_ARCH-$node-$(sha256sum <<< "$files" | cut -c1-40)-" >> "$GITHUB_OUTPUT"
+          echo "line=${newest%.*}" >> "$GITHUB_OUTPUT"
+      - name: Check the release source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "630f8f6e73594c508373d9cc7cd83ee9b4d86db5"
+          test "${{ steps.cards.outputs.line }}" = v0.29
+          test "${{ steps.cards.outputs.prefix }}" = cards-v2-Linux-X64-v24.22.3-82993483c1892d8cbe2f6ce00569ef90f9aafd3f-
+          echo "start-ns $(date +%s%N)"
+      - name: Install dependencies
+        if: matrix.arm == 'A'
+        working-directory: apps/www
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+      - name: Install dependencies
+        if: matrix.arm == 'B'
+        id: dependencies
+        background: true
+        working-directory: apps/www
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restored
+        with:
+          path: apps/www/node_modules/.cache/nuxt-seo/og-image
+          key: ${{ steps.cards.outputs.prefix }}releases-
+          restore-keys: |
+            ${{ steps.cards.outputs.prefix }}releases-
+            ${{ steps.cards.outputs.prefix }}releases-${{ steps.cards.outputs.line }}-
+      - wait: dependencies
+      - name: Verify the original cards and the frozen installation
+        working-directory: apps/www
+        env:
+          CACHE_KEY: ${{ steps.restored.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          echo "ready-ns $(date +%s%N)"
+          test "$CACHE_KEY" = cards-v2-Linux-X64-v24.22.3-82993483c1892d8cbe2f6ce00569ef90f9aafd3f-releases-v0.29-b2d151ad636fc838
+          cards=node_modules/.cache/nuxt-seo/og-image
+          (cd "$cards" && sha256sum -- *.png | cmp -s - .checksums)
+          test "$(wc -l < "$cards/.checksums")" = 621
+          test "$(sha256sum < "$cards/.checksums" | cut -c1-16)" = b2d151ad636fc838
+          echo "checked-ns $(date +%s%N)"
+          git diff --exit-code -- pnpm-lock.yaml package.json
+          test -x node_modules/.bin/nuxt
+          test -x node_modules/.bin/wrangler
+          test "$(pnpm --version)" = 12.27.0
+          node -e "for (const name of ['@kirchdev/duxt', 'nuxt', 'wrangler']) console.log(name, require('./node_modules/' + name + '/package.json').version)"
+          sha256sum pnpm-lock.yaml node_modules/.pnpm/lock.yaml "$cards/.checksums"
+          echo "proof-ns $(date +%s%N)"
+          echo "inputs verified $CACHE_KEY"
