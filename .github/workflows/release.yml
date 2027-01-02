@@ -268,6 +268,8 @@ jobs:
           path: dist/release
           if-no-files-found: error
           retention-days: 30
+          # The five platform archives already use gzip.
+          compression-level: 0
       - name: Attach missing files, verify the draft and read back the public release
         env:
           GH_TOKEN: ${{ github.token }}
