@@ -6,8 +6,16 @@ on:
         type: string
         # Only the release caller sets a tag. PRs run all five smoke tests too.
         default: ''
+      windows-only:
+        type: boolean
+        description: The separate Windows build of a pull request.
+        default: false
+    outputs:
+      windows:
+        value: ${{ jobs.windows.outputs.artifact }}
 jobs:
   binaries:
+    if: inputs.tag != '' || !inputs.windows-only
     permissions:
       contents: read
     strategy:
@@ -17,14 +25,13 @@ jobs:
           - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
           - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
           - { target: aarch64-apple-darwin, runner: macos-15 }
-          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
     timeout-minutes: 30
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
       TAG: ${{ inputs.tag }}
       # A new Windows does not have the C runtime of Visual Studio.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: &crt -C target-feature=+crt-static
     steps: &build
       - name: Check out the revision on Windows
         # PRs and pushes check out Windows like ci.yml, but with the history that
@@ -51,6 +58,9 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
+      - uses: ./.github/actions/plan
+        id: plan
+        if: inputs.tag == '' && inputs.windows-only
       - name: Install system C compiler for musl
         if: runner.os == 'Linux'
         run: |
@@ -60,12 +70,12 @@ jobs:
           }
       # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
       # only the -sys crate can change that alias. Use the runner's work volume.
-      - if: runner.os == 'Windows'
+      - if: runner.os == 'Windows' && (inputs.tag != '' || !inputs.windows-only || fromJSON(steps.plan.outputs.jobs).windows-native)
         name: Keep the Windows registry on the work volume
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
       - name: Install Rust while the cache arrives
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' && (inputs.tag != '' || !inputs.windows-only || fromJSON(steps.plan.outputs.jobs).windows-native)
         id: rust
         background: true
         run: python3 scripts/ci/background-rust.py --install
@@ -78,7 +88,7 @@ jobs:
       # falls back to an older one, and Cargo compiles what differs. The rerun
       # of a release compiles everything, so a damaged entry cannot block it.
       - name: Cache dependencies separately for each platform
-        if: inputs.tag == '' || github.run_attempt == 1
+        if: inputs.tag != '' && github.run_attempt == 1 || inputs.tag == '' && (!inputs.windows-only || fromJSON(steps.plan.outputs.jobs).windows-native)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -94,6 +104,7 @@ jobs:
         run: git update-ref "refs/tags/$TAG" HEAD
       - name: Build the archive and run the local smoke test
         id: pack
+        if: inputs.tag != '' || !inputs.windows-only || fromJSON(steps.plan.outputs.jobs).windows-native
         shell: bash
         run: |
           set -eu
@@ -125,7 +136,7 @@ jobs:
       - id: upload
         # An untagged push only warms Cargo caches. The archive and its Intel
         # consumer are required together for every PR build and release.
-        if: &use-archives github.event_name != 'push' || inputs.tag != ''
+        if: inputs.tag != '' || github.event_name != 'push' && steps.pack.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           # A rerun may have a lower artifact ID. Even a download by exact ID
@@ -135,9 +146,27 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.tag == '' && 1 || github.retention_days }}
 
+  # The ordinary call of a PR builds Linux and macOS. Its earlier call
+  # handles Windows. Pushes and releases still build everything together.
+  windows:
+    name: Build Windows
+    if: inputs.tag != '' || github.event_name != 'pull_request' || inputs.windows-only
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      TAG: ${{ inputs.tag }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: *crt
+    steps: *build
+
   # The compiler runs faster on Apple Silicon. Start the Intel smoke test as
   # soon as its archive is ready, independently of the other four builds.
   intel:
+    if: inputs.tag != '' || !inputs.windows-only
     name: Build Intel macOS
     runs-on: macos-15
     permissions:
@@ -154,7 +183,7 @@ jobs:
   intel-test:
     name: Run on Intel macOS
     needs: intel
-    if: *use-archives
+    if: inputs.tag != '' || github.event_name != 'push' && !inputs.windows-only
     runs-on: macos-15-intel
     permissions: {}
     timeout-minutes: 10
