@@ -451,14 +451,17 @@ def packument(name, entry=None, latest=None):
 class DeliveryTests(unittest.TestCase):
     workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
 
+    def jobs(self):
+        jobs = self.workflow.read_text().partition("\njobs:\n")[2]
+        return re.findall(r"(?m)^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", jobs)
+
     def delivered(self, failed="", building="v1.0.0"):
         """Follow the jobs of the workflow. Without a status function in its `if`,
         GitHub skips a job unless everything it needs has succeeded."""
         conditions = {"": True, "github.ref_name == 'main'": True, "needs.release.outputs.tag-name != ''": True,
                       "needs.version.outputs.tag != ''": building != ""}
-        jobs = self.workflow.read_text().partition("\njobs:\n")[2]
         results = {}
-        for name, body in re.findall(r"(?m)^  ([a-z-]+):\n((?:(?:    .*)?\n)+)", jobs):
+        for name, body in self.jobs():
             fields = dict(re.findall(r"(?m)^    ([a-z]+): (.+)", body))
             if name == "delivered":
                 break
@@ -479,8 +482,40 @@ class DeliveryTests(unittest.TestCase):
         # The version job found no new version, although bumpthis drafted one.
         self.assertFalse(self.delivered(building=""))
 
+    def test_npm_waits_for_the_signed_download_before_publishing(self):
+        job = dict(self.jobs())["npm"]
+        steps = job.split("\n      - ")[1:]
+
+        def step(fragment):
+            matches = [i for i, body in enumerate(steps) if fragment in body]
+            self.assertEqual(len(matches), 1, fragment)
+            return matches[0]
+
+        download = step("uses: actions/download-artifact@")
+        artifact = [line.strip() for line in steps[download].splitlines()]
+        self.assertIn("name: signed-release-${{ github.run_id }}-${{ needs.assets.outputs.attempt }}", artifact)
+        self.assertIn("path: dist/release", artifact)
+        self.assertIn("background: true", artifact)
+        identifier, = (line.removeprefix("id: ") for line in artifact if line.startswith("id: "))
+        wait = step(f"wait: {identifier}")
+        self.assertEqual(steps[wait].strip(), f"wait: {identifier}")
+        publish = step("scripts/release/registry.py npm")
+        self.assertLess(step("uses: actions/checkout@"), download)
+        for tool in ("uses: actions/setup-node@", "scripts/release/minisign.sh", "uses: kirchDev/bumpthis@"):
+            self.assertTrue(download < step(tool) < wait, tool)
+        self.assertLess(wait, publish)
+        self.assertNotIn("continue-on-error:", job)
+        self.assertNotIn("if:", steps[download])
+        self.assertNotIn("if:", steps[publish])
+
 
 class RegistryTests(Fixture):
+    def test_incomplete_download_never_starts_an_npm_publish(self):
+        with patch.object(registry, "publish_npm") as publish:
+            with self.assertRaisesRegex(ValueError, "Incomplete or unexpected release files"):
+                registry.npm()
+            publish.assert_not_called()
+
     def test_only_consecutive_confirmed_misses_allow_a_write(self):
         for states, before, publish in [
             (["missing", "missing"], True, True),
