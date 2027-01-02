@@ -497,8 +497,45 @@ class Workflow(Repositories):
                 part = build.partition(f"- name: {name}\n")[2]
                 self.assertEqual(applies(part, {"steps.source.outputs.commit": commit}), commit != "")
 
+    def transfer(self, artifact):
+        name = step("Pack the checked site", SITE_NAME=artifact)["artifact"]
+        self.assertTrue(name.startswith(artifact.rsplit("-", 1)[0] + "-"))
+        self.assertTrue(name.endswith("-" + artifact.rsplit("-", 1)[1]))
+        shutil.rmtree(SITE)
+        SITE.mkdir()
+        Path("site.tar.zst").rename(SITE / "site.tar.zst")
+        return name
+
+    def test_the_archive_must_match_before_it_is_opened(self):
+        generate("releases")
+        original = step("Check that the generated site is still current", COMMIT="commit",
+                        GITHUB_EVENT_NAME="workflow_dispatch")["artifact"]
+        artifact = self.transfer(original)
+        archive = SITE / "site.tar.zst"
+        archive.write_bytes(archive.read_bytes()[:-1])
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            step("Check the downloaded site", ARTIFACT=artifact)
+        self.assertIn("Site archive does not match the build", failure.exception.stderr)
+        self.assertFalse(SITE.exists())
+
+    def test_the_transfer_rejects_links_and_extra_files(self):
+        generate("releases")
+        original = step("Check that the generated site is still current", COMMIT="commit",
+                        GITHUB_EVENT_NAME="workflow_dispatch")["artifact"]
+        link = SITE / "other.html"
+        link.symlink_to("index.html")
+        with self.assertRaises(subprocess.CalledProcessError):
+            step("Pack the checked site", SITE_NAME=original)
+        link.unlink()
+        artifact = self.transfer(original)
+        write("other.html", "extra")
+        with self.assertRaises(subprocess.CalledProcessError):
+            step("Check the downloaded site", ARTIFACT=artifact)
+
     def test_only_the_checked_site_goes_online(self):
         def online(artifact):
+            if SITE.is_dir():
+                artifact = self.transfer(artifact)
             try:
                 return step("Check the downloaded site", ARTIFACT=artifact) == {}
             except subprocess.CalledProcessError:
@@ -506,9 +543,11 @@ class Workflow(Repositories):
 
         for tag in "", "v0.13.0":
             generate("releases")
+            write(".well-known/hidden", "hidden")
             artifact = step("Check that the generated site is still current", TAG=tag, COMMIT="commit",
                             GITHUB_EVENT_NAME="workflow_dispatch")["artifact"]
             self.assertTrue(online(artifact))
+            self.assertEqual((SITE / ".well-known/hidden").read_text(), "hidden")
             page, other = SITE / "start/install/index.html", SITE / "index.html"
             for name, change in {
                 "an older site": lambda: generate("releases", BUILDS["releases"] | {"/main": "v0.13.0"}),
@@ -521,6 +560,7 @@ class Workflow(Repositories):
             }.items():
                 with self.subTest(name, tag=tag):
                     generate("releases")
+                    write(".well-known/hidden", "hidden")
                     change()
                     self.assertFalse(online(artifact))
 
