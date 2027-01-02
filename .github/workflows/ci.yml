@@ -1,4 +1,5 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# Measure the full pull request plan on unchanged dev sources.
 name: CI
 
 on:
