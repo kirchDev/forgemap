@@ -21,13 +21,41 @@ class T3(Fixture):
         self.config.write_text("{}")
         self.log = self.home / "t3.log"
         self.log.touch()
+        self.first_clone = self._testMethodName in {
+            "test_a_recorded_move_does_not_authorize_removal_at_the_new_path",
+            "test_changed_launcher_before_removal_reports_retention",
+            "test_disabled_move_preserves_the_receipt_for_deletion_after_reenabling",
+            "test_uncertain_results_never_confer_ownership",
+        }
+        self.requests = []
+
+    def cli(self, *args, **kwargs):
+        if not self.first_clone or args[0] != "clone":
+            return super().cli(*args, **kwargs)
+        self.first_clone = False
+        begin = time.monotonic_ns()
+        wall = time.time_ns()
+        try:
+            return super().cli(*args, **kwargs)
+        finally:
+            end = time.monotonic_ns()
+            count = len(self.log.read_text().splitlines())
+            print("First clone", json.dumps({
+                "test": self._testMethodName, "start": wall, "elapsed": end - begin,
+                "commands": count, "projects": len(list(self.home.glob("project-*"))),
+                "last_command": self.log.stat().st_mtime_ns - wall if count else None,
+                "requests": [tick - begin for tick in self.requests],
+            }), flush=True)
 
     def server(self):
+        requests = self.requests
+
         class Descriptor(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
+                requests.append(time.monotonic_ns())
                 if self.path != "/.well-known/t3/environment":
                     self.send_error(404)
                     return
