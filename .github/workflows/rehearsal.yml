@@ -1,0 +1,375 @@
+# Temporary transfer benchmark. Only public, already signed release files.
+name: Signed artifact handoff
+on:
+  push:
+    branches: [lab/10wh3-zip-consumer]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+env:
+  TAG: v0.29.0
+  MANIFEST_SHA: a7cc56c636922b98e23275bd00fce2496f6f1a6baca0a69fcdb166aa8e98ae4f
+jobs:
+  upload1:
+    name: ZIP upload 1 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PAIR: '1'
+      FIRST: '0'
+      SECOND: '6'
+    steps: &upload
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b547b53066ca47d57e7562b8bda982813fe98901
+          persist-credentials: false
+      - run: scripts/release/minisign.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53169639556'
+          name: signed-release-53169639556-1
+          path: dist/release
+      - name: Check the original manifest and all signatures
+        run: |
+          python3 -B -c 'import os, sys; sys.path.insert(0,"scripts/release"); import assets; assets.verify_signed(os.environ["MANIFEST_SHA"])'
+
+      - name: Begin first upload
+        run: echo "start-first $(date +%s%N)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: first
+        with:
+          name: lab-zip-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-first
+          compression-level: ${{ env.FIRST }}
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record first artifact
+        env:
+          ID: ${{ steps.first.outputs.artifact-id }}
+          DIGEST: ${{ steps.first.outputs.artifact-digest }}
+        run: |
+          echo "uploaded-first $(date +%s%N)"
+          test -n "$ID" && test -n "$DIGEST"
+          echo "result-first $ID $DIGEST"
+      - name: Begin second upload
+        run: echo "start-second $(date +%s%N)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: second
+        with:
+          name: lab-zip-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-second
+          compression-level: ${{ env.SECOND }}
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record second artifact
+        env:
+          ID: ${{ steps.second.outputs.artifact-id }}
+          DIGEST: ${{ steps.second.outputs.artifact-digest }}
+        run: |
+          echo "uploaded-second $(date +%s%N)"
+          test -n "$ID" && test -n "$DIGEST"
+          echo "result-second $ID $DIGEST"
+
+  receive1:
+    name: ZIP receive 1 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload1
+    if: ${{ !cancelled() && needs.upload1.result == 'success' }}
+    env:
+      PAIR: '1'
+    steps: &receive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b547b53066ca47d57e7562b8bda982813fe98901
+          persist-credentials: false
+      - run: scripts/release/minisign.sh
+      - name: Use all 16 file hashes from the verified release
+        run: |
+          cat > files.sha256 <<'EOF'
+          a7cc56c636922b98e23275bd00fce2496f6f1a6baca0a69fcdb166aa8e98ae4f  SHA256SUMS
+          023716916b5bcf68ba38901685bb308bd0e584235c7f5bfb386346caeb2bc1f3  SHA256SUMS.sig
+          5e9f9cc4b73d7d44cfbf186a63192aa656bea2855f2a70b141509111afbd0e06  forgemap-aarch64-apple-darwin.tar.gz
+          2e00adbc90c60610cf4990e9e9f1661e69b580d1d91ec4eee10c59c8bfd1d1a1  forgemap-aarch64-apple-darwin.tar.gz.sig
+          0b60400619cc3aad83e24a537ee45f292556bece892d4a4c36711e7daa22aa04  forgemap-aarch64-unknown-linux-musl.tar.gz
+          04fc30e3282b1fe8be485b4392ddc4eb547b8cd111cadbfd6f54d13b441c7bf7  forgemap-aarch64-unknown-linux-musl.tar.gz.sig
+          889968d7e431afdad1a1e7a3282f136380e75727bf495208dbdf52cfa5293872  forgemap-x86_64-apple-darwin.tar.gz
+          af933c07d7d3b7537ce2d33b88323482bbdaa509a30d7ece55fa4641d9ee3d23  forgemap-x86_64-apple-darwin.tar.gz.sig
+          bd241527cbc03302d4edd9319c215e6a86566b6b76e43afe7099b34a75fa6a77  forgemap-x86_64-pc-windows-msvc.tar.gz
+          5eeae87f9460c57938905b58f8845a092958a35d33205e51df1839495e5bfd0e  forgemap-x86_64-pc-windows-msvc.tar.gz.sig
+          2b27f4a1f940b48b298b8c3be07492a37988851b836cc4f54aa54d5301371571  forgemap-x86_64-unknown-linux-musl.tar.gz
+          e583625127d1400d858b71e8124ba6cc26feb8d99315b3e859f6718539f39592  forgemap-x86_64-unknown-linux-musl.tar.gz.sig
+          ec3cc65c15a57caf2c79e4de6c37a351676a8d85902ebedc88ad8eeb780ef226  forgemap.schema.json
+          e47ef2707bf4710dd5cdc4fc730d8e0a4a8dfdd316f14f8da9868e5e5b9e8927  forgemap.schema.json.sig
+          7c51d4c9b90edbe15d2beac44801538405d9667cff54fb34665312950746850e  install.sh
+          343b406fa9f5b647208299174742886f04e3d9b39857cf4cb8e6b454346af2bb  install.sh.sig
+          EOF
+      - name: Begin first download
+        run: echo "start-first $(date +%s%N)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lab-zip-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-first
+          path: check-first
+      - name: Read back every byte and verify the first copy
+        run: |
+          echo "downloaded-first $(date +%s%N)"
+          (cd check-first && sha256sum --strict -c ../files.sha256)
+          python3 -B -c 'import os, sys, pathlib; sys.path.insert(0,"scripts/release"); import assets; assets.RELEASE=pathlib.Path("check-first"); assets.verify_signed(os.environ["MANIFEST_SHA"])'
+          echo "verified-first $(date +%s%N)"
+
+      - name: Begin second download
+        run: echo "start-second $(date +%s%N)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lab-zip-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-second
+          path: check-second
+      - name: Read back every byte and verify the second copy
+        run: |
+          echo "downloaded-second $(date +%s%N)"
+          (cd check-second && sha256sum --strict -c ../files.sha256)
+          python3 -B -c 'import os, sys, pathlib; sys.path.insert(0,"scripts/release"); import assets; assets.RELEASE=pathlib.Path("check-second"); assets.verify_signed(os.environ["MANIFEST_SHA"])'
+          echo "verified-second $(date +%s%N)"
+
+  upload2:
+    name: ZIP upload 2 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive1
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '2'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive2:
+    name: ZIP receive 2 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload2
+    if: ${{ !cancelled() && needs.upload2.result == 'success' }}
+    env:
+      PAIR: '2'
+    steps: *receive
+
+  upload3:
+    name: ZIP upload 3 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive2
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '3'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive3:
+    name: ZIP receive 3 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload3
+    if: ${{ !cancelled() && needs.upload3.result == 'success' }}
+    env:
+      PAIR: '3'
+    steps: *receive
+
+  upload4:
+    name: ZIP upload 4 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive3
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '4'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive4:
+    name: ZIP receive 4 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload4
+    if: ${{ !cancelled() && needs.upload4.result == 'success' }}
+    env:
+      PAIR: '4'
+    steps: *receive
+
+  upload5:
+    name: ZIP upload 5 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive4
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '5'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive5:
+    name: ZIP receive 5 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload5
+    if: ${{ !cancelled() && needs.upload5.result == 'success' }}
+    env:
+      PAIR: '5'
+    steps: *receive
+
+  upload6:
+    name: ZIP upload 6 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive5
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '6'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive6:
+    name: ZIP receive 6 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload6
+    if: ${{ !cancelled() && needs.upload6.result == 'success' }}
+    env:
+      PAIR: '6'
+    steps: *receive
+
+  upload7:
+    name: ZIP upload 7 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive6
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '7'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive7:
+    name: ZIP receive 7 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload7
+    if: ${{ !cancelled() && needs.upload7.result == 'success' }}
+    env:
+      PAIR: '7'
+    steps: *receive
+
+  upload8:
+    name: ZIP upload 8 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive7
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '8'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive8:
+    name: ZIP receive 8 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload8
+    if: ${{ !cancelled() && needs.upload8.result == 'success' }}
+    env:
+      PAIR: '8'
+    steps: *receive
+
+  upload9:
+    name: ZIP upload 9 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive8
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '9'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive9:
+    name: ZIP receive 9 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload9
+    if: ${{ !cancelled() && needs.upload9.result == 'success' }}
+    env:
+      PAIR: '9'
+    steps: *receive
+
+  upload10:
+    name: ZIP upload 10 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive9
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '10'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive10:
+    name: ZIP receive 10 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload10
+    if: ${{ !cancelled() && needs.upload10.result == 'success' }}
+    env:
+      PAIR: '10'
+    steps: *receive
+
+  upload11:
+    name: ZIP upload 11 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive10
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '11'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive11:
+    name: ZIP receive 11 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload11
+    if: ${{ !cancelled() && needs.upload11.result == 'success' }}
+    env:
+      PAIR: '11'
+    steps: *receive
+
+  upload12:
+    name: ZIP upload 12 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive11
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '12'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive12:
+    name: ZIP receive 12 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload12
+    if: ${{ !cancelled() && needs.upload12.result == 'success' }}
+    env:
+      PAIR: '12'
+    steps: *receive
