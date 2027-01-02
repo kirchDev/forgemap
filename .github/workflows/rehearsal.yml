@@ -1,0 +1,78 @@
+# Temporary byte-for-byte replay of three profiles from a tested PR merge.
+name: Join coverage profiles
+on:
+  push:
+    branches: [lab/10wh3-llvm-probe]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+jobs:
+  report:
+    name: Report (${{ matrix.pair }}, ${{ matrix.arm }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            arm: A
+          - pair: 1
+            arm: B
+
+    env:
+      PIN: '1.100.1'
+    steps:
+      - name: Record the start
+        run: echo "start-ns $(date +%s%N)"
+      - name: Install only the pinned tools while the checkout runs
+        if: matrix.arm == 'B'
+        id: early
+        background: true
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          [[ "$PIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install "$PIN" --profile minimal --component llvm-tools-preview --no-self-update
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 5b41bc865d9913946994e0b7e5454e594a39085f
+          persist-credentials: false
+      - run: rustup component add llvm-tools-preview
+        if: matrix.arm == 'A'
+        id: normal
+        background: true
+      - name: Install cargo-llvm-cov 0.9.3
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL -o cov.tar.gz https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.3/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          echo '101c2f4e78b964ee777cec857550d8d55d317547d9b7cc9aaff2245bd2046e17  cov.tar.gz' | sha256sum -c -
+          mkdir -p llvm-cov
+          tar -xzf cov.tar.gz -C llvm-cov cargo-llvm-cov
+          echo "$RUNNER_TEMP/llvm-cov" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53248629122
+          artifact-ids: '18444763586,18445658397,18445423847'
+          path: coverage
+          merge-multiple: true
+      - wait: [early, normal]
+      - name: Verify the exact source and replay the recorded contexts
+        env:
+          ARM: ${{ matrix.arm }}
+          FIRST: 3c410ae6de7449e68dc87676099885dd4a55430668f4856be17cab75ea077a3d
+          SECOND: 667e8e69507cd26d1f4b3dc6b6fae4b427751f7a1d86af89f0f4cf0df01284c1
+          REST: 9b406f95868ecccf26ecf2424c44f04cd2e12ca6493e63b919b1c0848b5734b1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5b41bc865d9913946994e0b7e5454e594a39085f
+          test "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" = "$PIN"
+          if [[ "$ARM" == B ]]; then export RUSTUP_TOOLCHAIN="$PIN"; fi
+          # Only this offline child sees the archived identity. No release or gate reads its output.
+          env GITHUB_SHA=5b41bc865d9913946994e0b7e5454e594a39085f GITHUB_RUN_ID=53248629122 bash scripts/ci/coverage.sh report
+          echo 'a1d22963603c8941657588cc6d9559d7b5621670458a5dbe81fb0a7cc53b6bd0  coverage/lcov.info' | sha256sum --check
+          echo "ready-ns $(date +%s%N)"
