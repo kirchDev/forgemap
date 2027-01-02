@@ -2667,7 +2667,8 @@ exec /usr/bin/git "$@"
             printf '%s\n' "${COMPREPLY[@]}"
         """
         out = subprocess.run([BASH, "-ec", script], cwd=self.root, env=self.env,
-                             capture_output=True, text=True, check=True)
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
         self.assertIn("--format", out.stdout.splitlines())
 
     @unittest.skipUnless(os.name == "posix", "interactive Bash requires a terminal")
