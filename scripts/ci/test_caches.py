@@ -108,5 +108,16 @@ class RunnerImages(unittest.TestCase):
         self.assertIn("\n      cache-pinned-toolchain-only: true\n", call)
 
 
+class WindowsCache(unittest.TestCase):
+    def test_exactly_one_job_saves_the_dependencies_of_the_windows_tests(self):
+        workflow = {name: job for name, job, _, _ in jobs(WORKFLOWS / "ci.yml")}
+        build, extra = workflow["windows-build"], workflow["windows-extra"]
+        self.assertIn("shared-key: windows-tests\n", build)
+        self.assertIn("save-if: ${{ github.event_name == 'push' }}", build)
+        self.assertIn("shared-key: windows-${{ matrix.task }}\n", extra)
+        self.assertIn("save-if: ${{ matrix.task != 'tests' || github.event_name == 'pull_request' }}", extra)
+        self.assertRegex(extra, r"task: \[[^\]]*\btests\b")
+
+
 if __name__ == "__main__":
     unittest.main()
