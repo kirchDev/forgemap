@@ -1,0 +1,194 @@
+name: Compare both Windows layouts
+on:
+  push:
+    branches: [lab/10wh3-pressure-layout-ba]
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  windows-build:
+    name: Build Windows fixtures
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        id: crates
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          save-if: false
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: windows-fixtures-${{ github.run_attempt }}
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Check the real npm launcher against this build
+        shell: bash
+        run: bash scripts/ci/check-launcher.sh
+
+  plan:
+    name: Inventory the long Windows suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      a: ${{ steps.a.outputs.matrix }}
+      b: ${{ steps.b.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci/windows-plan.py
+        id: inventory
+      - uses: kirchDev/workflows/.github/actions/plan-shards@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+        id: a
+        with:
+          tests: ${{ steps.inventory.outputs.tests }}
+          timings: ${{ steps.inventory.outputs.timings }}
+          shards: 36
+      - uses: kirchDev/workflows/.github/actions/plan-shards@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
+        id: b
+        with:
+          tests: ${{ steps.inventory.outputs.tests }}
+          timings: ${{ steps.inventory.outputs.timings }}
+          shards: 28
+
+  panel-b:
+    name: Layout B (${{ matrix.shard }})
+    needs: [plan, windows-build]
+    if: ${{ !cancelled() && needs.windows-build.result == 'success' && needs.plan.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.b) }}
+    # Leave out the checkout. It would take longer than fetching the archive,
+    # which also holds the fixtures and scripts of the revision under test.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.windows-build.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the archive before unpacking it
+        shell: bash
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+        run: |
+          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
+          tar -xf dist/windows-fixtures.tar
+      # Not from Bash: it would put other tools first in the PATH of the fixtures.
+      - name: Run the assigned cases
+        env:
+          FORGEMAP_TRIAL_PROCESSES: '4'
+          CI_TESTS: ${{ toJSON(matrix.tests) }}
+        run: python scripts/ci/windows-run.py
+
+  panel-a:
+    name: Layout A (${{ matrix.shard }})
+    needs: [plan, windows-build, panel-b]
+    if: ${{ !cancelled() && needs.windows-build.result == 'success' && needs.plan.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.a) }}
+    # Leave out the checkout. It would take longer than fetching the archive,
+    # which also holds the fixtures and scripts of the revision under test.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.windows-build.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the archive before unpacking it
+        shell: bash
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+        run: |
+          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
+          tar -xf dist/windows-fixtures.tar
+      # Not from Bash: it would put other tools first in the PATH of the fixtures.
+      - name: Run the assigned cases
+        env:
+          FORGEMAP_TRIAL_PROCESSES: '3'
+          CI_TESTS: ${{ toJSON(matrix.tests) }}
+        run: python scripts/ci/windows-run.py

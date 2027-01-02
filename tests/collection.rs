@@ -54,7 +54,11 @@ fn run(name: &str) {
 /// longest case first, so that no process ends long before the others.
 fn run_shard(ids: &str) -> Vec<String> {
     // The two Rust targets run next to these on four cores.
-    const PROCESSES: usize = 3;
+    let processes = match std::env::var("FORGEMAP_TRIAL_PROCESSES").as_deref() {
+        Ok("4") => 4,
+        Ok("3") | Err(_) => 3,
+        _ => panic!("unexpected number of workers"),
+    };
     let queue = Mutex::new(ids.lines());
     let failed = Mutex::new(Vec::new());
     let next = || queue.lock().unwrap().next();
@@ -87,7 +91,7 @@ fn run_shard(ids: &str) -> Vec<String> {
         }
     };
     thread::scope(|scope| {
-        for _ in 0..PROCESSES {
+        for _ in 0..processes {
             scope.spawn(work);
         }
     });
