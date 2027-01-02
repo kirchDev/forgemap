@@ -1,0 +1,220 @@
+name: Windows crate source timings
+on:
+  push:
+    branches: [lab/10wh3-source-comparison]
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  compare:
+    name: Worker (${{ matrix.pair }}, ${{ matrix.arm }})
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            arm: A
+          - pair: 1
+            arm: B
+          - pair: 2
+            arm: B
+          - pair: 2
+            arm: A
+          - pair: 3
+            arm: A
+          - pair: 3
+            arm: B
+          - pair: 4
+            arm: B
+          - pair: 4
+            arm: A
+          - pair: 5
+            arm: A
+          - pair: 5
+            arm: B
+          - pair: 6
+            arm: B
+          - pair: 6
+            arm: A
+          - pair: 7
+            arm: A
+          - pair: 7
+            arm: B
+          - pair: 8
+            arm: B
+          - pair: 8
+            arm: A
+          - pair: 9
+            arm: A
+          - pair: 9
+            arm: B
+          - pair: 10
+            arm: B
+          - pair: 10
+            arm: A
+          - pair: 11
+            arm: A
+          - pair: 11
+            arm: B
+          - pair: 12
+            arm: B
+          - pair: 12
+            arm: A
+    steps:
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        if: matrix.arm == 'A'
+        id: baseline
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Name the crate sources
+        if: matrix.arm == 'B'
+        id: crates
+        shell: bash
+        env:
+          BASE: 5491873422beb0bcedfb81303f0dae43280bd616
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+            # A dependency update usually changes only a few of the crates.
+            if [[ -n "$BASE" && "$BASE" == "$(git rev-parse --verify HEAD^1)" ]] &&
+               previous=$(git show HEAD^1:Cargo.lock | grep '^checksum = ') && [[ "$crates" != "$previous" ]]; then
+              base=$(cat rust-toolchain.toml - <<< "$previous" | sha256sum | cut -c1-64)
+              echo "base=windows-crate-sources-$base" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: original
+        if: steps.baseline.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.baseline.outputs.key }}
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
+          restore-keys: ${{ steps.crates.outputs.base }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: [rust, original, sources]
+      - name: Drop what a failed restore left
+        if: steps.baseline.outputs.key && steps.original.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          BASE_KEY: ${{ steps.crates.outputs.base }}
+          RESTORED: ${{ steps.sources.outputs.cache-matched-key }}
+        run: |
+          # A restore key is a prefix. Accept only the exact base entry.
+          if [[ -n "$BASE_KEY" && "$RESTORED" == "$BASE_KEY" ]]; then
+            python scripts/ci/windows-sources.py
+            exit
+          fi
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - name: Check the result and the restore
+        shell: python
+        env:
+          ACTUAL: ${{ steps.sources.outputs.cache-matched-key || steps.original.outputs.cache-matched-key }}
+          REQUESTED: ${{ steps.crates.outputs.key || steps.baseline.outputs.key }}
+          EXPECTED: ${{ steps.crates.outputs.base }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARM: ${{ matrix.arm }}
+        run: |
+          import os, hashlib, subprocess
+          from pathlib import Path
+          with open("dist/windows-fixtures.tar", "rb") as stream:
+              assert hashlib.file_digest(stream, "sha256").hexdigest() == os.environ["DIGEST"]
+          print("sample-ready", flush=True)
+          assert "5491873422beb0bcedfb81303f0dae43280bd616" == subprocess.check_output(["git", "rev-parse", "HEAD^1"], text=True).strip()
+          assert os.environ["REQUESTED"] == "windows-crate-sources-0eeafe175df35d315b90709990b64ea07c900bc376207f27f46cb2663b091a17"
+          expected = "windows-crate-sources-59f67d42b3f0ebd52b36a31ea86765c260baa2c7f9c330415f50845fe2f97661" if os.environ["ARM"] == "B" else ""
+          assert expected == os.environ["EXPECTED"] == os.environ["ACTUAL"]
+          root = Path(os.environ["CARGO_HOME"], "registry/src")
+          crates = [p for p in root.glob("*/*") if (p / ".cargo-ok").exists()]
+          assert [p.name for p in crates if p.name.startswith("itoa-")] == ["itoa-1.0.18"]
+          print("unpacked", len(crates), "including itoa-1.0.18")
+          for program in ("deletion", "collection", "windows"):
+              listing = subprocess.check_output([f"dist/windows-fixtures/{program}.exe", "--list", "--format", "terse"])
+              print("inventory", program, len(listing.splitlines()), hashlib.sha256(listing).hexdigest())
+              assert listing
+      - name: Record hardware after the tests
+        if: always()
+        run: (Get-CimInstance Win32_Processor).Name
