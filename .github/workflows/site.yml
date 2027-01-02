@@ -71,7 +71,7 @@ jobs:
     # nothing shows, whichever ends last.
     outputs:
       commit: ${{ steps.publish.outputs.commit || steps.source.outputs.prepared }}
-      artifact: ${{ steps.publish.outputs.artifact || inputs.artifact }}
+      artifact: ${{ steps.bundle.outputs.artifact || inputs.artifact }}
       attempt: ${{ github.run_attempt }}
       generated: ${{ steps.check.outcome == 'success' && 'yes' || '' }}
       missing: ${{ steps.check.outcome != 'success' && matrix.source || '' }}
@@ -259,13 +259,24 @@ jobs:
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           echo "artifact=site-$state-${TAG:+early-}$GITHUB_RUN_ATTEMPT-$digest" >> "$GITHUB_OUTPUT"
 
+      # Compress the pages together. The name binds both the archive and
+      # the files it must contain to this build, even on a publish-only retry.
+      - name: Pack the checked site
+        id: bundle
+        if: steps.publish.outputs.commit != ''
+        env:
+          SITE_NAME: ${{ steps.publish.outputs.artifact }}
+        run: |
+          sha=$(python3 scripts/ci/site-archive.py pack apps/www/.output/public site.tar.zst)
+          echo "artifact=${SITE_NAME%-*}-$sha-${SITE_NAME##*-}" >> "$GITHUB_OUTPUT"
+
       # A release can be retried for 30 days.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.publish.outputs.commit != ''
         with:
-          name: ${{ steps.publish.outputs.artifact }}
-          path: apps/www/.output/public
-          include-hidden-files: true
+          name: ${{ steps.bundle.outputs.artifact }}
+          path: site.tar.zst
+          compression-level: 0
           if-no-files-found: error
           retention-days: ${{ inputs.build-for && 30 || 1 }}
 
@@ -310,6 +321,10 @@ jobs:
         env:
           ARTIFACT: ${{ needs.build.outputs.artifact }}
         run: |
+          bundle=${ARTIFACT%-*}
+          mv apps/www/.output/public/site.tar.zst site.tar.zst
+          rmdir apps/www/.output/public
+          python3 scripts/ci/site-archive.py unpack site.tar.zst apps/www/.output/public "${bundle##*-}"
           digest=$(bash scripts/ci/site-digest.sh apps/www/.output/public)
           if [[ "$ARTIFACT" != *"-$digest" ]]; then
             echo "::error::The downloaded files are not the site that was built as $ARTIFACT."
