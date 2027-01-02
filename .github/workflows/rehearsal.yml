@@ -1,0 +1,45 @@
+# Isolated prerequisite failures only. The final step is a local marker.
+name: Fail closed before the npm publisher
+on:
+  push:
+    branches: [lab/10wh3-zip-tools-faults]
+permissions: {}
+cache-mode: none
+jobs:
+  prerequisites:
+    name: Verify the barrier (${{ matrix.fault }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        fault: [ok, signed, node, minisign, bumpthis]
+    steps:
+      - name: Receive the expected bytes
+        background: true
+        id: signed
+        run: |
+          echo 'Expected fixture' > bundle
+          want=$(sha256sum bundle)
+          if [ "${{ matrix.fault }}" = signed ]; then echo incomplete >> bundle; fi
+          sha256sum --strict -c <<< "$want"
+      - name: Provide a valid selector for the control
+        if: matrix.fault != 'node'
+        run: echo 24 > .nvmrc
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        id: node
+        background: true
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Install minisign fixture
+        run: test "${{ matrix.fault }}" != minisign
+      - name: Install bumpthis fixture
+        run: test "${{ matrix.fault }}" != bumpthis
+      - wait: [signed, node]
+      - name: Record local success
+        run: |
+          test "$(cat bundle)" = 'Expected fixture'
+          node --version
+          echo "publisher boundary reached"
