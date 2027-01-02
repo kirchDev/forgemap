@@ -1,0 +1,199 @@
+name: Compare native Windows inputs
+on:
+  push:
+    branches: [lab/10wh3-source-native-probe]
+permissions:
+  contents: read
+cache-mode: read
+jobs:
+  compare:
+    name: Worker (${{ matrix.pair }}, ${{ matrix.arm }})
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - { pair: 1, arm: A }
+          - { pair: 1, arm: B }
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      TAG: ''
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Check out the revision on Windows
+        # PRs and pushes check out Windows like ci.yml, but with the history that
+        # build.rs counts. A release and the other platforms keep the action.
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+      - name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      - name: Name the crate sources
+        id: crates
+        if: matrix.arm == 'B'
+        shell: bash
+        env:
+          BASE: 5491873422beb0bcedfb81303f0dae43280bd616
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+            # A dependency update usually changes only a few of the crates.
+            if [[ -n "$BASE" && "$BASE" == "$(git rev-parse --verify HEAD^1)" ]] &&
+               previous=$(git show HEAD^1:Cargo.lock | grep '^checksum = ') && [[ "$crates" != "$previous" ]]; then
+              base=$(cat rust-toolchain.toml - <<< "$previous" | sha256sum | cut -c1-64)
+              echo "base=windows-crate-sources-$base" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
+          restore-keys: ${{ steps.crates.outputs.base }}
+      - name: Cache dependencies separately for each platform
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: true
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          BASE_KEY: ${{ steps.crates.outputs.base }}
+          RESTORED: ${{ steps.sources.outputs.cache-matched-key }}
+        run: |
+          # A restore key is a prefix. Accept only the exact base entry.
+          if [[ -n "$BASE_KEY" && "$RESTORED" == "$BASE_KEY" ]]; then
+            python scripts/ci/windows-sources.py
+            exit
+          fi
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+      - name: Verify the native archive and source versions
+        shell: python
+        env:
+          BASE: 5491873422beb0bcedfb81303f0dae43280bd616
+          ARM: ${{ matrix.arm }}
+          ACTUAL: ${{ steps.sources.outputs.cache-matched-key }}
+        run: |
+          """Compare bytes while accounting for the PE timestamp, checksum and linker debug records."""
+          import hashlib
+          import os
+          import struct
+          import subprocess
+          import tarfile
+          from pathlib import Path
+
+
+          def normalize(data):
+              image = bytearray(data)
+              pe = struct.unpack_from("<I", image, 0x3c)[0]
+              assert image[:2] == b"MZ" and image[pe:pe + 4] == b"PE\0\0"
+              header = pe + 24
+              assert struct.unpack_from("<H", image, header)[0] == 0x20b
+              image[pe + 8:pe + 12] = bytes(4)
+              image[header + 64:header + 68] = bytes(4)
+              table, length = struct.unpack_from("<II", image, header + 112 + 6 * 8)
+              count = struct.unpack_from("<H", image, pe + 6)[0]
+              sections = header + struct.unpack_from("<H", image, pe + 20)[0]
+              for index in range(count):
+                  size, start, raw, offset = struct.unpack_from("<IIII", image, sections + 40 * index + 8)
+                  if table and start <= table < start + max(size, raw):
+                      base = offset + table - start
+                      assert length % 28 == 0 and base + length <= len(image)
+                      for record in range(base, base + length, 28):
+                          kind, length, _, pointer = struct.unpack_from("<IIII", image, record + 12)
+                          image[record + 4:record + 8] = bytes(4)
+                          assert length < 65536 and pointer + length <= len(image)
+                          print("linker record", kind, length, pointer)
+                          image[pointer:pointer + length] = bytes(length)
+              assert len(image) == len(data)
+              return bytes(image)
+
+
+          def digest(content):
+              return hashlib.sha256(content).hexdigest()
+
+
+          print("native-ready", flush=True)
+          assert subprocess.check_output(["git", "rev-parse", "HEAD^1"], text=True).strip() == os.environ["BASE"]
+          expected = "windows-crate-sources-59f67d42b3f0ebd52b36a31ea86765c260baa2c7f9c330415f50845fe2f97661"
+          assert os.environ["ACTUAL"] == (expected if os.environ["ARM"] == "B" else "")
+          target = os.environ["TARGET"]
+          exe = Path("target", target, "release", "forgemap.exe")
+          content = exe.read_bytes()
+          with tarfile.open(Path(os.environ["RUNNER_TEMP"], f"forgemap-{target}.tar.gz")) as archive:
+              assert archive.getnames() == [exe.name] and archive.extractfile(exe.name).read() == content
+          print("sha256 raw", digest(content), "normalized", digest(normalize(content)))
+          print("version", subprocess.check_output([exe, "--version"], text=True).strip())
+          root = Path(os.environ["CARGO_HOME"], "registry/src")
+          crates = [p for p in root.glob("*/*") if (p / ".cargo-ok").exists()]
+          assert [p.name for p in crates if p.name.startswith("itoa-")] == ["itoa-1.0.18"]
+          print("unpacked", len(crates), "including itoa-1.0.18")
+      - name: Record hardware after the tests
+        if: always()
+        run: (Get-CimInstance Win32_Processor).Name
