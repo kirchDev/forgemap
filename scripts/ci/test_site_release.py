@@ -50,6 +50,7 @@ class EarlyBuild(unittest.TestCase):
                 git("tag", f"v{version}")
         self.offline = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "url./nowhere/.insteadOf",
                         "GIT_CONFIG_VALUE_0": os.getcwd()}
+        self.archives = {}
 
     def each_change(self):
         """Offer every change and undo it afterwards."""
@@ -70,18 +71,29 @@ class EarlyBuild(unittest.TestCase):
                 git("checkout", "--quiet", "--detach")
                 git("branch", "--quiet", "--delete", "--force", "main")
             Path("scripts").symlink_to(ROOT / "scripts")
-            Path("apps/www/.output/public").mkdir(parents=True)
-            Path("apps/www/.output/public/_redirects").write_text(
-                "".join(f"/{tag} / 301\n/{tag}/* /:splat 301\n" for tag in shows), encoding="utf-8")
+            public = Path("apps/www/.output/public")
+            public.mkdir(parents=True)
+            if name == DOWNLOAD:
+                (public / "site.tar.zst").write_bytes(self.archives[environment["ARTIFACT"]])
+            else:
+                (public / "_redirects").write_text(
+                    "".join(f"/{tag} / 301\n/{tag}/* /:splat 301\n" for tag in shows), encoding="utf-8")
         if meanwhile:
             with contextlib.chdir("github"):
                 meanwhile()
         with contextlib.chdir("runner"):
             return step(name, COMMIT=commit, **environment)
 
+    def pack(self, site):
+        artifact = step("Pack the checked site", SITE_NAME=site)["artifact"]
+        self.archives[artifact] = Path("site.tar.zst").read_bytes()
+        return artifact
+
     def early_build(self, **options):
         """The artifact that the early build leaves for the release."""
-        return self.on_a_runner(CHECK, TAG="v0.28.1", **options).get("artifact", "")
+        site = self.on_a_runner(CHECK, TAG="v0.28.1", **options).get("artifact", "")
+        with contextlib.chdir("runner"):
+            return self.pack(site) if site else ""
 
     def attempt(self, number, earlier=None, job="site-build", early="success", **options):
         """Run a release from this job on. GitHub keeps the rest and all artifacts of the earlier attempt."""
@@ -96,12 +108,15 @@ class EarlyBuild(unittest.TestCase):
             artifact = upload({"artifact": self.early_build(GITHUB_RUN_ATTEMPT=str(number))})["artifact"]
             run["inputs.artifact"] = artifact if early == "success" else ""
         if job != "publish":
-            source, built = self.on_a_runner(SELECT, ARTIFACT=run["inputs.artifact"], REFRESH="true", **options), {}
+            source = self.on_a_runner(SELECT, ARTIFACT=run["inputs.artifact"], REFRESH="true", **options)
+            built, bundle = {}, {}
             if commit := source.get("commit"):
                 with contextlib.chdir("runner"):
-                    built = upload(step(CHECK, COMMIT=commit, REFRESH="true", GITHUB_RUN_ATTEMPT=str(number)))
+                    built = step(CHECK, COMMIT=commit, REFRESH="true", GITHUB_RUN_ATTEMPT=str(number))
+                    bundle = upload({"artifact": self.pack(built["artifact"])})
             steps = {f"steps.{name}.outputs.{key}": value
-                     for name, outputs in (("source", source), ("publish", built)) for key, value in outputs.items()}
+                     for name, outputs in (("source", source), ("publish", built), ("bundle", bundle))
+                     for key, value in outputs.items()}
             for name in "commit", "artifact", "attempt":
                 output = re.search(rf"^      {name}: \$\{{\{{ (.+) \}}\}}$", SITE, re.MULTILINE)[1]
                 run[f"needs.build.outputs.{name}"] = evaluate(output, run | steps)
@@ -115,7 +130,7 @@ class EarlyBuild(unittest.TestCase):
 
     def test_an_unchanged_release_publishes_the_prepared_site(self):
         artifact = self.early_build()
-        self.assertRegex(artifact, r"^site-[0-9a-f]{40}-early-1-[0-9a-f]{40}$")
+        self.assertRegex(artifact, r"^site-[0-9a-f]{40}-early-1-[0-9a-f]{64}-[0-9a-f]{40}$")
         self.assertEqual(self.on_a_runner(SELECT, ARTIFACT=artifact, REFRESH="true"), {"prepared": self.main})
 
     def test_any_change_builds_the_site_again(self):
@@ -184,8 +199,8 @@ class EarlyBuild(unittest.TestCase):
 
         def online(job):
             try:
-                # Without the digest of the files, which are the same in all of them.
-                return self.attempt(2, first, job)["needs.build.outputs.artifact"].rpartition("-")[0]
+                # Compare the state, kind and attempt without the archive and file digests.
+                return self.attempt(2, first, job)["needs.build.outputs.artifact"].rsplit("-", 2)[0]
             except subprocess.CalledProcessError:
                 return ""
 
