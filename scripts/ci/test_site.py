@@ -54,6 +54,19 @@ class ReleaseLines(unittest.TestCase):
             self.assertEqual(sources(event), ["releases"])
 
 
+class Publish(unittest.TestCase):
+    def test_the_digest_waits_for_both_wrangler_and_the_download(self):
+        publish = WORKFLOW.read_text(encoding="utf-8").split("\n  publish:\n")[1]
+        steps = publish.split("\n      - name: Install Wrangler\n")[1]
+        install, download, wait, check, *_ = steps.split("\n      - ")
+        self.assertIn("        background: true\n", install)
+        installer = re.search(r"^        id: (\S+)$", install, re.MULTILINE)[1]
+        self.assertTrue(download.startswith("uses: actions/download-artifact@"))
+        self.assertNotIn("background:", download)
+        self.assertEqual(wait.splitlines()[0], f"wait: {installer}")
+        self.assertTrue(check.startswith("name: Check the downloaded site\n"))
+
+
 class TimeLimit(unittest.TestCase):
     def test_a_page_that_never_ends_stops_the_build_before_its_job(self):
         """A step at its limit fails like any other. A job at its limit would have held a pull request for 30 minutes."""

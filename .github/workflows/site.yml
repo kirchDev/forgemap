@@ -293,7 +293,10 @@ jobs:
           package-manager-cache: false
 
       # The build is done, so only the development dependencies are needed here.
+      # Wrangler installs into node_modules while the site downloads into .output.
       - name: Install Wrangler
+        id: wrangler
+        background: true
         working-directory: apps/www
         run: |
           corepack enable pnpm
@@ -303,6 +306,8 @@ jobs:
         with:
           name: ${{ needs.build.outputs.artifact }}
           path: apps/www/.output/public
+
+      - wait: wrangler
 
       # A run can hold several artifacts of one name. The digest at its end belongs
       # to the files that the build has checked, so nothing else goes online.
