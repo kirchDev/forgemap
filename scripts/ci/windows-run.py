@@ -110,7 +110,7 @@ def run(tests, cases, binaries):
 
     # libtest succeeds when a filter matches nothing. Check each whole target
     # before starting any tests, using exactly the executable that will run.
-    for target in targets:
+    def check(target):
         binary = binaries[target]
         expected = {name for suite, name in tests.values() if suite == target}
         listing = subprocess.run(
@@ -132,6 +132,11 @@ def run(tests, cases, binaries):
     # Fixtures use independent temporary directories. Wait for every suite so
     # failures in one target do not hide the diagnostics from another.
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        if os.environ.get("CHECK_IN_PARALLEL") == "true":
+            list(pool.map(check, targets))
+        else:
+            for target in targets:
+                check(target)
         results = list(pool.map(execute, targets))
     return next((code for code in results if code), 0)
 
