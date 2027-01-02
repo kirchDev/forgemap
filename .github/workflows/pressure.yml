@@ -22,8 +22,7 @@ jobs:
       # front of the build and again after it, while the groups wait. This needs
       # three starts. Only the fetch gets the token, so no file, filter or hook
       # of the checkout can see it.
-      - &windows-checkout
-        name: Check out the revision
+      - name: Check out the revision
         shell: bash
         env:
           TOKEN: ${{ github.token }}
@@ -70,7 +69,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # The other cache has the -sys crates.
-          path: &crate-sources |
+          path: |
             ${{ runner.temp }}\cargo\registry\src\*\*
             !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
           key: ${{ steps.crates.outputs.key }}
@@ -157,3 +156,88 @@ jobs:
       - name: Record the processor of successful and failed workers
         if: always()
         run: (Get-CimInstance Win32_Processor).Name
+
+  owner:
+    name: Verify the dependency inventory
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          save-if: false
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: rust
+      - name: Compare dependencies for both lockfiles
+        shell: python
+        run: |
+          """Measure the dependency sets of both programs in the same environment."""
+          import json, os, sys, runpy, subprocess, shutil, itertools
+          from pathlib import Path
+          sys.path.insert(0,str(Path('scripts/ci').absolute()))
+          from windows_inventory import SHARDED
+          rest=runpy.run_path('scripts/ci/windows-rest.py')
+          def output(args):
+              return subprocess.check_output(args,text=True)
+          def deps(command):
+              body=output(command+['--message-format=json-render-diagnostics'])
+              builds=[json.loads(line) for line in body.splitlines() if line.startswith('{')]
+              assert builds[-1]['reason']=='build-finished' and builds[-1]['success']
+              compiled=[r for r in builds if r['reason']=='compiler-artifact' and not r['package_id'].startswith('path+')]
+              def entry(r):
+                  return json.dumps({k:r[k] for k in ('package_id','target','profile','features','filenames')},sort_keys=True)
+              return {entry(r):r['fresh'] for r in compiled}
+          def probe():
+              metadata=json.loads(output(['cargo','metadata','--locked','--format-version','1','--no-deps']))
+              commands=list(rest['commands'](metadata))
+              assert commands[-1]==['cargo','test','--locked','--doc']
+              tested=deps(next(command for command in commands if '--lib' in command)+['--no-run'])
+              requested=deps(['cargo','test','--locked','--no-run']+list(itertools.chain.from_iterable(('--test',s)for s in SHARDED)))
+              missing=set(requested)-set(tested)
+              record=dict(tested=len(tested),needed=len(requested),fresh=sum(requested.values()),
+                missing=[json.loads(x)['package_id']for x in missing],
+                extras=[json.loads(x)['package_id']for x in set(tested)-set(requested)])
+              print(record)
+              assert requested and not missing and all(requested.values())
+              return record
+          reports={'current':probe()}
+          lock=Path('Cargo.lock')
+          original=lock.read_bytes().replace(b'\r\n', b'\n')
+          lock.write_bytes(original)
+          try:
+              import hashlib
+              assert hashlib.sha256(original).hexdigest()=='bc4d01adbd84079fd09a67bef9ac741e09273f64a0daa8cb1baaf71c4de4d15c'
+              subprocess.run(['git','-c','core.autocrlf=false','apply','-'],input='diff --git a/Cargo.lock b/Cargo.lock\nindex 6c537263..1508d0a3 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -877,9 +877,9 @@ dependencies = [\n \n [[package]]\n name = "itoa"\n-version = "1.0.19"\n+version = "1.0.18"\n source = "registry+https://github.com/rust-lang/crates.io-index"\n-checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"\n+checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"\n \n [[package]]\n name = "jobserver"\n'.encode(),check=True)
+              assert hashlib.sha256(lock.read_bytes()).hexdigest()=='beb9a87aaffc6876122ca6607eaf9ecd068503fe7749adf456efcd090a96b8f0'
+              reports['change']=probe()
+          finally:
+              lock.write_bytes(original)
+          print('OWNER', json.dumps(reports))
