@@ -177,4 +177,27 @@ jobs:
           sys.exit(int(any(results)))
       - name: Record the processor of successful and failed workers
         if: always()
-        run: (Get-CimInstance Win32_Processor).Name
+        run: |
+          (Get-CimInstance Win32_Processor).Name
+          $now = [DateTimeOffset]::UtcNow
+          $record = @{
+              at = $now.ToUnixTimeMilliseconds()
+              uptime = [Environment]::TickCount64
+              status = "read"
+              starts = @()
+          }
+          $filter = @{
+              LogName = 'System'
+              ProviderName = 'Service Control Manager'
+              Id = 7036
+              StartTime = $now.AddMinutes(-5).LocalDateTime
+              param1 = 'Volume Shadow Copy'
+              param2 = 'running'
+          }
+          try {
+              $record.starts = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop |
+                  ForEach-Object { ([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds() })
+          } catch {
+              $record.status = if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { "none" } else { "unknown" }
+          }
+          "Host clock " + (ConvertTo-Json $record -Compress)
