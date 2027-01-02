@@ -331,6 +331,64 @@ class WindowsTests(unittest.TestCase):
             self.assertEqual(step.returncode, 0, step.stderr)
             self.assertEqual({crate.name for crate in index.iterdir()}, {"aws-lc-sys-0.1.0", "windows-sys-0.61.2"})
 
+    def test_only_the_tested_parent_can_supply_a_fallback_key(self):
+        base = "a" * 40
+        commands = f"""
+            git() {{
+                case "$*" in
+                    'rev-parse --verify HEAD^1') echo {base} ;;
+                    'show HEAD^1:Cargo.lock') cat previous ;;
+                    *) exit 1 ;;
+                esac
+            }}
+        """
+        with tempfile.TemporaryDirectory() as td, contextlib.chdir(td):
+            Path("rust-toolchain.toml").write_text("1.100.1")
+            Path("previous").write_text('checksum = "before"\n')
+
+            def keys(parent, current):
+                Path("Cargo.lock").write_text(f'checksum = "{current}"\n')
+                Path("output").write_text("")
+                step = workflow_step("Name the crate sources", commands, CARGO_HOME=td,
+                                     GITHUB_OUTPUT=f"{td}/output", BASE=parent)
+                self.assertEqual(step.returncode, 0, step.stderr)
+                return dict(line.split("=", 1) for line in Path("output").read_text().splitlines())
+
+            current = keys("", "after")
+            old = keys(base, "before")
+            self.assertEqual(current.keys(), {"key"})
+            self.assertEqual(old.keys(), {"key"})
+            self.assertNotEqual(old, current)
+            self.assertEqual(keys("b" * 40, "after"), current)
+            self.assertEqual(keys(base, "after"), {**current, "base": old["key"]})
+            Path("previous").unlink()
+            self.assertEqual(keys(base, "after"), current)
+
+    def test_a_fallback_requires_the_same_crate_version_registry_and_checksum(self):
+        def lock(version, checksum, registry):
+            return "".join(
+                f'[[package]]\nname = "{name}"\nsource = "registry+{source}"\n'
+                f'version = "{number}"\nchecksum = "{digest}"\n'
+                for name, number, digest, source in (
+                    ("same", "1", "abc", crates),
+                    ("new", version, "abc", crates),
+                    ("changed", "1", checksum, crates),
+                    ("moved", "1", "abc", registry),
+                )
+            )
+
+        crates = "https://github.com/rust-lang/crates.io-index"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            index = root / "index.crates.io-1"
+            for name in ("same-1", "new-1", "changed-1", "moved-1", "stale-1", "keep-sys-1"):
+                (index / name).mkdir(parents=True)
+                (index / name / ".cargo-ok").touch()
+            (root / "other" / "same-1").mkdir(parents=True)
+            prune = runpy.run_path(str(HERE / "windows-sources.py"))["prune"]
+            prune(root, lock("1", "before", crates), lock("2", "after", "https://other.invalid"))
+            self.assertEqual(set(root.glob("*/*")), {index / "same-1", index / "keep-sys-1"})
+
     def test_zero_matches_new_compiled_tests_and_duplicates_fail_before_execution(self):
         tests = {"deletion::one": ("deletion", "one")}
         for listing in ("", "renamed: test\n", "one: test\nnew: test\n", "one: test\none: test\n"):
