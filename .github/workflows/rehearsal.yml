@@ -1,0 +1,167 @@
+name: Rebuild the public Windows release
+on:
+  push:
+    branches: [lab/10wh3-zip-win-release-pilot]
+permissions:
+  contents: read
+cache-mode: read
+jobs:
+  compare:
+    name: Worker (${{ matrix.pair }}, ${{ matrix.arm }})
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - { pair: 1, arm: A }
+          - { pair: 1, arm: B }
+          - { pair: 2, arm: B }
+          - { pair: 2, arm: A }
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      TAG: v0.29.0
+      SOURCE_REVISION: b547b53066ca47d57e7562b8bda982813fe98901
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Check out the revision on Windows
+        # Fetch the full history for build.rs. A release sets its own tag below.
+        if: matrix.arm == 'B'
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$SOURCE_REVISION" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git checkout -q --detach "$SOURCE_REVISION"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.arm == 'A'
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the fixed release revision and its full history
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test "$(git rev-parse 'HEAD^{tree}')" = 5cf05c30aa080aef65cc9e86a425ba4440295ef1
+          test "$(git rev-list --count HEAD)" = 644
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test -z "$(git status --porcelain)"
+          if git symbolic-ref -q HEAD; then exit 1; fi
+          echo "history checked $SOURCE_REVISION"
+      # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+      # only the -sys crate can change that alias. Use the runner's work volume.
+      - if: runner.os == 'Windows'
+        name: Keep the Windows registry on the work volume
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+      - name: Install Rust while the cache arrives
+        if: runner.os != 'Linux'
+        id: rust
+        background: true
+        run: python3 scripts/ci/background-rust.py --install
+      # A release only reads what earlier runs on main saved. A raised version
+      # alone still finds the exact entry. After a dependency change the action
+      # falls back to an older one, and Cargo compiles what differs. The rerun
+      # of a release compiles everything, so a damaged entry cannot block it.
+      - name: Cache dependencies separately for each platform
+        if: github.run_attempt == 1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: native-ci-${{ env.TARGET }}
+          save-if: false
+          cmd-format: ${{ runner.os == 'Linux' && 'bash scripts/ci/pinned-rust.sh {0}' || 'python3 scripts/ci/background-rust.py {0}' }}
+      - wait: rust
+      # build.rs takes a release version from the tag of the same commit. These
+      # builds start before that tag exists, so set it in this checkout only.
+      - name: Give the build its release version
+        if: env.TAG != ''
+        shell: bash
+        run: git update-ref "refs/tags/$TAG" HEAD
+      - name: Build the archive and run the local smoke test
+        id: pack
+        shell: bash
+        run: |
+          set -eu
+          # A runner image brings its own stable Rust. Only the pinned one may build.
+          python3 scripts/ci/background-rust.py --check
+          # Compile forgemap itself here, whatever a cache holds.
+          cargo clean --release --locked --target "$TARGET" -p forgemap
+          cargo build --release --locked --target "$TARGET"
+          name=forgemap
+          if [ "$RUNNER_OS" = Windows ]; then name=forgemap.exe; fi
+          bin="target/$TARGET/release/$name"
+          # Through stdout, because tar reads the drive in a Windows path as a host.
+          file="$RUNNER_TEMP/forgemap-$TARGET.tar.gz"
+          tar -czf - -C "target/$TARGET/release" "$name" > "$file"
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # PRs and releases start the archived executable on an Intel host.
+            test "$(lipo -archs "$bin")" = x86_64
+            echo "sha256=$(shasum -a 256 "$file" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            version=$("$bin" --version)
+            if grep -aqi 'vcruntime[0-9_]*\.dll' "$bin"; then exit 1; fi
+          else
+            version=$(env -i HOME="$RUNNER_TEMP" PATH=/usr/bin:/bin "$bin" --version)
+          fi
+          if [ -n "$TAG" ]; then test "$version" = "forgemap ${TAG#v}"; else test -n "$version"; fi
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -E 'static(ally linked|-pie linked)'; fi
+      - id: upload
+        # An untagged push only warms Cargo caches. The archive and its Intel
+        # consumer are required together for every PR build and release.
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          # A rerun may have a lower artifact ID. Even a download by exact ID
+          # first reduces the inventory to a single artifact per name.
+          name: lab-unpublished-${{ matrix.pair }}-${{ matrix.arm }}
+          path: ${{ runner.temp }}/forgemap-${{ env.TARGET }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify the archived executable and its version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "$TAG^{}")" = "$SOURCE_REVISION"
+          test "$(git describe --tags --exact-match --match "$TAG")" = "$TAG"
+          python - <<'PYTHON'
+          import hashlib, json, os, struct, subprocess, tarfile
+          from pathlib import Path
+          target = os.environ["TARGET"]
+          tgz = Path(os.environ["RUNNER_TEMP"]) / f"forgemap-{target}.tar.gz"
+          image = (Path("target") / target / "release" / "forgemap.exe").read_bytes()
+          with tarfile.open(tgz, "r:gz") as archive:
+              assert archive.getnames() == ["forgemap.exe"]
+              assert archive.getmembers()[0].isfile()
+              assert archive.extractfile("forgemap.exe").read() == image
+          headers = struct.unpack_from("<I", image, 60)[0]
+          assert image[:2] == b"MZ" and image[headers : headers + 6] == b"PE\x00\x00\x64\x86"
+          path = Path(os.environ["RUNNER_TEMP"]) / "lab-checked"
+          path.mkdir()
+          cmd = path / "forgemap.exe"
+          cmd.write_bytes(image)
+          version = subprocess.check_output([cmd, "--version"], text=True).strip()
+          assert version == "forgemap 0.29.0"
+          rust = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          assert rust.startswith("rustc 1.100.1 ")
+          print("LAB RELEASE " + json.dumps(dict(
+              sha=os.environ["SOURCE_REVISION"], version=version, rust=rust, target=target,
+              image=hashlib.sha256(image).hexdigest(), archive=hashlib.sha256(tgz.read_bytes()).hexdigest(),
+              size=tgz.stat().st_size, packed=len(image),
+              lock=hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest(),
+          ), sort_keys=True))
+          PYTHON
