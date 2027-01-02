@@ -4636,7 +4636,10 @@ forges:
         self.assertFalse((other / "dest").exists())
 
     def test_adopting_across_filesystems_leaves_the_checkout_at_its_original_path(self):
-        second = next((p for p in (Path("/dev/shm"), Path.cwd()) if p.is_dir()
+        roots = [Path("/dev/shm"), Path.cwd()]
+        if WINDOWS and "FORGEMAP_TEST_SECOND_DRIVE" in os.environ:
+            roots.append(Path(os.environ["FORGEMAP_TEST_SECOND_DRIVE"]))
+        second = next((p for p in roots if p.is_dir()
                        and os.access(p, os.W_OK) and p.stat().st_dev != self.root.stat().st_dev), None)
         if second is None:
             self.skipTest("a second writable filesystem is required")
