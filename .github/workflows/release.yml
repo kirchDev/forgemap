@@ -330,21 +330,25 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # Only the publisher needs the signed files. Fetch them while the tools install.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        id: signed
+        background: true
+        with:
+          name: signed-release-${{ github.run_id }}-${{ needs.assets.outputs.attempt }}
+          path: dist/release
       # No `registry-url`: Trusted Publishing needs no token placeholder.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: signed-release-${{ github.run_id }}-${{ needs.assets.outputs.attempt }}
-          path: dist/release
       - name: Install minisign
         run: scripts/release/minisign.sh
       - uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
         with:
           version: bumpthis-v0.13.1
           command: --version
+      - wait: signed
       - name: Verify signed inputs, publish five platforms in parallel, then verify the launcher
         run: python3 -B scripts/release/registry.py npm
 
