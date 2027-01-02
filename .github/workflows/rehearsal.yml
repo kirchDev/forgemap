@@ -1,0 +1,315 @@
+# Temporary read-only timings. No deployment, publishing command, environment or OIDC token.
+name: Delivery rehearsal
+on:
+  push:
+    branches: [lab/10wh3-readback-confirm]
+permissions:
+  actions: read
+  contents: read
+cache-mode: read
+jobs:
+  signed:
+    name: signed ${{ matrix.pair }} ${{ matrix.arm }}
+    timeout-minutes: 8
+    runs-on: ubuntu-24.04
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            arm: B
+          - pair: 1
+            arm: A
+          - pair: 2
+            arm: A
+          - pair: 2
+            arm: B
+          - pair: 3
+            arm: B
+          - pair: 3
+            arm: A
+          - pair: 4
+            arm: A
+          - pair: 4
+            arm: B
+          - pair: 5
+            arm: B
+          - pair: 5
+            arm: A
+          - pair: 6
+            arm: A
+          - pair: 6
+            arm: B
+          - pair: 7
+            arm: B
+          - pair: 7
+            arm: A
+          - pair: 8
+            arm: A
+          - pair: 8
+            arm: B
+          - pair: 9
+            arm: B
+          - pair: 9
+            arm: A
+          - pair: 10
+            arm: A
+          - pair: 10
+            arm: B
+          - pair: 11
+            arm: B
+          - pair: 11
+            arm: A
+          - pair: 12
+            arm: A
+          - pair: 12
+            arm: B
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b547b53066ca47d57e7562b8bda982813fe98901
+          persist-credentials: false
+      - name: Mark start
+        run: |
+          echo "start-ns $(date +%s%N)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arm == 'B'
+        id: signed
+        background: true
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53169639556'
+          name: signed-release-53169639556-1
+          path: dist/release
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arm == 'A'
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53169639556'
+          name: signed-release-53169639556-1
+          path: dist/release
+      - name: Install minisign
+        run: scripts/release/minisign.sh
+      - uses: kirchDev/bumpthis@1f19b23f15a4e74b392664846cb04c701912f534 # bumpthis-v0.13.1
+        with:
+          version: bumpthis-v0.13.1
+          command: --version
+      - wait: signed
+      - name: Verify the eight signatures against the original manifest
+        env:
+          TAG: v0.29.0
+          MANIFEST_SHA: a7cc56c636922b98e23275bd00fce2496f6f1a6baca0a69fcdb166aa8e98ae4f
+        run: |
+          python3 -B -c 'import os, sys; sys.path.insert(0,"scripts/release"); import assets; assets.verify_signed(os.environ["MANIFEST_SHA"])'
+          echo "ready-ns $(date +%s%N)"
+          node --version
+          npm --version
+  site:
+    needs: signed
+    if: ${{ !cancelled() }}
+    name: site ${{ matrix.pair }} ${{ matrix.arm }}
+    timeout-minutes: 8
+    runs-on: ubuntu-24.04
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 1
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 2
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 2
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 3
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 3
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 4
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 4
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 5
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 5
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 6
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 6
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 7
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 7
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 8
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 8
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 9
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 9
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 10
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 10
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 11
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 11
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 12
+            arm: A
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+          - pair: 12
+            arm: B
+            revision: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+            source: '53171541682'
+            artifact: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+            build: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Mark start
+        run: |
+          echo "start-ns $(date +%s%N)"
+      - name: Install Wrangler
+        if: matrix.arm == 'A'
+        working-directory: apps/www
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile --dev
+      - name: Install Wrangler
+        if: matrix.arm == 'B'
+        id: wrangler
+        background: true
+        working-directory: apps/www
+        run: |
+          corepack enable pnpm
+          pnpm install --frozen-lockfile --dev
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.source }}
+          name: ${{ matrix.artifact }}
+          path: apps/www/.output/public
+      - wait: wrangler
+      - name: Check every downloaded file and the expected build
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          BUILD: ${{ matrix.build }}
+        run: |
+          digest=$(bash scripts/ci/site-digest.sh apps/www/.output/public)
+          [[ "$ARTIFACT" == *"-$digest" ]]
+          test "$BUILD" = "$(jq -er .id apps/www/.output/public/_nuxt/builds/latest.json)"
+          test -x apps/www/node_modules/.bin/wrangler
+          echo "ready-ns $(date +%s%N)"
+          node --version
+          npm --version
+          cd apps/www
+          pnpm --version
