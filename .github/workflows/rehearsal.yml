@@ -1,0 +1,570 @@
+name: Website archive handoff
+on:
+  push:
+    branches: [lab/10wh3-zip-site-zstd-series]
+permissions:
+  contents: read
+  actions: read
+cache-mode: read
+env:
+  CONTENTS: f191f35023cb3028f2432a6f11358abe50d3323c
+  BUILD: c8d0a1e9-4c44-4842-b13e-0e00e6633003
+jobs:
+  upload1:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 1 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      PAIR: '1'
+      FIRST: '6'
+      SECOND: '0'
+    steps: &upload
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+          persist-credentials: false
+      - name: Prepare the archive script
+        run: |
+          cat > site-archive.py <<'PY'
+          """Transfer the generated files as a single stream. Publish only verified regular files."""
+          import hashlib
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+          def pack(root, archive):
+              if not root.is_dir() or root.is_symlink() or any(
+                  p.is_symlink() or not (p.is_dir() or p.is_file()) for p in root.rglob("*")
+              ):
+                  raise ValueError("Expected a site directory containing only regular files")
+              subprocess.run(
+                  ["tar", "--sort=name", "--hard-dereference", "-I", "zstd -1 -T4 -q",
+                   "-cf", archive, "-C", root, "."], check=True,
+              )
+              return digest(archive)
+
+
+          def unpack(file, root, expected):
+              if digest(file) != expected:
+                  raise ValueError("Site archive does not match the build")
+              root.mkdir(parents=True)
+              with subprocess.Popen(["zstd", "-dc", file], stdout=subprocess.PIPE) as stream:
+                  with tarfile.open(fileobj=stream.stdout, mode="r|") as archive:
+                      for entry in archive:
+                          if entry.isdir():
+                              continue
+                          path = Path(entry.name)
+                          if not entry.isfile() or path.is_absolute() or ".." in path.parts:
+                              raise ValueError(f"Unexpected site entry {entry.name}")
+                          target = root / path
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          with target.open("xb") as out:
+                              shutil.copyfileobj(archive.extractfile(entry), out)
+                  while stream.stdout.read(1024 * 1024):
+                      pass
+                  if stream.wait() != 0:
+                      raise ValueError("Could not unpack the site")
+
+
+          if __name__ == "__main__":
+              if sys.argv[1] == "pack":
+                  print(pack(Path(sys.argv[2]), Path(sys.argv[3])))
+              elif sys.argv[1] == "unpack":
+                  unpack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+              else:
+                  raise SystemExit("Unknown site archive operation")
+          PY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53171541682'
+          name: site-dc7e593bd0401c240c4a5a8cc5e42fba565cbd93-1-f191f35023cb3028f2432a6f11358abe50d3323c
+          path: public
+      - name: Confirm the source and page set
+        run: |
+          test "$(find public -type f | wc -l)" = 2902
+          test "$CONTENTS" = "$(bash scripts/ci/site-digest.sh public)"
+          test "$BUILD" = "$(jq -er .id public/_nuxt/builds/latest.json)"
+          echo "verified-public $(date +%s%N)"
+          echo "site-public $CONTENTS $BUILD"
+      - name: Begin first upload
+        id: pack-first
+        run: |
+          echo "start-first $(date +%s%N)"
+          if [[ "$FIRST" = 0 ]]; then
+            sha=$(python3 site-archive.py pack public site.tar.zst)
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "packed-first $sha $(date +%s%N)"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: first
+        with:
+          name: lab-site-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-first
+          compression-level: ${{ env.FIRST }}
+          path: ${{ env.FIRST == '0' && 'site.tar.zst' || 'public' }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record first upload
+        env:
+          ID: ${{ steps.first.outputs.artifact-id }}
+          SHA: ${{ steps.first.outputs.artifact-digest }}
+        run: |
+          echo "uploaded-first $(date +%s%N)"
+          test -n "$ID" && test -n "$SHA"
+          echo "result-first $ID $SHA"
+      - name: Begin second upload
+        id: pack-second
+        run: |
+          echo "start-second $(date +%s%N)"
+          if [[ "$SECOND" = 0 ]]; then
+            sha=$(python3 site-archive.py pack public site.tar.zst)
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "packed-second $sha $(date +%s%N)"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: second
+        with:
+          name: lab-site-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-second
+          compression-level: ${{ env.SECOND }}
+          path: ${{ env.SECOND == '0' && 'site.tar.zst' || 'public' }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Record second upload
+        env:
+          ID: ${{ steps.second.outputs.artifact-id }}
+          SHA: ${{ steps.second.outputs.artifact-digest }}
+        run: |
+          echo "uploaded-second $(date +%s%N)"
+          test -n "$ID" && test -n "$SHA"
+          echo "result-second $ID $SHA"
+
+  receive1:
+    name: Site receive 1 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload1
+    if: ${{ !cancelled() && needs.upload1.result == 'success' }}
+    env:
+      PAIR: '1'
+      FIRST: '6'
+      SECOND: '0'
+    steps: &receive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 630f8f6e73594c508373d9cc7cd83ee9b4d86db5
+          persist-credentials: false
+      - name: Prepare the archive script
+        run: |
+          cat > site-archive.py <<'PY'
+          """Transfer the generated files as a single stream. Publish only verified regular files."""
+          import hashlib
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+          def pack(root, archive):
+              if not root.is_dir() or root.is_symlink() or any(
+                  p.is_symlink() or not (p.is_dir() or p.is_file()) for p in root.rglob("*")
+              ):
+                  raise ValueError("Expected a site directory containing only regular files")
+              subprocess.run(
+                  ["tar", "--sort=name", "--hard-dereference", "-I", "zstd -1 -T4 -q",
+                   "-cf", archive, "-C", root, "."], check=True,
+              )
+              return digest(archive)
+
+
+          def unpack(file, root, expected):
+              if digest(file) != expected:
+                  raise ValueError("Site archive does not match the build")
+              root.mkdir(parents=True)
+              with subprocess.Popen(["zstd", "-dc", file], stdout=subprocess.PIPE) as stream:
+                  with tarfile.open(fileobj=stream.stdout, mode="r|") as archive:
+                      for entry in archive:
+                          if entry.isdir():
+                              continue
+                          path = Path(entry.name)
+                          if not entry.isfile() or path.is_absolute() or ".." in path.parts:
+                              raise ValueError(f"Unexpected site entry {entry.name}")
+                          target = root / path
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          with target.open("xb") as out:
+                              shutil.copyfileobj(archive.extractfile(entry), out)
+                  while stream.stdout.read(1024 * 1024):
+                      pass
+                  if stream.wait() != 0:
+                      raise ValueError("Could not unpack the site")
+
+
+          if __name__ == "__main__":
+              if sys.argv[1] == "pack":
+                  print(pack(Path(sys.argv[2]), Path(sys.argv[3])))
+              elif sys.argv[1] == "unpack":
+                  unpack(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+              else:
+                  raise SystemExit("Unknown site archive operation")
+          PY
+      - name: Begin first download
+        run: echo "start-first $(date +%s%N)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lab-site-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-first
+          path: copy-first
+      - name: Verify the first deployment files
+        env:
+          SHA: ${{ needs[format('upload{0}', env.PAIR)].outputs.first }}
+        run: |
+          echo "downloaded-first $(date +%s%N)"
+          if [[ "$FIRST" = 0 ]]; then
+            mv copy-first input-first
+            python3 site-archive.py unpack input-first/site.tar.zst copy-first "$SHA"
+            echo "unpacked-first $SHA $(date +%s%N)"
+          else
+            test -z "$SHA"
+          fi
+          test "$(find copy-first -type f | wc -l)" = 2902
+          test "$CONTENTS" = "$(bash scripts/ci/site-digest.sh copy-first)"
+          test "$BUILD" = "$(jq -er .id copy-first/_nuxt/builds/latest.json)"
+          echo "verified-first $(date +%s%N)"
+          echo "site-first $CONTENTS $BUILD"
+      - name: Begin second download
+        run: echo "start-second $(date +%s%N)"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lab-site-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.PAIR }}-second
+          path: copy-second
+      - name: Verify the second deployment files
+        env:
+          SHA: ${{ needs[format('upload{0}', env.PAIR)].outputs.second }}
+        run: |
+          echo "downloaded-second $(date +%s%N)"
+          if [[ "$SECOND" = 0 ]]; then
+            mv copy-second input-second
+            python3 site-archive.py unpack input-second/site.tar.zst copy-second "$SHA"
+            echo "unpacked-second $SHA $(date +%s%N)"
+          else
+            test -z "$SHA"
+          fi
+          test "$(find copy-second -type f | wc -l)" = 2902
+          test "$CONTENTS" = "$(bash scripts/ci/site-digest.sh copy-second)"
+          test "$BUILD" = "$(jq -er .id copy-second/_nuxt/builds/latest.json)"
+          echo "verified-second $(date +%s%N)"
+          echo "site-second $CONTENTS $BUILD"
+
+  upload2:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 2 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive1
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '2'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive2:
+    name: Site receive 2 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload2
+    if: ${{ !cancelled() && needs.upload2.result == 'success' }}
+    env:
+      PAIR: '2'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *receive
+
+  upload3:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 3 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive2
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '3'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive3:
+    name: Site receive 3 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload3
+    if: ${{ !cancelled() && needs.upload3.result == 'success' }}
+    env:
+      PAIR: '3'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *receive
+
+  upload4:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 4 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive3
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '4'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive4:
+    name: Site receive 4 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload4
+    if: ${{ !cancelled() && needs.upload4.result == 'success' }}
+    env:
+      PAIR: '4'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *receive
+
+  upload5:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 5 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive4
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '5'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive5:
+    name: Site receive 5 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload5
+    if: ${{ !cancelled() && needs.upload5.result == 'success' }}
+    env:
+      PAIR: '5'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *receive
+
+  upload6:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 6 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive5
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '6'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive6:
+    name: Site receive 6 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload6
+    if: ${{ !cancelled() && needs.upload6.result == 'success' }}
+    env:
+      PAIR: '6'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *receive
+
+  upload7:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 7 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive6
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '7'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive7:
+    name: Site receive 7 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload7
+    if: ${{ !cancelled() && needs.upload7.result == 'success' }}
+    env:
+      PAIR: '7'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *receive
+
+  upload8:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 8 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive7
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '8'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive8:
+    name: Site receive 8 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload8
+    if: ${{ !cancelled() && needs.upload8.result == 'success' }}
+    env:
+      PAIR: '8'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *receive
+
+  upload9:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 9 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive8
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '9'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive9:
+    name: Site receive 9 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload9
+    if: ${{ !cancelled() && needs.upload9.result == 'success' }}
+    env:
+      PAIR: '9'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *receive
+
+  upload10:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 10 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive9
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '10'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive10:
+    name: Site receive 10 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload10
+    if: ${{ !cancelled() && needs.upload10.result == 'success' }}
+    env:
+      PAIR: '10'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *receive
+
+  upload11:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 11 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive10
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '11'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *upload
+
+  receive11:
+    name: Site receive 11 AB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload11
+    if: ${{ !cancelled() && needs.upload11.result == 'success' }}
+    env:
+      PAIR: '11'
+      FIRST: '6'
+      SECOND: '0'
+    steps: *receive
+
+  upload12:
+    outputs:
+      first: ${{ steps.pack-first.outputs.sha }}
+      second: ${{ steps.pack-second.outputs.sha }}
+    name: Site upload 12 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: receive11
+    if: ${{ !cancelled() }}
+    env:
+      PAIR: '12'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *upload
+
+  receive12:
+    name: Site receive 12 BA
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: upload12
+    if: ${{ !cancelled() && needs.upload12.result == 'success' }}
+    env:
+      PAIR: '12'
+      FIRST: '0'
+      SECOND: '6'
+    steps: *receive
