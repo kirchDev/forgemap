@@ -1,4 +1,5 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+# Timing control only. Keep the Actions cache mode at none for each attempt.
 name: CI
 
 on:
@@ -32,7 +33,7 @@ permissions:
 
 # Every branch and the release builds read what main saves, so only the jobs
 # that fill those caches may write them. See scripts/ci/test_caches.py.
-cache-mode: read
+cache-mode: none
 
 # Keep assertions and overflow checks. The updater fixtures copy and hash the binary.
 env:
@@ -93,7 +94,7 @@ jobs:
     name: Rust
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).rust
-    cache-mode: write
+    cache-mode: none
     uses: kirchDev/workflows/.github/workflows/_ci-rust.yml@96160be15e53d7f5866de236a9b82db12abc6e9a # v0.31.1
     with:
       locked: true
@@ -109,7 +110,7 @@ jobs:
     name: Cargo (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).cargo
-    cache-mode: write
+    cache-mode: none
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -141,7 +142,7 @@ jobs:
   windows-build:
     name: Build Windows fixtures
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
+    cache-mode: none
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:
@@ -279,7 +280,7 @@ jobs:
     name: Windows (${{ matrix.task }})
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).windows-extra
-    cache-mode: write
+    cache-mode: none
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -316,7 +317,7 @@ jobs:
     name: Native binaries
     needs: plan
     if: fromJSON(needs.plan.outputs.jobs).binaries
-    cache-mode: write
+    cache-mode: none
     uses: ./.github/workflows/binaries.yml
 
   # The report waits for this job, so it does not wait for the plan but takes
@@ -327,7 +328,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
       measured: ${{ steps.measure.outcome }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    cache-mode: write
+    cache-mode: none
     # The plan job says why this is 24.04 and when to go back. The Rust job runs
     # the same tests and stays on ubuntu-latest, so both images are tested.
     runs-on: ubuntu-24.04
@@ -390,7 +391,7 @@ jobs:
   site:
     name: Site
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
-    cache-mode: write
+    cache-mode: none
     uses: ./.github/workflows/site.yml
 
   delivery:
