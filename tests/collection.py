@@ -9057,6 +9057,12 @@ def run_tests(workers):
     tests = list(ids(loader.loadTestsFromModule(sys.modules["__main__"])))
     if loader.errors or not tests or len(set(tests)) != len(tests):
         raise RuntimeError(f"Cannot partition the CLI tests: {loader.errors}")
+    half = os.getenv("FORGEMAP_COVERAGE_HALF")
+    if half:
+        # Only the two jobs that select collection_workflows set this variable.
+        tests = tests[("first", "second").index(half) :: 2]
+        if not tests:
+            raise RuntimeError(f"No CLI tests in the {half} half")
     workers = min(workers, len(tests))
 
     def run(index):
