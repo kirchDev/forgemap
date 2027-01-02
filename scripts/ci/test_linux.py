@@ -33,3 +33,24 @@ class LinuxGroups(unittest.TestCase):
                 self.assertEqual(command[:3], [sys.executable, script, "-v"])
                 selected.extend(f"{module}.{case}" for case in command[3:])
             self.assertCountEqual(selected, [case for case in cases if case.startswith(module + ".")])
+
+    def test_partial_coverage_runs_the_whole_collection_once(self):
+        script = "tests/collection.py"
+        selected = []
+        for half in ("first", "second"):
+            with (
+                self.subTest(half=half),
+                patch.object(sys, "platform", "linux"),
+                patch.object(sys, "argv", [script, "-v"]),
+                patch.object(sys, "path", ["tests", *sys.path]),
+                patch.dict(os.environ, GITHUB_ACTIONS="true", FORGEMAP_COVERAGE_HALF=half),
+                patch("subprocess.run") as process,
+                self.assertRaises(SystemExit) as exit_code,
+            ):
+                process.return_value.returncode = 0
+                runpy.run_path(script, run_name="__main__")
+            self.assertEqual(exit_code.exception.code, 0)
+            self.assertGreater(process.call_count, 0)
+            for call in process.call_args_list:
+                selected.extend(f"collection.{case}" for case in call.args[0][3:])
+        self.assertCountEqual(selected, [case for case in inventory() if case.startswith("collection.")])
