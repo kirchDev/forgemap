@@ -1,0 +1,173 @@
+name: Verify and start Windows tests
+on:
+  push:
+    branches: [lab/10wh3-startup-python-pilot]
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  windows-build:
+    name: Build Windows fixtures
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        id: crates
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          save-if: false
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: windows-fixtures-${{ github.run_attempt }}
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+
+  startup:
+    name: Worker (${{ matrix.pair }}, ${{ matrix.shard }}, ${{ matrix.arm }})
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            shard: 18
+            arm: A
+            tests: >-
+              ["deletion::delete_only_removes_the_reported_worktrees","deletion::repositories_in_git_backups_are_kept","deletion::cleanup_rechecks_uncommitted_changes","deletion::worktree_removal_rechecks_submodule_data","t3.T3.test_case_only_move_follows_the_checkout_but_not_its_replacement","t3.T3.test_receipts_follow_moves_and_protect_replacements","windows::pwsh_enters_a_checkout_with_any_name","collection.Collection.test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories","collection.Collection.test_clone_with_a_branch_never_switches_an_existing_checkout","collection.Collection.test_failed_worktree_repair_restores_the_original_checkout","collection.Collection.test_grep_searches_tracked_text_in_the_working_tree","collection.Collection.test_move_refuses_a_repository_with_checked_out_submodules","collection.Collection.test_project_configs_keep_moves_and_worktrees_out_of_hidden_home_folders","collection.Collection.test_sync_pull_reports_net_changes_and_keeps_previews_local","mcp.Mcp.test_a_server_without_a_config_does_not_start","agents.AgentMoves.test_a_broken_claude_config_stops_only_the_claude_move","agents.AgentMoves.test_claude_merge_failure_restores_earlier_renames_and_all_original_files","agents.AgentMoves.test_legacy_resume_follows_only_the_threads_own_settings"]
+          - pair: 1
+            shard: 18
+            arm: B
+            tests: >-
+              ["deletion::delete_only_removes_the_reported_worktrees","deletion::repositories_in_git_backups_are_kept","deletion::cleanup_rechecks_uncommitted_changes","deletion::worktree_removal_rechecks_submodule_data","t3.T3.test_case_only_move_follows_the_checkout_but_not_its_replacement","t3.T3.test_receipts_follow_moves_and_protect_replacements","windows::pwsh_enters_a_checkout_with_any_name","collection.Collection.test_backup_keeps_the_previous_file_when_a_folder_may_hide_repositories","collection.Collection.test_clone_with_a_branch_never_switches_an_existing_checkout","collection.Collection.test_failed_worktree_repair_restores_the_original_checkout","collection.Collection.test_grep_searches_tracked_text_in_the_working_tree","collection.Collection.test_move_refuses_a_repository_with_checked_out_submodules","collection.Collection.test_project_configs_keep_moves_and_worktrees_out_of_hidden_home_folders","collection.Collection.test_sync_pull_reports_net_changes_and_keeps_previews_local","mcp.Mcp.test_a_server_without_a_config_does_not_start","agents.AgentMoves.test_a_broken_claude_config_stops_only_the_claude_move","agents.AgentMoves.test_claude_merge_failure_restores_earlier_renames_and_all_original_files","agents.AgentMoves.test_legacy_resume_follows_only_the_threads_own_settings"]
+          - pair: 2
+            shard: 1
+            arm: B
+            tests: >-
+              ["mcp.Mcp.test_parallel_reads_share_the_scan_cache","collection.Collection.test_commands_need_a_home_only_where_they_use_it","deletion::delete_rechecks_nested_worktrees","deletion::delete_reports_a_refusal_on_recheck","collection.Collection.test_backup_with_a_missing_root_keeps_the_previous_file","collection.Collection.test_commands_work_without_their_scan_cache","collection.Collection.test_forge_commands_never_create_the_config_of_the_environment","collection.Collection.test_hooks_run_in_order_in_new_checkouts_only","collection.Collection.test_named_wrapper_completes_nested_commands_and_flags","collection.Collection.test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied","collection.Collection.test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes","mcp.Mcp.test_clients_with_a_handshake","agents.AgentMoves.test_a_later_unowned_metadata_record_cannot_be_relocated","agents.AgentMoves.test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together"]
+          - pair: 2
+            shard: 1
+            arm: A
+            tests: >-
+              ["mcp.Mcp.test_parallel_reads_share_the_scan_cache","collection.Collection.test_commands_need_a_home_only_where_they_use_it","deletion::delete_rechecks_nested_worktrees","deletion::delete_reports_a_refusal_on_recheck","collection.Collection.test_backup_with_a_missing_root_keeps_the_previous_file","collection.Collection.test_commands_work_without_their_scan_cache","collection.Collection.test_forge_commands_never_create_the_config_of_the_environment","collection.Collection.test_hooks_run_in_order_in_new_checkouts_only","collection.Collection.test_named_wrapper_completes_nested_commands_and_flags","collection.Collection.test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied","collection.Collection.test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes","mcp.Mcp.test_clients_with_a_handshake","agents.AgentMoves.test_a_later_unowned_metadata_record_cannot_be_relocated","agents.AgentMoves.test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together"]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.windows-build.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the archive before unpacking it
+        if: matrix.arm == 'A'
+        shell: bash
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+        run: |
+          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
+          tar -xf dist/windows-fixtures.tar
+      - name: Run the assigned cases
+        if: matrix.arm == 'A'
+        env:
+          CI_TESTS: ${{ matrix.tests }}
+        run: python scripts/ci/windows-run.py
+      - name: Verify the archive and run the assigned cases
+        if: matrix.arm == 'B'
+        shell: python
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+          CI_TESTS: ${{ matrix.tests }}
+        run: |
+          import hashlib, os, runpy, sys, tarfile
+
+          with open("dist/windows-fixtures.tar", "rb") as source:
+              if hashlib.file_digest(source, "sha256").hexdigest() != os.environ.pop("CI_DIGEST"):
+                  sys.exit("Windows test archive digest mismatch")
+              source.seek(0)
+              with tarfile.open(fileobj=source, mode="r:") as archive:
+                  archive.extractall(filter="data")
+
+          sys.path.insert(0, "scripts/ci")
+          runpy.run_path("scripts/ci/windows-run.py", run_name="__main__")
+      - name: Record hardware after the tests
+        if: always()
+        run: (Get-CimInstance Win32_Processor).Name
