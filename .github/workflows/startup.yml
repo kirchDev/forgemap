@@ -1,0 +1,262 @@
+name: Windows startup rehearsal
+on:
+  push:
+    branches: [lab/10wh3-startup]
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  windows-build:
+    name: Build Windows fixtures
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        id: crates
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          save-if: false
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: windows-fixtures-${{ github.run_attempt }}
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+
+  startup:
+    name: Worker (${{ matrix.pair }}, ${{ matrix.shard }}, ${{ matrix.arm }})
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        include:
+          - pair: 1
+            shard: 22
+            arm: A
+            tests: >-
+              ["collection.Collection.test_deletion_finds_unpushed_work_in_shallow_and_partial_clones","collection.Collection.test_bitbucket_clones_from_the_ssh_host","deletion::cleanup_reports_removed_worktrees_after_a_late_edit_as_json","windows::a_checkout_in_use_is_not_deleted_in_part","t3.T3.test_consecutive_moves_report_only_the_new_checkout_path","t3.T3.test_unavailable_once_per_command","collection.Collection.test_a_clone_without_a_checkout_is_not_said_to_stay","collection.Collection.test_azure_names_with_an_at_sign_keep_worktree_addresses","collection.Collection.test_clone_of_a_missing_branch_leaves_the_layout_as_it_was","collection.Collection.test_existing_checkout_spelling_respects_the_forge","collection.Collection.test_gitlab_discovery_filters_projects_on_the_server_and_checks_the_result","collection.Collection.test_messages_have_a_symbol_only_with_color","collection.Collection.test_profile_safety_drift_and_conflicting_remotes","collection.Collection.test_sync_changed_reports_only_mirrors_with_ref_changes","mcp.Mcp.test_a_cancelled_search_leaves_no_process","mcp.Mcp.test_limit_and_forge_filters_narrow_the_existing_commands","agents.AgentMoves.test_claude_reports_unchanged_prompt_history_and_connector_files","agents.AgentMoves.test_mixed_separators_after_tilde_do_not_select_a_local_index"]
+          - pair: 1
+            shard: 22
+            arm: B
+            tests: >-
+              ["collection.Collection.test_deletion_finds_unpushed_work_in_shallow_and_partial_clones","collection.Collection.test_bitbucket_clones_from_the_ssh_host","deletion::cleanup_reports_removed_worktrees_after_a_late_edit_as_json","windows::a_checkout_in_use_is_not_deleted_in_part","t3.T3.test_consecutive_moves_report_only_the_new_checkout_path","t3.T3.test_unavailable_once_per_command","collection.Collection.test_a_clone_without_a_checkout_is_not_said_to_stay","collection.Collection.test_azure_names_with_an_at_sign_keep_worktree_addresses","collection.Collection.test_clone_of_a_missing_branch_leaves_the_layout_as_it_was","collection.Collection.test_existing_checkout_spelling_respects_the_forge","collection.Collection.test_gitlab_discovery_filters_projects_on_the_server_and_checks_the_result","collection.Collection.test_messages_have_a_symbol_only_with_color","collection.Collection.test_profile_safety_drift_and_conflicting_remotes","collection.Collection.test_sync_changed_reports_only_mirrors_with_ref_changes","mcp.Mcp.test_a_cancelled_search_leaves_no_process","mcp.Mcp.test_limit_and_forge_filters_narrow_the_existing_commands","agents.AgentMoves.test_claude_reports_unchanged_prompt_history_and_connector_files","agents.AgentMoves.test_mixed_separators_after_tilde_do_not_select_a_local_index"]
+          - pair: 2
+            shard: 10
+            arm: B
+            tests: >-
+              ["collection.Collection.test_a_cleanup_that_stops_reports_what_it_deleted","t3.T3.test_concurrent_registration_in_another_environment_keeps_both_projects","deletion::delete_rechecks_stashed_work","collection.Collection.test_sync_serializes_linked_ref_stores_within_the_worker_limit","collection.Collection.test_hidden_links_in_the_home_directory_stop_worktrees_and_repairs","deletion::delete_reports_inspection_failures","collection.Collection.test_bash_tab_completes_across_readline_word_breaks","collection.Collection.test_completion_values_follow_command_and_config","collection.Collection.test_forge_remove_works_in_every_overlapping_config","collection.Collection.test_import_and_move_recognise_configured_alias_origins","collection.Collection.test_names_cannot_control_the_terminal","collection.Collection.test_reserved_repository_names_are_refused","collection.Collection.test_tags_are_read_only_when_needed","mcp.Mcp.test_clients_without_a_handshake","agents.AgentMoves.test_a_nested_link_in_the_sessions_tree_cannot_redirect_a_move","agents.AgentMoves.test_external_sqlite_home_is_never_followed"]
+          - pair: 2
+            shard: 10
+            arm: A
+            tests: >-
+              ["collection.Collection.test_a_cleanup_that_stops_reports_what_it_deleted","t3.T3.test_concurrent_registration_in_another_environment_keeps_both_projects","deletion::delete_rechecks_stashed_work","collection.Collection.test_sync_serializes_linked_ref_stores_within_the_worker_limit","collection.Collection.test_hidden_links_in_the_home_directory_stop_worktrees_and_repairs","deletion::delete_reports_inspection_failures","collection.Collection.test_bash_tab_completes_across_readline_word_breaks","collection.Collection.test_completion_values_follow_command_and_config","collection.Collection.test_forge_remove_works_in_every_overlapping_config","collection.Collection.test_import_and_move_recognise_configured_alias_origins","collection.Collection.test_names_cannot_control_the_terminal","collection.Collection.test_reserved_repository_names_are_refused","collection.Collection.test_tags_are_read_only_when_needed","mcp.Mcp.test_clients_without_a_handshake","agents.AgentMoves.test_a_nested_link_in_the_sessions_tree_cannot_redirect_a_move","agents.AgentMoves.test_external_sqlite_home_is_never_followed"]
+          - pair: 3
+            shard: 32
+            arm: A
+            tests: >-
+              ["collection.Collection.test_a_missing_root_is_reported_while_the_others_are_read","deletion::delete_first_removes_a_worktree_in_another_one","collection.Collection.test_azure_addresses_reject_hidden_paths","collection.Collection.test_gitea_clones_with_every_option_and_never_prompts_in_parallel","deletion::worktree_removal_rechecks_the_origin","windows::names_that_windows_cannot_store_are_refused_before_cloning","collection.Collection.test_archived_github_mirror_job_uses_a_token_and_is_idempotent","collection.Collection.test_clone_discovery_continues_after_listing_and_clone_failures","collection.Collection.test_exec_does_not_wait_for_a_background_process","collection.Collection.test_gitea_verifies_the_selected_account_even_if_it_is_not_active","collection.Collection.test_links_to_projects_and_link_targets_stay_usable","collection.Collection.test_powershell_wrapper_completion_and_profile_install","collection.Collection.test_stats_totals_repositories_per_forge_and_namespace_largest_first","collection.Collection.test_validate_reuses_only_identical_auth_checks_within_one_run","mcp.Mcp.test_too_many_calls_are_refused","agents.AgentMoves.test_dry_run_does_not_create_wal_sidecars","agents.AgentMoves.test_sqlite_home_environment_expands_the_home_directory"]
+          - pair: 3
+            shard: 32
+            arm: B
+            tests: >-
+              ["collection.Collection.test_a_missing_root_is_reported_while_the_others_are_read","deletion::delete_first_removes_a_worktree_in_another_one","collection.Collection.test_azure_addresses_reject_hidden_paths","collection.Collection.test_gitea_clones_with_every_option_and_never_prompts_in_parallel","deletion::worktree_removal_rechecks_the_origin","windows::names_that_windows_cannot_store_are_refused_before_cloning","collection.Collection.test_archived_github_mirror_job_uses_a_token_and_is_idempotent","collection.Collection.test_clone_discovery_continues_after_listing_and_clone_failures","collection.Collection.test_exec_does_not_wait_for_a_background_process","collection.Collection.test_gitea_verifies_the_selected_account_even_if_it_is_not_active","collection.Collection.test_links_to_projects_and_link_targets_stay_usable","collection.Collection.test_powershell_wrapper_completion_and_profile_install","collection.Collection.test_stats_totals_repositories_per_forge_and_namespace_largest_first","collection.Collection.test_validate_reuses_only_identical_auth_checks_within_one_run","mcp.Mcp.test_too_many_calls_are_refused","agents.AgentMoves.test_dry_run_does_not_create_wal_sidecars","agents.AgentMoves.test_sqlite_home_environment_expands_the_home_directory"]
+          - pair: 4
+            shard: 25
+            arm: B
+            tests: >-
+              ["collection.Collection.test_status_never_guesses_ahead_and_behind_counts","collection.Collection.test_gitlab_deletion_needs_an_announced_origin","t3.T3.test_ambiguous_coverage_and_environment_retain_projects","collection.Collection.test_gitea_refuses_another_gt_and_other_versions_before_any_call","deletion::delete_rechecks_submodule_data","windows::an_incomplete_deletion_says_how_to_finish_it","collection.Collection.test_agent_move_preserves_collisions_and_relocates_nested_session_paths","collection.Collection.test_cleanup_deletes_only_tagged_repositories","collection.Collection.test_discovery_compares_repository_names_within_each_forge","collection.Collection.test_gitea_discovery_reads_every_page","collection.Collection.test_install_preserves_unicode_powershell_profiles","collection.Collection.test_overlapping_forge_directories_are_a_config_error","collection.Collection.test_single_clone_preserves_checkout_path_bytes","collection.Collection.test_validate_fix_confirms_moves_and_preserves_non_repositories","mcp.Mcp.test_progress_is_per_call_and_stops_on_cancellation","agents.AgentMoves.test_codex_projects_keep_their_order_and_unrelated_paths","agents.AgentMoves.test_paginated_history_and_its_index_stay_together"]
+          - pair: 4
+            shard: 25
+            arm: A
+            tests: >-
+              ["collection.Collection.test_status_never_guesses_ahead_and_behind_counts","collection.Collection.test_gitlab_deletion_needs_an_announced_origin","t3.T3.test_ambiguous_coverage_and_environment_retain_projects","collection.Collection.test_gitea_refuses_another_gt_and_other_versions_before_any_call","deletion::delete_rechecks_submodule_data","windows::an_incomplete_deletion_says_how_to_finish_it","collection.Collection.test_agent_move_preserves_collisions_and_relocates_nested_session_paths","collection.Collection.test_cleanup_deletes_only_tagged_repositories","collection.Collection.test_discovery_compares_repository_names_within_each_forge","collection.Collection.test_gitea_discovery_reads_every_page","collection.Collection.test_install_preserves_unicode_powershell_profiles","collection.Collection.test_overlapping_forge_directories_are_a_config_error","collection.Collection.test_single_clone_preserves_checkout_path_bytes","collection.Collection.test_validate_fix_confirms_moves_and_preserves_non_repositories","mcp.Mcp.test_progress_is_per_call_and_stops_on_cancellation","agents.AgentMoves.test_codex_projects_keep_their_order_and_unrelated_paths","agents.AgentMoves.test_paginated_history_and_its_index_stay_together"]
+          - pair: 5
+            shard: 35
+            arm: A
+            tests: >-
+              ["collection.Collection.test_gitea_deletion_checks_the_http_address","t3.T3.test_refused_or_unclear_removal_never_retries_or_forgets","collection.Collection.test_hidden_links_in_the_home_directory_count_as_hidden_folders","collection.Collection.test_the_shallow_flag_applies_to_every_new_clone","mcp.Mcp.test_values_stay_data","windows::profile_show_agrees_with_git_about_the_case_of_a_namespace","collection.Collection.test_azure_clone_uses_plain_git","collection.Collection.test_clone_enters_existing_gitlab_checkout_with_different_origin_casing","collection.Collection.test_exec_keeps_output_while_a_background_process_writes","collection.Collection.test_gitlab_and_gitea_mirror_clones_use_their_forge_clients","collection.Collection.test_list_gone_matches_git_diagnostics_that_omit_http_userinfo","collection.Collection.test_profile_generation_repair_and_global_update_failure","collection.Collection.test_status_distinguishes_mirrors_from_checkouts_and_plain_bare_repositories","collection.Collection.test_worktree_config_tracking_and_stale_checkouts","mcp.Mcp.test_uncloned_repositories","agents.AgentMoves.test_equivalent_source_keys_do_not_compete_for_a_single_destination","agents.AgentMoves.test_unattributed_snapshot_in_a_later_file_skips_the_whole_codex_move"]
+          - pair: 5
+            shard: 35
+            arm: B
+            tests: >-
+              ["collection.Collection.test_gitea_deletion_checks_the_http_address","t3.T3.test_refused_or_unclear_removal_never_retries_or_forgets","collection.Collection.test_hidden_links_in_the_home_directory_count_as_hidden_folders","collection.Collection.test_the_shallow_flag_applies_to_every_new_clone","mcp.Mcp.test_values_stay_data","windows::profile_show_agrees_with_git_about_the_case_of_a_namespace","collection.Collection.test_azure_clone_uses_plain_git","collection.Collection.test_clone_enters_existing_gitlab_checkout_with_different_origin_casing","collection.Collection.test_exec_keeps_output_while_a_background_process_writes","collection.Collection.test_gitlab_and_gitea_mirror_clones_use_their_forge_clients","collection.Collection.test_list_gone_matches_git_diagnostics_that_omit_http_userinfo","collection.Collection.test_profile_generation_repair_and_global_update_failure","collection.Collection.test_status_distinguishes_mirrors_from_checkouts_and_plain_bare_repositories","collection.Collection.test_worktree_config_tracking_and_stale_checkouts","mcp.Mcp.test_uncloned_repositories","agents.AgentMoves.test_equivalent_source_keys_do_not_compete_for_a_single_destination","agents.AgentMoves.test_unattributed_snapshot_in_a_later_file_skips_the_whole_codex_move"]
+          - pair: 6
+            shard: 1
+            arm: B
+            tests: >-
+              ["mcp.Mcp.test_parallel_reads_share_the_scan_cache","collection.Collection.test_commands_need_a_home_only_where_they_use_it","deletion::delete_rechecks_nested_worktrees","deletion::delete_reports_a_refusal_on_recheck","collection.Collection.test_backup_with_a_missing_root_keeps_the_previous_file","collection.Collection.test_commands_work_without_their_scan_cache","collection.Collection.test_forge_commands_never_create_the_config_of_the_environment","collection.Collection.test_hooks_run_in_order_in_new_checkouts_only","collection.Collection.test_named_wrapper_completes_nested_commands_and_flags","collection.Collection.test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied","collection.Collection.test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes","mcp.Mcp.test_clients_with_a_handshake","agents.AgentMoves.test_a_later_unowned_metadata_record_cannot_be_relocated","agents.AgentMoves.test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together"]
+          - pair: 6
+            shard: 1
+            arm: A
+            tests: >-
+              ["mcp.Mcp.test_parallel_reads_share_the_scan_cache","collection.Collection.test_commands_need_a_home_only_where_they_use_it","deletion::delete_rechecks_nested_worktrees","deletion::delete_reports_a_refusal_on_recheck","collection.Collection.test_backup_with_a_missing_root_keeps_the_previous_file","collection.Collection.test_commands_work_without_their_scan_cache","collection.Collection.test_forge_commands_never_create_the_config_of_the_environment","collection.Collection.test_hooks_run_in_order_in_new_checkouts_only","collection.Collection.test_named_wrapper_completes_nested_commands_and_flags","collection.Collection.test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied","collection.Collection.test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes","mcp.Mcp.test_clients_with_a_handshake","agents.AgentMoves.test_a_later_unowned_metadata_record_cannot_be_relocated","agents.AgentMoves.test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together"]
+          - pair: 7
+            shard: 22
+            arm: B
+            tests: >-
+              ["collection.Collection.test_deletion_finds_unpushed_work_in_shallow_and_partial_clones","collection.Collection.test_bitbucket_clones_from_the_ssh_host","deletion::cleanup_reports_removed_worktrees_after_a_late_edit_as_json","windows::a_checkout_in_use_is_not_deleted_in_part","t3.T3.test_consecutive_moves_report_only_the_new_checkout_path","t3.T3.test_unavailable_once_per_command","collection.Collection.test_a_clone_without_a_checkout_is_not_said_to_stay","collection.Collection.test_azure_names_with_an_at_sign_keep_worktree_addresses","collection.Collection.test_clone_of_a_missing_branch_leaves_the_layout_as_it_was","collection.Collection.test_existing_checkout_spelling_respects_the_forge","collection.Collection.test_gitlab_discovery_filters_projects_on_the_server_and_checks_the_result","collection.Collection.test_messages_have_a_symbol_only_with_color","collection.Collection.test_profile_safety_drift_and_conflicting_remotes","collection.Collection.test_sync_changed_reports_only_mirrors_with_ref_changes","mcp.Mcp.test_a_cancelled_search_leaves_no_process","mcp.Mcp.test_limit_and_forge_filters_narrow_the_existing_commands","agents.AgentMoves.test_claude_reports_unchanged_prompt_history_and_connector_files","agents.AgentMoves.test_mixed_separators_after_tilde_do_not_select_a_local_index"]
+          - pair: 7
+            shard: 22
+            arm: A
+            tests: >-
+              ["collection.Collection.test_deletion_finds_unpushed_work_in_shallow_and_partial_clones","collection.Collection.test_bitbucket_clones_from_the_ssh_host","deletion::cleanup_reports_removed_worktrees_after_a_late_edit_as_json","windows::a_checkout_in_use_is_not_deleted_in_part","t3.T3.test_consecutive_moves_report_only_the_new_checkout_path","t3.T3.test_unavailable_once_per_command","collection.Collection.test_a_clone_without_a_checkout_is_not_said_to_stay","collection.Collection.test_azure_names_with_an_at_sign_keep_worktree_addresses","collection.Collection.test_clone_of_a_missing_branch_leaves_the_layout_as_it_was","collection.Collection.test_existing_checkout_spelling_respects_the_forge","collection.Collection.test_gitlab_discovery_filters_projects_on_the_server_and_checks_the_result","collection.Collection.test_messages_have_a_symbol_only_with_color","collection.Collection.test_profile_safety_drift_and_conflicting_remotes","collection.Collection.test_sync_changed_reports_only_mirrors_with_ref_changes","mcp.Mcp.test_a_cancelled_search_leaves_no_process","mcp.Mcp.test_limit_and_forge_filters_narrow_the_existing_commands","agents.AgentMoves.test_claude_reports_unchanged_prompt_history_and_connector_files","agents.AgentMoves.test_mixed_separators_after_tilde_do_not_select_a_local_index"]
+          - pair: 8
+            shard: 10
+            arm: A
+            tests: >-
+              ["collection.Collection.test_a_cleanup_that_stops_reports_what_it_deleted","t3.T3.test_concurrent_registration_in_another_environment_keeps_both_projects","deletion::delete_rechecks_stashed_work","collection.Collection.test_sync_serializes_linked_ref_stores_within_the_worker_limit","collection.Collection.test_hidden_links_in_the_home_directory_stop_worktrees_and_repairs","deletion::delete_reports_inspection_failures","collection.Collection.test_bash_tab_completes_across_readline_word_breaks","collection.Collection.test_completion_values_follow_command_and_config","collection.Collection.test_forge_remove_works_in_every_overlapping_config","collection.Collection.test_import_and_move_recognise_configured_alias_origins","collection.Collection.test_names_cannot_control_the_terminal","collection.Collection.test_reserved_repository_names_are_refused","collection.Collection.test_tags_are_read_only_when_needed","mcp.Mcp.test_clients_without_a_handshake","agents.AgentMoves.test_a_nested_link_in_the_sessions_tree_cannot_redirect_a_move","agents.AgentMoves.test_external_sqlite_home_is_never_followed"]
+          - pair: 8
+            shard: 10
+            arm: B
+            tests: >-
+              ["collection.Collection.test_a_cleanup_that_stops_reports_what_it_deleted","t3.T3.test_concurrent_registration_in_another_environment_keeps_both_projects","deletion::delete_rechecks_stashed_work","collection.Collection.test_sync_serializes_linked_ref_stores_within_the_worker_limit","collection.Collection.test_hidden_links_in_the_home_directory_stop_worktrees_and_repairs","deletion::delete_reports_inspection_failures","collection.Collection.test_bash_tab_completes_across_readline_word_breaks","collection.Collection.test_completion_values_follow_command_and_config","collection.Collection.test_forge_remove_works_in_every_overlapping_config","collection.Collection.test_import_and_move_recognise_configured_alias_origins","collection.Collection.test_names_cannot_control_the_terminal","collection.Collection.test_reserved_repository_names_are_refused","collection.Collection.test_tags_are_read_only_when_needed","mcp.Mcp.test_clients_without_a_handshake","agents.AgentMoves.test_a_nested_link_in_the_sessions_tree_cannot_redirect_a_move","agents.AgentMoves.test_external_sqlite_home_is_never_followed"]
+          - pair: 9
+            shard: 32
+            arm: B
+            tests: >-
+              ["collection.Collection.test_a_missing_root_is_reported_while_the_others_are_read","deletion::delete_first_removes_a_worktree_in_another_one","collection.Collection.test_azure_addresses_reject_hidden_paths","collection.Collection.test_gitea_clones_with_every_option_and_never_prompts_in_parallel","deletion::worktree_removal_rechecks_the_origin","windows::names_that_windows_cannot_store_are_refused_before_cloning","collection.Collection.test_archived_github_mirror_job_uses_a_token_and_is_idempotent","collection.Collection.test_clone_discovery_continues_after_listing_and_clone_failures","collection.Collection.test_exec_does_not_wait_for_a_background_process","collection.Collection.test_gitea_verifies_the_selected_account_even_if_it_is_not_active","collection.Collection.test_links_to_projects_and_link_targets_stay_usable","collection.Collection.test_powershell_wrapper_completion_and_profile_install","collection.Collection.test_stats_totals_repositories_per_forge_and_namespace_largest_first","collection.Collection.test_validate_reuses_only_identical_auth_checks_within_one_run","mcp.Mcp.test_too_many_calls_are_refused","agents.AgentMoves.test_dry_run_does_not_create_wal_sidecars","agents.AgentMoves.test_sqlite_home_environment_expands_the_home_directory"]
+          - pair: 9
+            shard: 32
+            arm: A
+            tests: >-
+              ["collection.Collection.test_a_missing_root_is_reported_while_the_others_are_read","deletion::delete_first_removes_a_worktree_in_another_one","collection.Collection.test_azure_addresses_reject_hidden_paths","collection.Collection.test_gitea_clones_with_every_option_and_never_prompts_in_parallel","deletion::worktree_removal_rechecks_the_origin","windows::names_that_windows_cannot_store_are_refused_before_cloning","collection.Collection.test_archived_github_mirror_job_uses_a_token_and_is_idempotent","collection.Collection.test_clone_discovery_continues_after_listing_and_clone_failures","collection.Collection.test_exec_does_not_wait_for_a_background_process","collection.Collection.test_gitea_verifies_the_selected_account_even_if_it_is_not_active","collection.Collection.test_links_to_projects_and_link_targets_stay_usable","collection.Collection.test_powershell_wrapper_completion_and_profile_install","collection.Collection.test_stats_totals_repositories_per_forge_and_namespace_largest_first","collection.Collection.test_validate_reuses_only_identical_auth_checks_within_one_run","mcp.Mcp.test_too_many_calls_are_refused","agents.AgentMoves.test_dry_run_does_not_create_wal_sidecars","agents.AgentMoves.test_sqlite_home_environment_expands_the_home_directory"]
+          - pair: 10
+            shard: 25
+            arm: A
+            tests: >-
+              ["collection.Collection.test_status_never_guesses_ahead_and_behind_counts","collection.Collection.test_gitlab_deletion_needs_an_announced_origin","t3.T3.test_ambiguous_coverage_and_environment_retain_projects","collection.Collection.test_gitea_refuses_another_gt_and_other_versions_before_any_call","deletion::delete_rechecks_submodule_data","windows::an_incomplete_deletion_says_how_to_finish_it","collection.Collection.test_agent_move_preserves_collisions_and_relocates_nested_session_paths","collection.Collection.test_cleanup_deletes_only_tagged_repositories","collection.Collection.test_discovery_compares_repository_names_within_each_forge","collection.Collection.test_gitea_discovery_reads_every_page","collection.Collection.test_install_preserves_unicode_powershell_profiles","collection.Collection.test_overlapping_forge_directories_are_a_config_error","collection.Collection.test_single_clone_preserves_checkout_path_bytes","collection.Collection.test_validate_fix_confirms_moves_and_preserves_non_repositories","mcp.Mcp.test_progress_is_per_call_and_stops_on_cancellation","agents.AgentMoves.test_codex_projects_keep_their_order_and_unrelated_paths","agents.AgentMoves.test_paginated_history_and_its_index_stay_together"]
+          - pair: 10
+            shard: 25
+            arm: B
+            tests: >-
+              ["collection.Collection.test_status_never_guesses_ahead_and_behind_counts","collection.Collection.test_gitlab_deletion_needs_an_announced_origin","t3.T3.test_ambiguous_coverage_and_environment_retain_projects","collection.Collection.test_gitea_refuses_another_gt_and_other_versions_before_any_call","deletion::delete_rechecks_submodule_data","windows::an_incomplete_deletion_says_how_to_finish_it","collection.Collection.test_agent_move_preserves_collisions_and_relocates_nested_session_paths","collection.Collection.test_cleanup_deletes_only_tagged_repositories","collection.Collection.test_discovery_compares_repository_names_within_each_forge","collection.Collection.test_gitea_discovery_reads_every_page","collection.Collection.test_install_preserves_unicode_powershell_profiles","collection.Collection.test_overlapping_forge_directories_are_a_config_error","collection.Collection.test_single_clone_preserves_checkout_path_bytes","collection.Collection.test_validate_fix_confirms_moves_and_preserves_non_repositories","mcp.Mcp.test_progress_is_per_call_and_stops_on_cancellation","agents.AgentMoves.test_codex_projects_keep_their_order_and_unrelated_paths","agents.AgentMoves.test_paginated_history_and_its_index_stay_together"]
+          - pair: 11
+            shard: 35
+            arm: B
+            tests: >-
+              ["collection.Collection.test_gitea_deletion_checks_the_http_address","t3.T3.test_refused_or_unclear_removal_never_retries_or_forgets","collection.Collection.test_hidden_links_in_the_home_directory_count_as_hidden_folders","collection.Collection.test_the_shallow_flag_applies_to_every_new_clone","mcp.Mcp.test_values_stay_data","windows::profile_show_agrees_with_git_about_the_case_of_a_namespace","collection.Collection.test_azure_clone_uses_plain_git","collection.Collection.test_clone_enters_existing_gitlab_checkout_with_different_origin_casing","collection.Collection.test_exec_keeps_output_while_a_background_process_writes","collection.Collection.test_gitlab_and_gitea_mirror_clones_use_their_forge_clients","collection.Collection.test_list_gone_matches_git_diagnostics_that_omit_http_userinfo","collection.Collection.test_profile_generation_repair_and_global_update_failure","collection.Collection.test_status_distinguishes_mirrors_from_checkouts_and_plain_bare_repositories","collection.Collection.test_worktree_config_tracking_and_stale_checkouts","mcp.Mcp.test_uncloned_repositories","agents.AgentMoves.test_equivalent_source_keys_do_not_compete_for_a_single_destination","agents.AgentMoves.test_unattributed_snapshot_in_a_later_file_skips_the_whole_codex_move"]
+          - pair: 11
+            shard: 35
+            arm: A
+            tests: >-
+              ["collection.Collection.test_gitea_deletion_checks_the_http_address","t3.T3.test_refused_or_unclear_removal_never_retries_or_forgets","collection.Collection.test_hidden_links_in_the_home_directory_count_as_hidden_folders","collection.Collection.test_the_shallow_flag_applies_to_every_new_clone","mcp.Mcp.test_values_stay_data","windows::profile_show_agrees_with_git_about_the_case_of_a_namespace","collection.Collection.test_azure_clone_uses_plain_git","collection.Collection.test_clone_enters_existing_gitlab_checkout_with_different_origin_casing","collection.Collection.test_exec_keeps_output_while_a_background_process_writes","collection.Collection.test_gitlab_and_gitea_mirror_clones_use_their_forge_clients","collection.Collection.test_list_gone_matches_git_diagnostics_that_omit_http_userinfo","collection.Collection.test_profile_generation_repair_and_global_update_failure","collection.Collection.test_status_distinguishes_mirrors_from_checkouts_and_plain_bare_repositories","collection.Collection.test_worktree_config_tracking_and_stale_checkouts","mcp.Mcp.test_uncloned_repositories","agents.AgentMoves.test_equivalent_source_keys_do_not_compete_for_a_single_destination","agents.AgentMoves.test_unattributed_snapshot_in_a_later_file_skips_the_whole_codex_move"]
+          - pair: 12
+            shard: 1
+            arm: A
+            tests: >-
+              ["mcp.Mcp.test_parallel_reads_share_the_scan_cache","collection.Collection.test_commands_need_a_home_only_where_they_use_it","deletion::delete_rechecks_nested_worktrees","deletion::delete_reports_a_refusal_on_recheck","collection.Collection.test_backup_with_a_missing_root_keeps_the_previous_file","collection.Collection.test_commands_work_without_their_scan_cache","collection.Collection.test_forge_commands_never_create_the_config_of_the_environment","collection.Collection.test_hooks_run_in_order_in_new_checkouts_only","collection.Collection.test_named_wrapper_completes_nested_commands_and_flags","collection.Collection.test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied","collection.Collection.test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes","mcp.Mcp.test_clients_with_a_handshake","agents.AgentMoves.test_a_later_unowned_metadata_record_cannot_be_relocated","agents.AgentMoves.test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together"]
+          - pair: 12
+            shard: 1
+            arm: B
+            tests: >-
+              ["mcp.Mcp.test_parallel_reads_share_the_scan_cache","collection.Collection.test_commands_need_a_home_only_where_they_use_it","deletion::delete_rechecks_nested_worktrees","deletion::delete_reports_a_refusal_on_recheck","collection.Collection.test_backup_with_a_missing_root_keeps_the_previous_file","collection.Collection.test_commands_work_without_their_scan_cache","collection.Collection.test_forge_commands_never_create_the_config_of_the_environment","collection.Collection.test_hooks_run_in_order_in_new_checkouts_only","collection.Collection.test_named_wrapper_completes_nested_commands_and_flags","collection.Collection.test_repair_keeps_and_names_both_paths_if_the_original_was_reoccupied","collection.Collection.test_sync_snapshot_failure_prevents_fetch_or_reports_unknown_changes","mcp.Mcp.test_clients_with_a_handshake","agents.AgentMoves.test_a_later_unowned_metadata_record_cannot_be_relocated","agents.AgentMoves.test_external_sqlite_home_after_multiline_instructions_keeps_the_session_together"]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.windows-build.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the archive before unpacking it
+        shell: bash
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+        run: |
+          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
+          tar -xf dist/windows-fixtures.tar
+      - name: Run the assigned cases
+        if: matrix.arm == 'A'
+        env:
+          CHECK_IN_PARALLEL: 'false'
+          CI_TESTS: ${{ matrix.tests }}
+        run: python scripts/ci/windows-run.py
+      - name: Run the assigned cases
+        if: matrix.arm == 'B'
+        shell: cmd
+        env:
+          CHECK_IN_PARALLEL: 'true'
+          CI_TESTS: ${{ matrix.tests }}
+        run: python scripts/ci/windows-run.py
+      - name: Record hardware after the tests
+        if: always()
+        run: (Get-CimInstance Win32_Processor).Name
