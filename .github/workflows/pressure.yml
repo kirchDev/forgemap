@@ -1,0 +1,209 @@
+name: Distinguish the three initial clone failures
+on:
+  push:
+    branches: [lab/10wh3-pressure-clone-controls]
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  windows-build:
+    name: Build Windows fixtures
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      # actions/checkout starts Git 43 times. That takes seconds on Windows, in
+      # front of the build and again after it, while the groups wait. This needs
+      # three starts. Only the fetch gets the token, so no file, filter or hook
+      # of the checkout can see it.
+      - name: Check out the revision
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          unset TOKEN
+          echo "::add-mask::$auth"
+          git init -q
+          for pause in 5 15 0; do
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch -q --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break
+            ((pause)) && sleep "$pause" || exit 1
+          done
+          git -c advice.detachedHead=false checkout -q FETCH_HEAD
+          # aws-lc-sys records an 8.3 path under the Windows profile. Restoring
+          # only the -sys crate can change that alias. Use the runner's work volume.
+          echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
+      - name: Install Rust while the cache arrives
+        id: rust
+        background: true
+        run: python scripts/ci/background-rust.py --install
+      # The cache below keeps the packed crates, but not the 18,000 files in them.
+      # Cargo writes those one by one before it starts the compiler. A second entry
+      # brings them while Rust is installed, with the marks that Cargo gave them.
+      # Cargo unpacks what is missing.
+      - name: Name the crate sources
+        id: crates
+        shell: bash
+        run: |
+          # Unlike the whole file, the checksums stay the same in a release. Without
+          # them there is no key, and the steps below neither restore nor save.
+          if crates=$(grep '^checksum = ' Cargo.lock); then
+            key=$(cat rust-toolchain.toml - <<< "$crates" | sha256sum | cut -c1-64)
+            echo "key=windows-crate-sources-$key" >> "$GITHUB_OUTPUT"
+          fi
+          # Both restores unpack into this directory at the same time. When both
+          # have to create it, one of them can fail.
+          mkdir -p "$CARGO_HOME/registry/src"
+      - name: Restore the crate sources while the cache arrives
+        id: sources
+        if: steps.crates.outputs.key
+        background: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # The other cache has the -sys crates.
+          path: |
+            ${{ runner.temp }}\cargo\registry\src\*\*
+            !${{ runner.temp }}\cargo\registry\src\*\*-sys-*
+          key: ${{ steps.crates.outputs.key }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          shared-key: windows-tests
+          save-if: false
+          cmd-format: python scripts/ci/background-rust.py {0}
+      - wait: [rust, sources]
+      - name: Drop what a failed restore left
+        if: steps.crates.outputs.key && steps.sources.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A restore that breaks off only warns, and Cargo trusts a crate with a mark.
+          find "$CARGO_HOME/registry/src" -mindepth 2 -maxdepth 2 ! -name '*-sys-*' -exec rm -rf {} +
+      - name: Compile the CLI, integration tests and fixture launcher once
+        id: build
+        env:
+          CARGO_TERM_VERBOSE: 'true'
+        run: python scripts/ci/windows-run.py --prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
+        with:
+          name: windows-fixtures-${{ github.run_attempt }}
+          path: dist/windows-fixtures.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - name: Check the real npm launcher against this build
+        shell: bash
+        run: bash scripts/ci/check-launcher.sh
+
+  pressure:
+    name: Controls (${{ matrix.worker }})
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        worker: [1, 2]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.windows-build.outputs.artifact != ''
+        with:
+          artifact-ids: ${{ needs.windows-build.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the archive before unpacking it
+        shell: bash
+        env:
+          CI_DIGEST: ${{ needs.windows-build.outputs.digest }}
+        run: |
+          sha256sum --check --strict <<< "$CI_DIGEST *dist/windows-fixtures.tar"
+          # Damage a copy, never the input to the real runner.
+          cp dist/windows-fixtures.tar dist/bad.tar
+          printf '\0' >> dist/bad.tar
+          if sha256sum --check --strict <<< "$CI_DIGEST *dist/bad.tar"; then
+            exit 1
+          fi
+          tar -xf dist/windows-fixtures.tar
+      - name: Verify the expected failure and command counts
+        env:
+          REVERSE: ${{ matrix.worker }}
+          PYTHONUTF8: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
+        shell: python
+        run: |
+          """Local differential diagnosis. All delays are applied to test doubles only."""
+          from pathlib import Path
+          import os,json,sys,time,unittest,threading,subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          sys.path.insert(0,str(Path.cwd()/'tests'))
+          import runpy
+          sys.path.insert(0,str(Path.cwd()/"scripts/ci"))
+          import t3
+          if sys.platform=="win32":
+              sys.dont_write_bytecode=True
+              producer=runpy.run_path("scripts/ci/windows-run.py")
+              producer["unpack"]()
+              os.environ["FORGEMAP_FIXTURE_BINARY"]=str(Path.cwd()/"target/debug/forgemap.exe")
+              os.environ["FORGEMAP_FIXTURE_LAUNCHER"]=str(producer["BUNDLE"].resolve()/"launcher.exe")
+          else:
+              os.environ["FORGEMAP_FIXTURE_BINARY"]=str(Path.cwd()/"target/debug/forgemap")
+          cases={'test_uncertain_results_never_confer_ownership':"'T3 Code' not found in 'Already cloned at ",
+                 'test_disabled_move_preserves_the_receipt_for_deletion_after_reenabling':'not enough values to unpack (expected 1, got 0)',
+                 'test_changed_launcher_before_removal_reports_retention':'First has 0, Second has 1',
+                 'test_a_recorded_move_does_not_authorize_removal_at_the_new_path':'First has 0, Second has 1'}
+          def one(pair):
+           mode,name=pair
+           seen=[];clones=[]
+           class Probe(t3.T3):
+            def server(self):
+             super().server()
+             def response():
+              seen.append(time.monotonic())
+              if mode=='http-late'and len(seen)==1:time.sleep(5.4)
+             self.descriptor.before_reply=response
+             self.descriptor.handle_error=lambda request,client_address:None
+             if mode in ('cli-late','cli-error'):
+              script=self.tools/'t3'
+              source=script.read_text()
+              bit='    "mcp url --json")'
+              assert source.count(bit)==1
+              change='sleep 5.4' if mode=='cli-late' else 'exit 1'
+              script.write_text(source.replace(bit,bit+' if [ ! -f "$HOME/once" ]; then : > "$HOME/once"; '+change+'; fi;'))
+            def cli(self,*args,**kwargs):
+             begin=time.monotonic()
+             out=super().cli(*args,**kwargs)
+             if args[0]=='clone':
+              elapsed=time.monotonic()-begin
+              # Retain counts, no machine-specific path or response.
+              clones.append(dict(clone_s=round(elapsed,3),commands=len(self.log.read_text().splitlines()),
+                  calls=len(seen),projects=len(list(self.home.glob('project-*'))),exit=out.returncode))
+             return out
+           result=unittest.TestResult()
+           Probe(name).run(result)
+           raw=''.join(msg for test,msg in result.errors+result.failures)
+           row=dict(case=name,mode=mode,passed=result.wasSuccessful(),skipped=len(result.skipped),
+                    matches=cases[name]in raw,**(clones[0] if clones else {}))
+           if row['passed']!=(mode=='clean') or row['matches']!=(mode!='clean'):
+              print("Unexpected case",name,mode,raw,flush=True)
+           return row
+          order=['clean','cli-late','http-late','cli-error']
+          if os.environ.get('REVERSE')=='2':order.reverse()
+          with ThreadPoolExecutor(3)as pool:
+           records=list(pool.map(one,[(f,t)for f in order for t in cases]))
+          for row in records:print('case-proof',json.dumps(row),flush=True)
+          assert len(records)==16
+          for row in records:
+           clean=row['mode']=='clean'
+           assert row['skipped']==row['exit']==0 and row['passed']==clean and row['matches']!=clean,row
+           if not clean:
+            assert row['projects']==0 and row['calls']==int(row['mode']=='http-late')and row['commands']==1,row
+            assert (row['clone_s']>=5)==row['mode'].endswith('late')
