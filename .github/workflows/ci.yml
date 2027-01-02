@@ -312,6 +312,16 @@ jobs:
         if: matrix.task == 'tests'
         run: python scripts/ci/windows-rest.py
 
+  # Give only Windows a head start. The other four native builds still need
+  # the plan, so a change to the README cannot reserve a Mac.
+  windows-native:
+    name: Windows release build
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    cache-mode: write
+    uses: ./.github/workflows/binaries.yml
+    with:
+      windows-only: true
+
   binaries:
     name: Native binaries
     needs: plan
@@ -431,6 +441,7 @@ jobs:
         windows-build,
         windows,
         windows-extra,
+        windows-native,
         binaries,
         coverage,
         coverage-report,
@@ -450,6 +461,11 @@ jobs:
         if: fromJSON(needs.plan.outputs.jobs).windows-build && needs.windows-build.outputs.digest == ''
         run: |
           echo "::error::The plan asked for the Windows build, but its job did not build."
+          exit 1
+      - name: Require the Windows release build and its smoke test
+        if: fromJSON(needs.plan.outputs.jobs).windows-native && needs.windows-native.outputs.windows == ''
+        run: |
+          echo "::error::The plan asked for the Windows release archive, but the build did not provide it."
           exit 1
       # The coverage job starts before the plan, too. It must have measured
       # exactly when the plan asked for it.

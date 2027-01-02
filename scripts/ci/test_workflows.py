@@ -47,7 +47,8 @@ class PlanTests(unittest.TestCase):
             self.assertTrue(Path(path).is_dir() if path.endswith("/") else Path(path).is_file(), path)
 
     def test_no_job_rules_out_what_it_compiles_or_hands_to_the_windows_groups(self):
-        rust = ("rust", "cargo", "windows", "windows-build", "windows-extra", "binaries", "coverage")
+        rust = ("rust", "cargo", "windows", "windows-build", "windows-extra",
+                "windows-native", "binaries", "coverage")
         for directory in ("src", "tests", "benches"):
             for source in Path(directory).rglob("*.rs"):
                 self.assert_affects(source.as_posix(), *rust)
